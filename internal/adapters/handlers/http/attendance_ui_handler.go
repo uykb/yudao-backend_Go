@@ -4,12 +4,10 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/xuri/excelize/v2"
 
 	"yw-attendance-engine/internal/domain/attendance"
 )
@@ -284,150 +282,9 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": res.Message, "data": res})
 }
 
-// ExportExcel 使用 Go excelize 毫秒级生成考勤月度矩阵 + 出勤逐日流水明细双 Sheet Excel
+// ExportExcel 使用 Go excelize 毫秒级生成考勤月度矩阵 + 出勤逐日流水明细双 Sheet 企业级标准 Excel
 func (h *AttendanceUIHandler) ExportExcel(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
-	}
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	target := time.Now().In(loc)
-	if attDate := c.Query("attendanceDate"); attDate != "" {
-		if parsed, err := time.ParseInLocation("2006-01-02", attDate, loc); err == nil {
-			target = parsed
-		}
-	}
-
-	startDate := time.Date(target.Year(), target.Month(), 1, 0, 0, 0, 0, loc)
-	endDate := startDate.AddDate(0, 1, -1)
-	daysInMonth := endDate.Day()
-
-	rows, err := h.db.QueryContext(c.Request.Context(), `
-		SELECT attendance_date::text, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
-		       COALESCE(shift_code,''), clock_in_time, clock_out_time, COALESCE(clock_in_device,''),
-		       COALESCE(clock_out_device,''), actual_work_hours, status, late_minutes, early_minutes, is_manual_modified
-		FROM attendance_daily_summary
-		WHERE tenant_id = $1 AND deleted = false
-		  AND attendance_date >= $2::date AND attendance_date <= $3::date
-		ORDER BY attendance_date DESC, factory_name ASC, employee_no ASC`,
-		tenantID, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": 500, "msg": err.Error()})
-		return
-	}
-	defer rows.Close()
-
-	type rowRec struct {
-		Date, EmpNo, EmpName, Factory, Dept, Shift, InDev, OutDev string
-		InTime, OutTime                                           sql.NullTime
-		Hours                                                     float64
-		Status, Late, Early                                       int
-		Manual                                                    bool
-	}
-	var records []rowRec
-	type empKey struct{ Factory, EmpNo string }
-	empOrder := []empKey{}
-	empMap := map[empKey]map[int]float64{}
-	empMeta := map[empKey]rowRec{}
-
-	for rows.Next() {
-		var r rowRec
-		if err := rows.Scan(&r.Date, &r.EmpNo, &r.EmpName, &r.Factory, &r.Dept, &r.Shift, &r.InTime, &r.OutTime, &r.InDev, &r.OutDev, &r.Hours, &r.Status, &r.Late, &r.Early, &r.Manual); err == nil {
-			records = append(records, r)
-			k := empKey{r.Factory, r.EmpNo}
-			if _, ok := empMap[k]; !ok {
-				empMap[k] = make(map[int]float64)
-				empOrder = append(empOrder, k)
-				empMeta[k] = r
-			}
-			if t, err := time.Parse("2006-01-02", r.Date); err == nil {
-				empMap[k][t.Day()] = r.Hours
-			}
-		}
-	}
-
-	f := excelize.NewFile()
-	sheet1 := fmt.Sprintf("%d月考勤", int(startDate.Month()))
-	_ = f.SetSheetName("Sheet1", sheet1)
-
-	// Sheet 1 表头
-	headers1 := []interface{}{"厂区", "工号", "姓名", "部门"}
-	for d := 1; d <= daysInMonth; d++ {
-		headers1 = append(headers1, fmt.Sprintf("%d日", d))
-	}
-	headers1 = append(headers1, "合计工时")
-	_ = f.SetSheetRow(sheet1, "A1", &headers1)
-
-	for i, k := range empOrder {
-		meta := empMeta[k]
-		row := []interface{}{meta.Factory, meta.EmpNo, meta.EmpName, meta.Dept}
-		var totalH float64
-		for d := 1; d <= daysInMonth; d++ {
-			hVal := empMap[k][d]
-			totalH += hVal
-			row = append(row, hVal)
-		}
-		row = append(row, totalH)
-		cell, _ := excelize.CoordinatesToCellName(1, i+2)
-		_ = f.SetSheetRow(sheet1, cell, &row)
-	}
-
-	// Sheet 2: 出勤逐日流水明细
-	sheet2 := "出勤逐日流水明细"
-	_, _ = f.NewSheet(sheet2)
-	headers2 := []interface{}{"考勤日期", "厂区", "工号", "姓名", "部门", "班次", "有效工时", "考勤状态", "迟到(分)", "早退(分)", "上班打卡", "下班打卡", "上班设备", "下班设备", "人工修正"}
-	_ = f.SetSheetRow(sheet2, "A1", &headers2)
-
-	statusLabel := func(st int) string {
-		switch st {
-		case 0:
-			return "正常"
-		case 1, 10:
-			return "迟到"
-		case 2, 20:
-			return "早退"
-		case 3:
-			return "迟到且早退"
-		case 4, 40:
-			return "缺上班卡"
-		case 5, 50:
-			return "缺下班卡"
-		case 6, 30:
-			return "旷工"
-		case 7:
-			return "请假"
-		case 8, 60:
-			return "休息"
-		default:
-			return "其他"
-		}
-	}
-
-	for i, r := range records {
-		inStr, outStr := "", ""
-		if r.InTime.Valid {
-			inStr = r.InTime.Time.Format("15:04:05")
-		}
-		if r.OutTime.Valid {
-			outStr = r.OutTime.Time.Format("15:04:05")
-		}
-		shiftName := "白班"
-		if r.Shift == "NIGHT_SHIFT" {
-			shiftName = "晚班"
-		}
-		manualStr := "否"
-		if r.Manual {
-			manualStr = "是"
-		}
-		row := []interface{}{r.Date, r.Factory, r.EmpNo, r.EmpName, r.Dept, shiftName, r.Hours, statusLabel(r.Status), r.Late, r.Early, inStr, outStr, r.InDev, r.OutDev, manualStr}
-		cell, _ := excelize.CoordinatesToCellName(1, i+2)
-		_ = f.SetSheetRow(sheet2, cell, &row)
-	}
-
-	filename := url.QueryEscape(fmt.Sprintf("%d年%d月考勤报表.xlsx", startDate.Year(), int(startDate.Month())))
-	c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	c.Header("Content-Disposition", "attachment; filename="+filename)
-	_ = f.Write(c.Writer)
+	h.ExportAttendanceMatrixExcel(c)
 }
 
 func (h *AttendanceUIHandler) PageRawRecord(c *gin.Context) {
