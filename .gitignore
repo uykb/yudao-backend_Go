@@ -1,0 +1,30 @@
+# Binaries & Build Output
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+yw-attendance-engine*
+
+# Test binaries & Coverage
+*.test
+*.out
+*.prof
+
+# Environment variables & Local secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# IDE & Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS temporary files
+.DS_Store
+Thumbs.db

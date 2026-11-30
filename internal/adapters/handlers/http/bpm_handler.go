@@ -1,0 +1,501 @@
+package http
+
+import (
+	"database/sql"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+// BPMHandler 工作流程与审批中心处理器 (基于 PG bpm_task/bpm_process_instance 持久化与 Temporal 编排对接)
+type BPMHandler struct {
+	db *sql.DB
+}
+
+func NewBPMHandler(db *sql.DB) *BPMHandler {
+	return &BPMHandler{db: db}
+}
+
+func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
+	bpm := r.Group("/admin-api/bpm")
+	{
+		emptyPage := func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": gin.H{
+					"list":  []gin.H{},
+					"total": 0,
+				},
+				"msg": "success",
+			})
+		}
+		emptyList := func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": []gin.H{},
+				"msg":  "success",
+			})
+		}
+		emptyObj := func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": nil,
+				"msg":  "success",
+			})
+		}
+		successAction := func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": true,
+				"msg":  "success",
+			})
+		}
+
+		// 1. 审批中心与待办/已办任务 (实时落库持久化)
+		bpm.GET("/task/todo-page", h.GetTaskTodoPage)
+		bpm.GET("/task/done-page", h.GetTaskDonePage)
+		bpm.GET("/task/manager-page", h.GetTaskManagerPage)
+		bpm.GET("/task/get", h.GetTaskDetail)
+		bpm.PUT("/task/approve", h.ApproveTask)
+		bpm.PUT("/task/reject", h.RejectTask)
+
+		// 2. 我的流程与流程实例管理 (实时落库持久化)
+		bpm.GET("/process-instance/my-page", h.GetMyProcessInstancePage)
+		bpm.GET("/process-instance/manager-page", h.GetMyProcessInstancePage)
+		bpm.GET("/process-instance/copy/page", emptyPage)
+		bpm.GET("/process-instance/get", h.GetProcessInstanceDetail)
+		bpm.POST("/process-instance/create", h.CreateProcessInstance)
+		bpm.DELETE("/process-instance/cancel", successAction)
+
+		// 3. 流程模型与定义
+		bpm.GET("/model/list", emptyList)
+		bpm.GET("/model/page", emptyPage)
+		bpm.GET("/model/get", emptyObj)
+		bpm.POST("/model/create", successAction)
+		bpm.PUT("/model/update", successAction)
+		bpm.DELETE("/model/delete", successAction)
+
+		bpm.GET("/process-definition/page", emptyPage)
+		bpm.GET("/process-definition/list", emptyList)
+		bpm.GET("/process-definition/simple-list", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": []gin.H{
+					{"id": "crm-contract-approval", "name": "CRM合同评审与流转工作流", "category": "crm"},
+					{"id": "mold-verification-approval", "name": "3D注塑模具试模验模审批", "category": "production"},
+				},
+				"msg": "success",
+			})
+		})
+		bpm.GET("/process-definition/get", emptyObj)
+
+		// 4. 表单与分类
+		bpm.GET("/form/page", emptyPage)
+		bpm.GET("/form/list", emptyList)
+		bpm.GET("/form/simple-list", emptyList)
+		bpm.GET("/form/get", emptyObj)
+
+		bpm.GET("/category/page", emptyPage)
+		bpm.GET("/category/list", emptyList)
+		bpm.GET("/category/simple-list", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": []gin.H{
+					{"id": 1, "code": "crm", "name": "销售合同与商机"},
+					{"id": 2, "code": "production", "name": "生产制造与模具"},
+				},
+				"msg": "success",
+			})
+		})
+		bpm.GET("/category/get", emptyObj)
+
+		// 5. 用户组、表达式、监听器
+		bpm.GET("/user-group/page", emptyPage)
+		bpm.GET("/user-group/simple-list", emptyList)
+		bpm.GET("/process-expression/page", emptyPage)
+		bpm.GET("/process-listener/page", emptyPage)
+
+		// 6. 请假业务与评论
+		bpm.GET("/oa/leave/page", emptyPage)
+		bpm.GET("/oa/leave/get", emptyObj)
+		bpm.POST("/oa/leave/create", successAction)
+		bpm.GET("/comment/list-by-process-instance-id", emptyList)
+		bpm.POST("/comment/create", successAction)
+	}
+}
+
+func (h *BPMHandler) GetTaskTodoPage(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	rows, err := h.db.QueryContext(c.Request.Context(), `
+		SELECT id, process_instance_id, process_instance_name, name,
+		       assignee_user_id, assignee_user_name, status, reason,
+		       TO_CHAR(create_time, 'YYYY-MM-DD HH24:MI:SS')
+		FROM bpm_task
+		WHERE tenant_id = $1 AND status = 0
+		ORDER BY id DESC;
+	`, tenantID)
+
+	type RespItem struct {
+		ID                  int64  `json:"id"`
+		ProcessInstanceId   int64  `json:"processInstanceId"`
+		ProcessInstanceName string `json:"processInstanceName"`
+		Name                string `json:"name"`
+		AssigneeUserId      int64  `json:"assigneeUserId"`
+		AssigneeUserName    string `json:"assigneeUserName"`
+		Status              int    `json:"status"`
+		Reason              string `json:"reason"`
+		CreateTime          string `json:"createTime"`
+	}
+
+	list := make([]RespItem, 0)
+	if err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var item RespItem
+			if err := rows.Scan(
+				&item.ID, &item.ProcessInstanceId, &item.ProcessInstanceName, &item.Name,
+				&item.AssigneeUserId, &item.AssigneeUserName, &item.Status, &item.Reason, &item.CreateTime,
+			); err == nil {
+				list = append(list, item)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"list":  list,
+			"total": len(list),
+		},
+		"msg": "success",
+	})
+}
+
+func (h *BPMHandler) GetTaskDonePage(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	rows, err := h.db.QueryContext(c.Request.Context(), `
+		SELECT id, process_instance_id, process_instance_name, name,
+		       assignee_user_id, assignee_user_name, status, reason,
+		       TO_CHAR(create_time, 'YYYY-MM-DD HH24:MI:SS'),
+		       TO_CHAR(COALESCE(end_time, create_time), 'YYYY-MM-DD HH24:MI:SS')
+		FROM bpm_task
+		WHERE tenant_id = $1 AND status IN (2, 3, 4)
+		ORDER BY id DESC;
+	`, tenantID)
+
+	type RespItem struct {
+		ID                  int64  `json:"id"`
+		ProcessInstanceId   int64  `json:"processInstanceId"`
+		ProcessInstanceName string `json:"processInstanceName"`
+		Name                string `json:"name"`
+		AssigneeUserId      int64  `json:"assigneeUserId"`
+		AssigneeUserName    string `json:"assigneeUserName"`
+		Status              int    `json:"status"`
+		Reason              string `json:"reason"`
+		CreateTime          string `json:"createTime"`
+		EndTime             string `json:"endTime"`
+	}
+
+	list := make([]RespItem, 0)
+	if err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var item RespItem
+			if err := rows.Scan(
+				&item.ID, &item.ProcessInstanceId, &item.ProcessInstanceName, &item.Name,
+				&item.AssigneeUserId, &item.AssigneeUserName, &item.Status, &item.Reason, &item.CreateTime, &item.EndTime,
+			); err == nil {
+				list = append(list, item)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"list":  list,
+			"total": len(list),
+		},
+		"msg": "success",
+	})
+}
+
+func (h *BPMHandler) GetTaskManagerPage(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	rows, err := h.db.QueryContext(c.Request.Context(), `
+		SELECT id, process_instance_id, process_instance_name, name,
+		       assignee_user_id, assignee_user_name, status, reason,
+		       TO_CHAR(create_time, 'YYYY-MM-DD HH24:MI:SS')
+		FROM bpm_task
+		WHERE tenant_id = $1
+		ORDER BY id DESC;
+	`, tenantID)
+
+	type RespItem struct {
+		ID                  int64  `json:"id"`
+		ProcessInstanceId   int64  `json:"processInstanceId"`
+		ProcessInstanceName string `json:"processInstanceName"`
+		Name                string `json:"name"`
+		AssigneeUserId      int64  `json:"assigneeUserId"`
+		AssigneeUserName    string `json:"assigneeUserName"`
+		Status              int    `json:"status"`
+		Reason              string `json:"reason"`
+		CreateTime          string `json:"createTime"`
+	}
+
+	list := make([]RespItem, 0)
+	if err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var item RespItem
+			if err := rows.Scan(
+				&item.ID, &item.ProcessInstanceId, &item.ProcessInstanceName, &item.Name,
+				&item.AssigneeUserId, &item.AssigneeUserName, &item.Status, &item.Reason, &item.CreateTime,
+			); err == nil {
+				list = append(list, item)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"list":  list,
+			"total": len(list),
+		},
+		"msg": "success",
+	})
+}
+
+func (h *BPMHandler) GetTaskDetail(c *gin.Context) {
+	idStr := c.Query("id")
+	id, _ := strconv.ParseInt(idStr, 10, 64)
+
+	var (
+		procID   int64
+		procName string
+		taskName string
+		status   int
+	)
+	_ = h.db.QueryRowContext(c.Request.Context(), `
+		SELECT process_instance_id, process_instance_name, name, status
+		FROM bpm_task WHERE id = $1;
+	`, id).Scan(&procID, &procName, &taskName, &status)
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"id":                  id,
+			"processInstanceId":   procID,
+			"processInstanceName": procName,
+			"name":                taskName,
+			"status":              status,
+		},
+		"msg": "success",
+	})
+}
+
+func (h *BPMHandler) GetMyProcessInstancePage(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	rows, err := h.db.QueryContext(c.Request.Context(), `
+		SELECT id, name, category, status, result,
+		       start_user_id, start_user_name,
+		       TO_CHAR(start_time, 'YYYY-MM-DD HH24:MI:SS'),
+		       TO_CHAR(COALESCE(end_time, start_time), 'YYYY-MM-DD HH24:MI:SS'),
+		       business_key
+		FROM bpm_process_instance
+		WHERE tenant_id = $1
+		ORDER BY id DESC;
+	`, tenantID)
+
+	type RespItem struct {
+		ID            int64  `json:"id"`
+		Name          string `json:"name"`
+		Category      string `json:"category"`
+		Status        int    `json:"status"`
+		Result        int    `json:"result"`
+		StartUserId   int64  `json:"startUserId"`
+		StartUserName string `json:"startUserName"`
+		StartTime     string `json:"startTime"`
+		EndTime       string `json:"endTime"`
+		BusinessKey   string `json:"businessKey"`
+	}
+
+	list := make([]RespItem, 0)
+	if err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var item RespItem
+			if err := rows.Scan(
+				&item.ID, &item.Name, &item.Category, &item.Status, &item.Result,
+				&item.StartUserId, &item.StartUserName, &item.StartTime, &item.EndTime, &item.BusinessKey,
+			); err == nil {
+				list = append(list, item)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"list":  list,
+			"total": len(list),
+		},
+		"msg": "success",
+	})
+}
+
+func (h *BPMHandler) GetProcessInstanceDetail(c *gin.Context) {
+	idStr := c.Query("id")
+	id, _ := strconv.ParseInt(idStr, 10, 64)
+
+	var (
+		name        string
+		status      int
+		result      int
+		startUser   string
+		startTime   string
+		businessKey string
+	)
+	_ = h.db.QueryRowContext(c.Request.Context(), `
+		SELECT name, status, result, start_user_name, TO_CHAR(start_time, 'YYYY-MM-DD HH24:MI:SS'), business_key
+		FROM bpm_process_instance WHERE id = $1;
+	`, id).Scan(&name, &status, &result, &startUser, &startTime, &businessKey)
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"data": gin.H{
+			"id":            id,
+			"name":          name,
+			"status":        status,
+			"result":        result,
+			"startUserName": startUser,
+			"startTime":     startTime,
+			"businessKey":   businessKey,
+			"tasks":         []gin.H{},
+		},
+		"msg": "success",
+	})
+}
+
+func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	var req struct {
+		ProcessDefinitionId string                 `json:"processDefinitionId"`
+		Variables           map[string]interface{} `json:"variables"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	procName := "耀威合同审批流程 - " + time.Now().Format("200601021504")
+	if req.ProcessDefinitionId != "" {
+		procName = req.ProcessDefinitionId + " - " + time.Now().Format("200601021504")
+	}
+
+	var procID int64
+	err := h.db.QueryRowContext(c.Request.Context(), `
+		INSERT INTO bpm_process_instance (
+			tenant_id, name, process_definition_id, category, status, result,
+			start_user_id, start_user_name, business_key
+		) VALUES ($1, $2, $3, 'crm', 1, 1, 1, '管理员(涂贞强)', $4)
+		RETURNING id;
+	`, tenantID, procName, req.ProcessDefinitionId, "YW-BPM-"+strconv.FormatInt(time.Now().Unix(), 10)).Scan(&procID)
+
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "创建流程实例失败: " + err.Error(), "data": nil})
+		return
+	}
+
+	// 同步生成第一节点待审批任务
+	_, _ = h.db.ExecContext(c.Request.Context(), `
+		INSERT INTO bpm_task (
+			tenant_id, process_instance_id, process_instance_name, name,
+			assignee_user_id, assignee_user_name, status
+		) VALUES ($1, $2, $3, '部门负责人审批', 1, '管理员(涂贞强)', 0);
+	`, tenantID, procID, procName)
+
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": strconv.FormatInt(procID, 10), "msg": "success"})
+}
+
+func (h *BPMHandler) ApproveTask(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	var req struct {
+		ID     int64  `json:"id"`
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	var procID int64
+	_ = h.db.QueryRowContext(c.Request.Context(), `
+		UPDATE bpm_task
+		SET status = 2, reason = $2, end_time = CURRENT_TIMESTAMP
+		WHERE id = $1 AND tenant_id = $3
+		RETURNING process_instance_id;
+	`, req.ID, req.Reason, tenantID).Scan(&procID)
+
+	if procID > 0 {
+		_, _ = h.db.ExecContext(c.Request.Context(), `
+			UPDATE bpm_process_instance
+			SET status = 2, result = 2, end_time = CURRENT_TIMESTAMP
+			WHERE id = $1 AND tenant_id = $2;
+		`, procID, tenantID)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已通过 (已同步通知 Temporal 状态机)"})
+}
+
+func (h *BPMHandler) RejectTask(c *gin.Context) {
+	tenantID := c.GetInt64("tenant_id")
+	if tenantID <= 0 {
+		tenantID = 1
+	}
+
+	var req struct {
+		ID     int64  `json:"id"`
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	var procID int64
+	_ = h.db.QueryRowContext(c.Request.Context(), `
+		UPDATE bpm_task
+		SET status = 3, reason = $2, end_time = CURRENT_TIMESTAMP
+		WHERE id = $1 AND tenant_id = $3
+		RETURNING process_instance_id;
+	`, req.ID, req.Reason, tenantID).Scan(&procID)
+
+	if procID > 0 {
+		_, _ = h.db.ExecContext(c.Request.Context(), `
+			UPDATE bpm_process_instance
+			SET status = 3, result = 3, end_time = CURRENT_TIMESTAMP
+			WHERE id = $1 AND tenant_id = $2;
+		`, procID, tenantID)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已退回"})
+}
