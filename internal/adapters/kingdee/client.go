@@ -41,12 +41,20 @@ func NewClient(baseURL, dbID, user, appID, appSecret string) *Client {
 	}
 }
 
-// Login 登录金蝶并维持 Cookie 会话
+// KingdeeEmployee 金蝶员工简明信息
+type KingdeeEmployee struct {
+	UserID   string `json:"userId"`
+	Name     string `json:"name"`
+	DeptName string `json:"deptName"`
+	FID      string `json:"fid"`
+}
+
+// Login 登录金蝶并维持 Cookie 会话 (使用 LoginByAppSecret.common.kdsvc)
 func (c *Client) Login(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	url := c.baseURL + "/k3cloud/Kingdee.BOS.WebApi.ServicesStub.AuthService.ValidateUser.common.kdsvc"
+	endpoint := c.baseURL + "/k3cloud/Kingdee.BOS.WebApi.ServicesStub.AuthService.LoginByAppSecret.common.kdsvc"
 	payload := map[string]interface{}{
 		"acctID":    c.dbID,
 		"username":  c.user,
@@ -56,7 +64,7 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	bodyBytes, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
 	}
@@ -67,6 +75,10 @@ func (c *Client) Login(ctx context.Context) error {
 		return fmt.Errorf("kingdee login request failed: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("kingdee HTTP %d", resp.StatusCode)
+	}
 
 	respBody, _ := io.ReadAll(resp.Body)
 	var res map[string]interface{}
@@ -80,7 +92,93 @@ func (c *Client) Login(ctx context.Context) error {
 		return nil
 	}
 
-	return fmt.Errorf("kingdee login failed: %s", string(respBody))
+	msg := "认证未通过"
+	if m, ok := res["Message"].(string); ok && m != "" {
+		msg = m
+	}
+	return fmt.Errorf("kingdee login failed: %s", msg)
+}
+
+// TestConnection 执行金蝶真实 WebAPI 登录连通性测试
+func (c *Client) TestConnection(ctx context.Context) (latencyMs int64, ok bool, message string) {
+	start := time.Now()
+	err := c.Login(ctx)
+	latencyMs = time.Since(start).Milliseconds()
+	if err != nil {
+		return latencyMs, false, fmt.Sprintf("金蝶连接测试失败 (%dms): %s", latencyMs, err.Error())
+	}
+	return latencyMs, true, fmt.Sprintf("金蝶 WebAPI 认证连通成功！耗时: %dms (账套: %s)", latencyMs, c.dbID)
+}
+
+// QueryEmployees 调用 ExecuteBillQuery 查询金蝶 BD_Empinfo 员工清单
+func (c *Client) QueryEmployees(ctx context.Context) ([]KingdeeEmployee, error) {
+	if !c.loggedIn {
+		if err := c.Login(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	endpoint := c.baseURL + "/k3cloud/Kingdee.BOS.WebApi.ServicesStub.DynamicFormService.ExecuteBillQuery.common.kdsvc"
+	queryParam := map[string]interface{}{
+		"FormId":       "BD_Empinfo",
+		"FieldKeys":    "FID,FNumber,FName,FPostDept.FName",
+		"FilterString": "",
+		"TopRowCount":  0,
+		"Limit":        500,
+	}
+	payloadBytes, _ := json.Marshal(map[string]interface{}{
+		"parameters": []interface{}{queryParam},
+	})
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	var rows [][]interface{}
+	if err := json.Unmarshal(respBytes, &rows); err != nil {
+		return nil, fmt.Errorf("parse kingdee employee rows failed: %w", err)
+	}
+
+	unique := make(map[string]int)
+	var out []KingdeeEmployee
+	for _, r := range rows {
+		if len(r) < 3 {
+			continue
+		}
+		fid := strings.TrimSpace(fmt.Sprintf("%v", r[0]))
+		fNumber := strings.TrimSpace(fmt.Sprintf("%v", r[1]))
+		fName := strings.TrimSpace(fmt.Sprintf("%v", r[2]))
+		deptName := ""
+		if len(r) > 3 && r[3] != nil {
+			deptName = strings.TrimSpace(fmt.Sprintf("%v", r[3]))
+		}
+		if fNumber == "" || fNumber == "<nil>" || fName == "" || fName == "<nil>" {
+			continue
+		}
+		if idx, exists := unique[fNumber]; exists {
+			if out[idx].DeptName == "" && deptName != "" {
+				out[idx].DeptName = deptName
+			}
+			continue
+		}
+		unique[fNumber] = len(out)
+		out = append(out, KingdeeEmployee{
+			UserID:   fNumber,
+			Name:     fName,
+			DeptName: deptName,
+			FID:      fid,
+		})
+	}
+	return out, nil
 }
 
 // AuditDocument 审核金蝶单据
