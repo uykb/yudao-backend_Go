@@ -338,15 +338,6 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 		}
 	}
 
-	// 若重算包含最近48小时内日期，先顺手补拉一次海康云端流水，防止遗漏推送
-	if h.hikService != nil && !endDate.Before(now.AddDate(0, 0, -3)) {
-		pullStart := startDate
-		if pullStart.Before(now.AddDate(0, 0, -7)) {
-			pullStart = now.AddDate(0, 0, -3)
-		}
-		_, _ = h.hikService.PullAndCompensateRawRecords(c.Request.Context(), tenantID, pullStart, endDate, empNo, "", factory)
-	}
-
 	res, err := h.useCase.Recalculate(c.Request.Context(), attendance.RecalculateRequest{
 		TenantID:    tenantID,
 		StartDate:   startDate,
