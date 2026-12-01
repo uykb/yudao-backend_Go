@@ -39,11 +39,15 @@ func CORSMiddleware() gin.HandlerFunc {
 func TenantMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
-		// 放行健康检查、外部 Webhook、租户查询与验证码接口、WebSocket 及监控探针
+		// 放行健康检查、外部 Webhook (飞书/海康)、租户查询与验证码接口、WebSocket 及监控探针
 		if path == "/health" || path == "/metrics" || path == "/infra/ws" || strings.HasPrefix(path, "/infra/ws") ||
 			strings.HasPrefix(path, "/admin-api/infra/ws") ||
 			path == "/webhook" || (len(path) > 9 && path[:9] == "/webhook/") ||
 			strings.Contains(path, "feishu/webhook") ||
+			strings.HasPrefix(path, "/admin-api/attendance/device/hik-push") ||
+			strings.HasPrefix(path, "/admin-api/attendance/device/webhook") ||
+			strings.HasPrefix(path, "/attendance/device/hik-push") ||
+			strings.HasPrefix(path, "/attendance/device/webhook") ||
 			strings.HasPrefix(path, "/admin-api/system/tenant/") ||
 			strings.HasPrefix(path, "/admin-api/system/captcha/") ||
 			strings.HasPrefix(path, "/admin-api/system/auth/") {

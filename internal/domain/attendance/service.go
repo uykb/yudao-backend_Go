@@ -83,20 +83,30 @@ func (s *Service) Recalculate(ctx context.Context, req RecalculateRequest) (*Rec
 
 	// 4. 执行状态机跑批计算
 	var calculatedSummaries []DailySummary
+	summaryMap := make(map[string]*DailySummary, len(employees))
 	daysCount := 0
 
 	for cur := req.StartDate; !cur.After(req.EndDate); cur = cur.AddDate(0, 0, 1) {
 		daysCount++
+		prevDate := cur.AddDate(0, 0, -1)
+		prevDateStr := prevDate.Format("2006-01-02")
+		curDateStr := cur.Format("2006-01-02")
+
 		for _, emp := range employees {
 			key := fmt.Sprintf("%s:%s", emp.FactoryName, emp.EmployeeNo)
 			empPunches := punchMap[key]
 
-			// 获取前一日汇总以处理跨天夜班衔接
-			prevDate := cur.AddDate(0, 0, -1)
-			prevSummary, _ := s.sumRepo.GetSummary(ctx, req.TenantID, prevDate, emp.EmployeeNo, emp.FactoryName)
+			// 优先取本次循环前一日刚算出的汇总，首日才回表查 prevDate
+			prevKey := fmt.Sprintf("%s:%s", key, prevDateStr)
+			prevSummary, ok := summaryMap[prevKey]
+			if !ok {
+				prevSummary, _ = s.sumRepo.GetSummary(ctx, req.TenantID, prevDate, emp.EmployeeNo, emp.FactoryName)
+			}
 
 			// 执行领域状态机运算 (纯内存，微秒级)
 			summary := calc.CalculateEmployeeDay(emp, cur, empPunches, prevSummary)
+			summaryCopy := summary
+			summaryMap[fmt.Sprintf("%s:%s", key, curDateStr)] = &summaryCopy
 			calculatedSummaries = append(calculatedSummaries, summary)
 		}
 	}

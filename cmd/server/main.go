@@ -21,6 +21,7 @@ import (
 
 	"yw-attendance-engine/configs"
 	httpAdapter "yw-attendance-engine/internal/adapters/handlers/http"
+	"yw-attendance-engine/internal/adapters/hikvision"
 	"yw-attendance-engine/internal/adapters/repositories"
 	"yw-attendance-engine/internal/domain/attendance"
 	crmDomain "yw-attendance-engine/internal/domain/crm"
@@ -93,9 +94,10 @@ func main() {
 		log.Fatalf("[FATAL] Failed to initialize GORM (%s): %v", cfg.DBDriver, err)
 	}
 
-	// 考勤核心 & UI + Excel 导出处理器
+	// 考勤核心 & 海康云端对接服务 + UI + Excel 导出处理器
+	hikService := hikvision.NewService(db, rdb, service)
 	handler := httpAdapter.NewHandler(service)
-	attUIHandler := httpAdapter.NewAttendanceUIHandler(db, service)
+	attUIHandler := httpAdapter.NewAttendanceUIHandler(db, service, hikService)
 
 	// CRM 客户 & 合同处理器
 	customerRepo := repositories.NewGORMCustomerRepo(gormDB)
@@ -138,7 +140,11 @@ func main() {
 		WriteTimeout: 60 * time.Second,
 	}
 
-	// 5. 异步启动 HTTP 服务
+	// 5. 启动后台海康云端补偿拉取与定时考勤核算任务 + HTTP 服务
+	schedulerCtx, schedulerCancel := context.WithCancel(context.Background())
+	defer schedulerCancel()
+	go hikService.StartBackgroundScheduler(schedulerCtx)
+
 	go func() {
 		log.Printf("[INFO] Yaowei Unified Core Engine listening on port %s (DB: %s)", cfg.Port, cfg.DBDriver)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -150,6 +156,7 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
+	schedulerCancel()
 	log.Println("[INFO] Shutting down Unified Core Engine gracefully...")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
