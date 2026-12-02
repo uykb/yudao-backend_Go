@@ -2,19 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
-	gormMySQL "gorm.io/driver/mysql"
+	"golang.org/x/crypto/acme/autocert"
 	gormPG "gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormLogger "gorm.io/gorm/logger"
@@ -32,21 +33,20 @@ func main() {
 
 	log.Printf("[INFO] Initializing Yaowei Unified Core Engine (Go DDD Hexagonal) [DB=%s]...", cfg.DBDriver)
 
-	// 1. 初始化数据库连接池
-	sqlDriverName := "pgx"
-	if cfg.DBDriver == "mysql" {
-		sqlDriverName = "mysql"
+	// 1. 初始化数据库连接池 (低内存调优: 严格控制最大连接数与空闲连接)
+	if cfg.DBDriver != "postgres" {
+		log.Fatalf("[FATAL] Unsupported DB_DRIVER %q: production build only bundles PostgreSQL driver", cfg.DBDriver)
 	}
 
-	db, err := sql.Open(sqlDriverName, cfg.DBDSN)
+	db, err := sql.Open("pgx", cfg.DBDSN)
 	if err != nil {
 		log.Fatalf("[FATAL] Failed to open database (%s): %v", cfg.DBDriver, err)
 	}
 	defer db.Close()
 
-	db.SetMaxOpenConns(12)
-	db.SetMaxIdleConns(6)
-	db.SetConnMaxIdleTime(3 * time.Minute)
+	db.SetMaxOpenConns(5)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(10 * time.Minute)
 
 	if err := db.Ping(); err != nil {
@@ -74,22 +74,11 @@ func main() {
 	}
 
 	// 3. 组装六边形依赖关系 (DDD 依赖倒置：Adapter -> Port -> Domain)
-	var service *attendance.Service
-	var gormDB *gorm.DB
-
-	if cfg.DBDriver == "postgres" {
-		pgRepo := repositories.NewPGAttendanceRepo(db)
-		service = attendance.NewService(pgRepo, pgRepo, pgRepo, pgRepo)
-		gormDB, err = gorm.Open(gormPG.New(gormPG.Config{Conn: db}), &gorm.Config{
-			Logger: gormLogger.Default.LogMode(gormLogger.Silent),
-		})
-	} else {
-		mysqlRepo := repositories.NewMySQLAttendanceRepo(db)
-		service = attendance.NewService(mysqlRepo, mysqlRepo, mysqlRepo, mysqlRepo)
-		gormDB, err = gorm.Open(gormMySQL.New(gormMySQL.Config{Conn: db}), &gorm.Config{
-			Logger: gormLogger.Default.LogMode(gormLogger.Silent),
-		})
-	}
+	pgRepo := repositories.NewPGAttendanceRepo(db)
+	service := attendance.NewService(pgRepo, pgRepo, pgRepo, pgRepo)
+	gormDB, err := gorm.Open(gormPG.New(gormPG.Config{Conn: db}), &gorm.Config{
+		Logger: gormLogger.Default.LogMode(gormLogger.Silent),
+	})
 	if err != nil {
 		log.Fatalf("[FATAL] Failed to initialize GORM (%s): %v", cfg.DBDriver, err)
 	}
@@ -133,24 +122,118 @@ func main() {
 	bpmHandler.RegisterRoutes(router)
 	infraHandler.RegisterRoutes(router)
 
+	// 4.1 原生接管 CAD 静态模型缓存目录与移动端 /m 301 重定向 (替代 Caddy)
+	cadCacheDir := os.Getenv("CAD_CACHE_DIR")
+	if cadCacheDir == "" {
+		cadCacheDir = "/opt/yudao/script/cad_cache"
+	}
+	cadFileServer := http.StripPrefix("/cad-models", http.FileServer(http.Dir(cadCacheDir)))
+	cadHandler := func(c *gin.Context) {
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			c.AbortWithStatus(http.StatusMethodNotAllowed)
+			return
+		}
+		c.Writer.Header().Del("Access-Control-Allow-Credentials")
+		c.Header("Access-Control-Allow-Origin", "*")
+		c.Header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+		c.Header("Cache-Control", "public, max-age=86400")
+		cadFileServer.ServeHTTP(c.Writer, c.Request)
+	}
+	router.GET("/cad-models/*filepath", cadHandler)
+	router.HEAD("/cad-models/*filepath", cadHandler)
+
+	redirectMobile := func(c *gin.Context) {
+		c.Redirect(http.StatusMovedPermanently, "https://m.uykb.eu.org/")
+	}
+	router.Any("/m", redirectMobile)
+	router.Any("/m/*filepath", redirectMobile)
+
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
 		Handler:      router,
 		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		WriteTimeout: 120 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
-	// 5. 启动后台海康云端补偿拉取与定时考勤核算任务 + HTTP 服务
+	// 5. 启动后台海康云端补偿拉取与定时考勤核算任务 + HTTP/HTTPS 服务
 	schedulerCtx, schedulerCancel := context.WithCancel(context.Background())
 	defer schedulerCancel()
 	go hikService.StartBackgroundScheduler(schedulerCtx)
 
 	go func() {
-		log.Printf("[INFO] Yaowei Unified Core Engine listening on port %s (DB: %s)", cfg.Port, cfg.DBDriver)
+		log.Printf("[INFO] Yaowei Unified Core Engine listening on HTTP port %s (DB: %s)", cfg.Port, cfg.DBDriver)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[FATAL] Listen error: %s\n", err)
 		}
 	}()
+
+	servers := []*http.Server{srv}
+	if strings.EqualFold(os.Getenv("ENABLE_TLS"), "true") {
+		certDir := os.Getenv("CERT_DIR")
+		if certDir == "" {
+			certDir = "/opt/yw-attendance-engine/certs"
+		}
+		if err := os.MkdirAll(certDir, 0700); err != nil {
+			log.Fatalf("[FATAL] Failed to prepare CERT_DIR (%s): %v", certDir, err)
+		}
+		tlsHostsRaw := os.Getenv("TLS_HOSTS")
+		if tlsHostsRaw == "" {
+			tlsHostsRaw = "crm.gzyaowei.cn,api.uykb.eu.org"
+		}
+		var tlsHosts []string
+		for _, h := range strings.Split(tlsHostsRaw, ",") {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				tlsHosts = append(tlsHosts, trimmed)
+			}
+		}
+
+		certManager := &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(tlsHosts...),
+			Cache:      autocert.DirCache(certDir),
+		}
+
+		httpRedirectSrv := &http.Server{
+			Addr: ":80",
+			Handler: certManager.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Host == "" {
+					http.Error(w, "Bad Request", http.StatusBadRequest)
+					return
+				}
+				http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
+			})),
+			ReadTimeout:  15 * time.Second,
+			WriteTimeout: 15 * time.Second,
+			IdleTimeout:  30 * time.Second,
+		}
+
+		tlsCfg := certManager.TLSConfig()
+		tlsCfg.MinVersion = tls.VersionTLS12
+		httpsSrv := &http.Server{
+			Addr:         ":443",
+			Handler:      router,
+			TLSConfig:    tlsCfg,
+			ReadTimeout:  30 * time.Second,
+			WriteTimeout: 120 * time.Second,
+			IdleTimeout:  60 * time.Second,
+		}
+
+		servers = append(servers, httpRedirectSrv, httpsSrv)
+
+		go func() {
+			log.Printf("[INFO] HTTP-01 ACME & HTTPS redirect listening on :80")
+			if err := httpRedirectSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("[FATAL] HTTP :80 listen error: %v", err)
+			}
+		}()
+		go func() {
+			log.Printf("[INFO] Native HTTPS (autocert) listening on :443 for hosts %v (cache=%s)", tlsHosts, certDir)
+			if err := httpsSrv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("[FATAL] HTTPS :443 listen error: %v", err)
+			}
+		}()
+	}
 
 	// 6. 优雅退出 (Graceful Shutdown)
 	quit := make(chan os.Signal, 1)
@@ -161,8 +244,10 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("[ERROR] Server forced to shutdown: %v", err)
+	for _, s := range servers {
+		if err := s.Shutdown(ctx); err != nil {
+			log.Printf("[ERROR] Server (%s) forced to shutdown: %v", s.Addr, err)
+		}
 	}
 	log.Println("[INFO] Unified Core Engine stopped cleanly.")
 }
