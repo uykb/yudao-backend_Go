@@ -911,20 +911,20 @@ func buildDetailSheet(
 		_ = f.SetCellValue(sheet, c10, s.EarlyMinutes)
 		_ = f.SetCellStyle(sheet, c10, c10, rowStyle)
 
-		// 11. 上班打卡时间
+		// 11. 上班打卡时间 (仅保留时分秒，前面已有归属工作日)
 		c11, _ := excelize.CoordinatesToCellName(12, rowIdx)
 		inStr := ""
 		if s.ClockInTime.Valid {
-			inStr = s.ClockInTime.Time.Format("2006-01-02 15:04:05")
+			inStr = s.ClockInTime.Time.Format("15:04:05")
 		}
 		_ = f.SetCellValue(sheet, c11, inStr)
 		_ = f.SetCellStyle(sheet, c11, c11, rowStyle)
 
-		// 12. 下班打卡时间
+		// 12. 下班打卡时间 (仅保留时分秒，前面已有归属工作日)
 		c12, _ := excelize.CoordinatesToCellName(13, rowIdx)
 		outStr := ""
 		if s.ClockOutTime.Valid {
-			outStr = s.ClockOutTime.Time.Format("2006-01-02 15:04:05")
+			outStr = s.ClockOutTime.Time.Format("15:04:05")
 		}
 		_ = f.SetCellValue(sheet, c12, outStr)
 		_ = f.SetCellStyle(sheet, c12, c12, rowStyle)

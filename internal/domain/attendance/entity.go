@@ -39,20 +39,28 @@ type Employee struct {
 	EntryDate   *time.Time `json:"entry_date"`
 }
 
+// MealBreak 就餐扣除时段
+type MealBreak struct {
+	StartTime string `json:"start_time"` // "12:00:00"
+	EndTime   string `json:"end_time"`   // "12:30:00"
+	IsNextDay bool   `json:"is_next_day"`
+}
+
 // ShiftRule 班次规则定义
 type ShiftRule struct {
-	ShiftCode           ShiftCode `json:"shift_code"`
-	ShiftName           string    `json:"shift_name"`
-	StartTime           string    `json:"start_time"`              // "08:00:00"
-	EndTime             string    `json:"end_time"`                // "20:00:00"
-	IsCrossDay          bool      `json:"is_cross_day"`            // 是否跨天
-	ClockInWindowStart  string    `json:"clock_in_window_start"`   // "06:30:00"
-	ClockInWindowEnd    string    `json:"clock_in_window_end"`     // "10:00:00"
-	ClockOutWindowStart string    `json:"clock_out_window_start"`  // "19:30:00"
-	ClockOutWindowEnd   string    `json:"clock_out_window_end"`    // "22:30:00"
-	LateTolerance       int       `json:"late_tolerance_minutes"`  // 迟到容差(分)
-	EarlyTolerance      int       `json:"early_tolerance_minutes"` // 早退容差(分)
-	StandardWorkHours   float64   `json:"standard_work_hours"`     // 12.0
+	ShiftCode           ShiftCode   `json:"shift_code"`
+	ShiftName           string      `json:"shift_name"`
+	StartTime           string      `json:"start_time"`              // "08:00:00"
+	EndTime             string      `json:"end_time"`                // "20:00:00"
+	IsCrossDay          bool        `json:"is_cross_day"`            // 是否跨天
+	ClockInWindowStart  string      `json:"clock_in_window_start"`   // "06:30:00"
+	ClockInWindowEnd    string      `json:"clock_in_window_end"`     // "10:00:00"
+	ClockOutWindowStart string      `json:"clock_out_window_start"`  // "19:30:00"
+	ClockOutWindowEnd   string      `json:"clock_out_window_end"`    // "22:30:00"
+	LateTolerance       int         `json:"late_tolerance_minutes"`  // 迟到容差(分)
+	EarlyTolerance      int         `json:"early_tolerance_minutes"` // 早退容差(分)
+	StandardWorkHours   float64     `json:"standard_work_hours"`     // 白班11.0 / 晚班11.5
+	MealBreaks          []MealBreak `json:"meal_breaks"`             // 就餐扣除时段
 }
 
 // RawPunch 海康原始打卡记录 (严格匹配 attendance_raw_record 表结构)

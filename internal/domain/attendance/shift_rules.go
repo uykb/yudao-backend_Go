@@ -13,7 +13,11 @@ var DefaultDayShiftRule = ShiftRule{
 	ClockOutWindowEnd:   "22:30:00",
 	LateTolerance:       0,
 	EarlyTolerance:      0,
-	StandardWorkHours:   12.0,
+	StandardWorkHours:   11.0,
+	MealBreaks: []MealBreak{
+		{StartTime: "12:00:00", EndTime: "12:30:00", IsNextDay: false},
+		{StartTime: "18:00:00", EndTime: "18:30:00", IsNextDay: false},
+	},
 }
 
 // DefaultNightShiftRule 默认车间生产晚班
@@ -29,5 +33,8 @@ var DefaultNightShiftRule = ShiftRule{
 	ClockOutWindowEnd:   "10:30:00",
 	LateTolerance:       0,
 	EarlyTolerance:      0,
-	StandardWorkHours:   12.0,
+	StandardWorkHours:   11.5,
+	MealBreaks: []MealBreak{
+		{StartTime: "00:00:00", EndTime: "00:30:00", IsNextDay: true},
+	},
 }

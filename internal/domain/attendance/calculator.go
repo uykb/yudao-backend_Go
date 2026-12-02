@@ -147,8 +147,8 @@ func (c *Calculator) CalculateEmployeeDay(
 		// 上班卡：当日 18:00 ~ 23:59:59 取最早
 		inWindowStart := time.Date(year, month, day, 18, 0, 0, 0, loc)
 		inWindowEnd := dayEnd
-		// 下班卡：次日 04:00 ~ 10:30 取最晚
-		outWindowStart := time.Date(year, month, day+1, 4, 0, 0, 0, loc)
+		// 下班卡：次日 00:00 ~ 10:30 取最晚
+		outWindowStart := time.Date(year, month, day+1, 0, 0, 0, 0, loc)
 		outWindowEnd := nextMorningCutoff
 
 		for _, p := range validPunches {
@@ -163,6 +163,19 @@ func (c *Calculator) CalculateEmployeeDay(
 				if clockOut == nil || pt.After(clockOut.PunchTime) {
 					pCopy := p
 					clockOut = &pCopy
+				}
+			}
+		}
+		// 兼容当日 22:30 后提前离厂且次日凌晨无卡的晚班早退场景 (例如 23:00 / 23:56)
+		if clockOut == nil && clockIn != nil {
+			lateNightOutStart := time.Date(year, month, day, 22, 30, 0, 0, loc)
+			for _, p := range targetDatePunches {
+				pt := p.PunchTime
+				if (pt.After(lateNightOutStart) || pt.Equal(lateNightOutStart)) && pt.After(clockIn.PunchTime) {
+					if clockOut == nil || pt.After(clockOut.PunchTime) {
+						pCopy := p
+						clockOut = &pCopy
+					}
 				}
 			}
 		}
@@ -207,11 +220,14 @@ func (c *Calculator) evaluateStatusAndHours(
 
 	if rule.IsCrossDay {
 		stdStartTime = parseTimeToDate(targetDate, rule.StartTime, loc)
-		stdEndTime = parseTimeToDate(targetDate.Add(24*time.Hour), rule.EndTime, loc)
+		stdEndTime = parseTimeToDate(targetDate.AddDate(0, 0, 1), rule.EndTime, loc)
 	} else {
 		stdStartTime = parseTimeToDate(targetDate, rule.StartTime, loc)
 		stdEndTime = parseTimeToDate(targetDate, rule.EndTime, loc)
 	}
+
+	s.LateMinutes = 0
+	s.EarlyMinutes = 0
 
 	if s.ClockInTime == nil && s.ClockOutTime == nil {
 		s.Status = StatusAbsent // 6: 旷工/无打卡
@@ -231,36 +247,72 @@ func (c *Calculator) evaluateStatusAndHours(
 		return
 	}
 
-	// 双卡均存在，计算工时
-	dur := s.ClockOutTime.Sub(*s.ClockInTime)
-	hours := math.Round(dur.Hours()*10) / 10 // 保留1位小数
-	maxHours := rule.StandardWorkHours
-	if maxHours <= 0 {
-		maxHours = 12.0
-	}
-	if hours > maxHours {
-		hours = maxHours
-	}
-	if hours < 0 {
-		hours = 0
-	}
-	s.ActualWorkHours = hours
-
-	// 计算迟到 (允许容差)
-	if s.ClockInTime.After(stdStartTime) {
-		lateMin := int(s.ClockInTime.Sub(stdStartTime).Minutes())
+	// 计算迟到 (精确到分钟且满1分钟起算，按 ceil 向上取整至分钟)
+	if secLate := int(s.ClockInTime.Sub(stdStartTime).Seconds()); secLate >= 60 {
+		lateMin := int(math.Ceil(float64(secLate) / 60.0))
 		if lateMin > rule.LateTolerance {
 			s.LateMinutes = lateMin
 		}
 	}
 
-	// 计算早退 (允许容差)
-	if s.ClockOutTime.Before(stdEndTime) {
-		earlyMin := int(stdEndTime.Sub(*s.ClockOutTime).Minutes())
+	// 计算早退 (早于标准下班时间即向上取整至分钟，早退1秒也算1分钟)
+	if secEarly := int(stdEndTime.Sub(*s.ClockOutTime).Seconds()); secEarly > 0 {
+		earlyMin := int(math.Ceil(float64(secEarly) / 60.0))
 		if earlyMin > rule.EarlyTolerance {
 			s.EarlyMinutes = earlyMin
 		}
 	}
+
+	// 双卡均存在，计算实际工时：
+	// 1) 迟到、早退 1 分钟也按半小时向上取整扣减 (收敛有效出勤区间 [effStart, effEnd])
+	effStart := stdStartTime
+	if s.LateMinutes > 0 {
+		penaltySteps := (s.LateMinutes + 29) / 30
+		effStart = stdStartTime.Add(time.Duration(penaltySteps*30) * time.Minute)
+	}
+	effEnd := stdEndTime
+	if s.EarlyMinutes > 0 {
+		penaltySteps := (s.EarlyMinutes + 29) / 30
+		effEnd = stdEndTime.Add(-time.Duration(penaltySteps*30) * time.Minute)
+	}
+
+	var hours float64
+	if effEnd.After(effStart) {
+		workDur := effEnd.Sub(effStart)
+		// 2) 扣除与有效出勤区间重叠的就餐时间 (白班 12:00-12:30 + 18:00-18:30 共1h -> 11h; 晚班 00:00-00:30 0.5h -> 11.5h)
+		mealBreaks := rule.MealBreaks
+		if len(mealBreaks) == 0 {
+			if rule.ShiftCode == ShiftNight {
+				mealBreaks = DefaultNightShiftRule.MealBreaks
+			} else {
+				mealBreaks = DefaultDayShiftRule.MealBreaks
+			}
+		}
+		for _, mb := range mealBreaks {
+			mBase := targetDate
+			if mb.IsNextDay {
+				mBase = targetDate.AddDate(0, 0, 1)
+			}
+			mStart := parseTimeToDate(mBase, mb.StartTime, loc)
+			mEnd := parseTimeToDate(mBase, mb.EndTime, loc)
+			ovStart := effStart
+			if mStart.After(ovStart) {
+				ovStart = mStart
+			}
+			ovEnd := effEnd
+			if mEnd.Before(ovEnd) {
+				ovEnd = mEnd
+			}
+			if ovEnd.After(ovStart) {
+				workDur -= ovEnd.Sub(ovStart)
+			}
+		}
+		hours = math.Round(workDur.Hours()*10) / 10
+		if hours < 0 {
+			hours = 0
+		}
+	}
+	s.ActualWorkHours = hours
 
 	if s.LateMinutes > 0 && s.EarlyMinutes > 0 {
 		s.Status = StatusLateAndEarly // 3

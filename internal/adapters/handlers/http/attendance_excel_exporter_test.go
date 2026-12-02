@@ -128,4 +128,13 @@ func TestExcelExportStructure(t *testing.T) {
 	outPath := filepath.Join("..", "..", "..", "..", "test_generated_export.xlsx")
 	err = f.SaveAs(outPath)
 	require.NoError(t, err)
+
+	// 验证明细表的上班/下班打卡时间仅保留时间 (HH:mm:ss)，不含年月日
+	inVal, err := f.GetCellValue(sheet2, "L2")
+	require.NoError(t, err)
+	assert.Equal(t, "19:45:00", inVal)
+
+	outVal, err := f.GetCellValue(sheet2, "M2")
+	require.NoError(t, err)
+	assert.Equal(t, "08:00:00", outVal)
 }
