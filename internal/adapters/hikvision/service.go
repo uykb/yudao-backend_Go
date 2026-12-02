@@ -457,7 +457,7 @@ func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID i
 		}
 		body := map[string]interface{}{
 			"personName": name,
-			"jobNumber":  empNo,
+			"jobNumber":  attendance.StripFactoryPrefix(empNo),
 			"phone":      mobile,
 			"departNo":   "BM0001",
 			"sex":        sex,
@@ -568,38 +568,46 @@ func (s *Service) PullAndCompensateRawRecords(
 	}
 
 	totalSaved := 0
-	affectedDates := make(map[string]time.Time)
+	affectedByFactory := make(map[string]map[string]time.Time)
 
 	for _, fCode := range factories {
 		saved, dates := s.pullFactoryRawRecords(ctx, tenantID, startDate, endDate, employeeNo, employeeName, fCode)
 		totalSaved += saved
-		for k, d := range dates {
-			affectedDates[k] = d
+		if len(dates) > 0 {
+			affectedByFactory[fCode] = dates
 		}
 	}
 
-	// Recalculate attendance summaries for all affected dates (plus start..end if today/recent)
-	if len(affectedDates) > 0 && s.useCase != nil {
-		var minD, maxD time.Time
-		for _, d := range affectedDates {
-			if minD.IsZero() || d.Before(minD) {
-				minD = d
+	// Recalculate attendance summaries per factory so shared raw jobNumbers/prefixes stay isolated cleanly.
+	if s.useCase != nil {
+		for fCode, dates := range affectedByFactory {
+			var minD, maxD time.Time
+			for _, d := range dates {
+				if minD.IsZero() || d.Before(minD) {
+					minD = d
+				}
+				if maxD.IsZero() || d.After(maxD) {
+					maxD = d
+				}
 			}
-			if maxD.IsZero() || d.After(maxD) {
-				maxD = d
+			// Include prev day for overnight night shifts completed before 10:30
+			calcStart := minD.AddDate(0, 0, -1)
+			fName := factoryNameFromCode(fCode)
+			reqEmpNo := ""
+			if strings.TrimSpace(employeeNo) != "" {
+				reqEmpNo = attendance.FormatFactoryEmployeeNo(employeeNo, fName)
 			}
-		}
-		// Include prev day for overnight night shifts completed before 10:30
-		calcStart := minD.AddDate(0, 0, -1)
-		if _, err := s.useCase.Recalculate(ctx, attendance.RecalculateRequest{
-			TenantID:   tenantID,
-			StartDate:  calcStart,
-			EndDate:    maxD,
-			EmployeeNo: strings.TrimSpace(employeeNo),
-		}); err != nil {
-			log.Printf("[Hikvision][Pull] Recalculate error (%s..%s): %v", calcStart.Format("2006-01-02"), maxD.Format("2006-01-02"), err)
-		} else {
-			s.markRawProcessed(ctx, tenantID, calcStart, maxD.AddDate(0, 0, 1))
+			if _, err := s.useCase.Recalculate(ctx, attendance.RecalculateRequest{
+				TenantID:    tenantID,
+				StartDate:   calcStart,
+				EndDate:     maxD,
+				EmployeeNo:  reqEmpNo,
+				FactoryName: fName,
+			}); err != nil {
+				log.Printf("[Hikvision][%s][Pull] Recalculate error (%s..%s): %v", fCode, calcStart.Format("2006-01-02"), maxD.Format("2006-01-02"), err)
+			} else {
+				s.markRawProcessed(ctx, tenantID, calcStart, maxD.AddDate(0, 0, 1))
+			}
 		}
 	}
 
@@ -633,11 +641,14 @@ func (s *Service) pullFactoryRawRecords(
 	}
 
 	var targetHikPersonNo string
-	if strings.TrimSpace(employeeNo) != "" {
+	reqEmpTrimmed := strings.TrimSpace(employeeNo)
+	prefixedTargetEmpNo := ""
+	if reqEmpTrimmed != "" {
+		prefixedTargetEmpNo = attendance.FormatFactoryEmployeeNo(reqEmpTrimmed, targetFactoryName)
 		_ = s.db.QueryRowContext(ctx, `
 			SELECT COALESCE(hik_person_no,'') FROM attendance_employee
-			WHERE tenant_id = $1 AND deleted = false AND employee_no = $2 AND factory_name = $3
-			LIMIT 1`, tenantID, strings.TrimSpace(employeeNo), targetFactoryName).Scan(&targetHikPersonNo)
+			WHERE tenant_id = $1 AND deleted = false AND (employee_no = $2 OR employee_no = $3) AND factory_name = $4
+			LIMIT 1`, tenantID, prefixedTargetEmpNo, reqEmpTrimmed, targetFactoryName).Scan(&targetHikPersonNo)
 	}
 
 	totalSaved := 0
@@ -739,8 +750,10 @@ func (s *Service) pullFactoryRawRecords(
 				if !isSpecified && strings.Contains(deptName, "飞书") {
 					continue
 				}
-				if strings.TrimSpace(employeeNo) != "" {
-					if !strings.EqualFold(strings.TrimSpace(employeeNo), strings.TrimSpace(recordEmpNo)) &&
+				if reqEmpTrimmed != "" {
+					prefixedRecordNo := attendance.FormatFactoryEmployeeNo(recordEmpNo, targetFactoryName)
+					if !strings.EqualFold(prefixedTargetEmpNo, prefixedRecordNo) &&
+						!strings.EqualFold(attendance.StripFactoryPrefix(reqEmpTrimmed), attendance.StripFactoryPrefix(recordEmpNo)) &&
 						!(targetHikPersonNo != "" && targetHikPersonNo == personNo) {
 						continue
 					}
@@ -751,6 +764,9 @@ func (s *Service) pullFactoryRawRecords(
 					}
 				}
 
+				if recordEmpNo != "" {
+					recordEmpNo = attendance.FormatFactoryEmployeeNo(recordEmpNo, targetFactoryName)
+				}
 				if recordEmpNo != "" && personName != "" {
 					recordEmpNo = s.ensureEmployee(ctx, tenantID, recordEmpNo, personName, targetFactoryName, deptName, photo, personNo, cur)
 				}
@@ -916,6 +932,7 @@ func (s *Service) processOfficialEvent(
 	if empNo == "" {
 		empNo = getString(eventInfo, "personNo")
 	}
+	empNo = attendance.FormatFactoryEmployeeNo(empNo, factoryName)
 	personName := getString(eventInfo, "personName")
 	personNo := getString(eventInfo, "personNo")
 	picURL := getString(eventInfo, "picUrl")
@@ -1029,6 +1046,7 @@ func (s *Service) processSingleEvent(ctx context.Context, tenantID int64, item m
 	} else {
 		factoryName = "鳌头厂区"
 	}
+	empNo = attendance.FormatFactoryEmployeeNo(empNo, factoryName)
 	if empNo != "" {
 		_ = s.db.QueryRowContext(ctx, `SELECT name FROM attendance_employee WHERE tenant_id = $1 AND employee_no = $2 AND factory_name = $3 AND deleted = false LIMIT 1`,
 			tenantID, empNo, factoryName).Scan(&empName)
@@ -1103,12 +1121,23 @@ func (s *Service) ensureEmployee(
 	empNo, name, factoryName, deptName, faceURL, personNo string,
 	curDate time.Time,
 ) string {
+	prefixedNo := attendance.FormatFactoryEmployeeNo(empNo, factoryName)
 	var existingNo string
+	if strings.TrimSpace(personNo) != "" {
+		err := s.db.QueryRowContext(ctx, `
+			SELECT employee_no FROM attendance_employee
+			WHERE tenant_id = $1 AND deleted = false AND hik_person_no = $2 AND factory_name = $3
+			LIMIT 1`, tenantID, strings.TrimSpace(personNo), factoryName).Scan(&existingNo)
+		if err == nil && existingNo != "" {
+			return existingNo
+		}
+	}
+
 	err := s.db.QueryRowContext(ctx, `
 		SELECT employee_no FROM attendance_employee
 		WHERE tenant_id = $1 AND deleted = false AND employee_no = $2 AND factory_name = $3
-		LIMIT 1`, tenantID, empNo, factoryName).Scan(&existingNo)
-	if err == nil {
+		LIMIT 1`, tenantID, prefixedNo, factoryName).Scan(&existingNo)
+	if err == nil && existingNo != "" {
 		return existingNo
 	}
 
@@ -1116,7 +1145,7 @@ func (s *Service) ensureEmployee(
 		SELECT employee_no FROM attendance_employee
 		WHERE tenant_id = $1 AND deleted = false AND name = $2 AND factory_name = $3
 		LIMIT 1`, tenantID, name, factoryName).Scan(&existingNo)
-	if err == nil {
+	if err == nil && existingNo != "" {
 		return existingNo
 	}
 
@@ -1127,8 +1156,8 @@ func (s *Service) ensureEmployee(
 		INSERT INTO attendance_employee
 		(tenant_id, employee_no, name, factory_name, dept_name, face_url, hik_person_no, sync_status, gender, status, entry_date, deleted)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,1,1,0,$8::date,false)`,
-		tenantID, empNo, name, factoryName, deptName, faceURL, personNo, curDate.In(s.loc).Format("2006-01-02"))
-	return empNo
+		tenantID, prefixedNo, name, factoryName, deptName, faceURL, personNo, curDate.In(s.loc).Format("2006-01-02"))
+	return prefixedNo
 }
 
 func (s *Service) ensureDeviceAndHeartbeat(ctx context.Context, tenantID int64, deviceSn string, channelNo int, name, factoryName string, punchTime time.Time) {

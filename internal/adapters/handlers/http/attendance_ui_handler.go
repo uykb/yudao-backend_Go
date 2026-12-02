@@ -168,7 +168,7 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 	argIdx := 2
 
 	if empNo != "" {
-		where += fmt.Sprintf(" AND employee_no = $%d", argIdx)
+		where += fmt.Sprintf(" AND (employee_no = $%d OR employee_no = 'a' || $%d OR employee_no = 'x' || $%d)", argIdx, argIdx, argIdx)
 		args = append(args, empNo)
 		argIdx++
 	}
@@ -311,6 +311,9 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 	month := c.DefaultQuery("month", reqVO.Month)
 	empNo := c.DefaultQuery("employeeNo", reqVO.EmployeeNo)
 	factory := c.DefaultQuery("factoryName", reqVO.FactoryName)
+	if strings.TrimSpace(empNo) != "" && strings.TrimSpace(factory) != "" {
+		empNo = attendance.FormatFactoryEmployeeNo(empNo, factory)
+	}
 
 	startDate := defaultStart
 	endDate := defaultEnd
@@ -409,7 +412,7 @@ func (h *AttendanceUIHandler) PageRawRecord(c *gin.Context) {
 		argIdx++
 	}
 	if empNo != "" {
-		where += fmt.Sprintf(" AND employee_no = $%d", argIdx)
+		where += fmt.Sprintf(" AND (employee_no = $%d OR employee_no = 'a' || $%d OR employee_no = 'x' || $%d)", argIdx, argIdx, argIdx)
 		args = append(args, empNo)
 		argIdx++
 	}

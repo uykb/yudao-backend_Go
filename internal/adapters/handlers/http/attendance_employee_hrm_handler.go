@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"yw-attendance-engine/internal/domain/attendance"
 )
 
 func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
@@ -35,7 +37,7 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	argIdx := 2
 
 	if empNo != "" {
-		where += fmt.Sprintf(" AND employee_no = $%d", argIdx)
+		where += fmt.Sprintf(" AND (employee_no = $%d OR employee_no = 'a' || $%d OR employee_no = 'x' || $%d)", argIdx, argIdx, argIdx)
 		args = append(args, empNo)
 		argIdx++
 	}
@@ -208,6 +210,18 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 	if strings.TrimSpace(req.FactoryName) == "" {
 		req.FactoryName = "新和厂区"
 	}
+	formattedEmpNo := attendance.FormatFactoryEmployeeNo(req.EmployeeNo, req.FactoryName)
+	if formattedEmpNo != "" {
+		var dupCnt int
+		_ = h.db.QueryRowContext(c.Request.Context(), `
+			SELECT COUNT(*) FROM attendance_employee
+			WHERE tenant_id = $1 AND deleted = false AND employee_no = $2`,
+			tenantID, formattedEmpNo).Scan(&dupCnt)
+		if dupCnt > 0 {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": fmt.Sprintf("工号 %s 已存在，请勿重复创建", formattedEmpNo), "data": nil})
+			return
+		}
+	}
 	if req.Gender == 0 {
 		req.Gender = 1
 	}
@@ -224,7 +238,7 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 		 gender, mobile, id_card, status, entry_date, remark, deleted)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::date,$14,false)
 		RETURNING id`,
-		tenantID, strings.TrimSpace(req.EmployeeNo), strings.TrimSpace(req.Name), req.FactoryName,
+		tenantID, formattedEmpNo, strings.TrimSpace(req.Name), req.FactoryName,
 		req.DeptName, req.CardNumber, req.FaceID, req.FaceURL, req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, req.Remark,
 	).Scan(&newID)
 	if err != nil {
@@ -258,16 +272,28 @@ func (h *AttendanceUIHandler) UpdateEmployee(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数无效", "data": false})
 		return
 	}
+	if strings.TrimSpace(req.FactoryName) == "" {
+		req.FactoryName = "新和厂区"
+	}
+	var currentEmpNo string
+	_ = h.db.QueryRowContext(c.Request.Context(), `
+		SELECT employee_no FROM attendance_employee WHERE id = $1 AND tenant_id = $2 AND deleted = false`,
+		req.ID, tenantID).Scan(&currentEmpNo)
+	rawNo := strings.TrimSpace(req.EmployeeNo)
+	if rawNo == "" {
+		rawNo = currentEmpNo
+	}
+	formattedEmpNo := attendance.FormatFactoryEmployeeNo(attendance.StripFactoryPrefix(rawNo), req.FactoryName)
 	var entryVal interface{}
 	if strings.TrimSpace(req.EntryDate) != "" {
 		entryVal = strings.TrimSpace(req.EntryDate)
 	}
 	_, err := h.db.ExecContext(c.Request.Context(), `
 		UPDATE attendance_employee
-		SET name=$1, factory_name=$2, dept_name=$3, card_number=$4, face_id=$5, face_url=$6,
-		    gender=$7, mobile=$8, id_card=$9, status=$10, entry_date=$11::date, remark=$12, update_time=NOW()
-		WHERE id=$13 AND tenant_id=$14 AND deleted=false`,
-		req.Name, req.FactoryName, req.DeptName, req.CardNumber, req.FaceID, req.FaceURL,
+		SET employee_no=$1, name=$2, factory_name=$3, dept_name=$4, card_number=$5, face_id=$6, face_url=$7,
+		    gender=$8, mobile=$9, id_card=$10, status=$11, entry_date=$12::date, remark=$13, update_time=NOW()
+		WHERE id=$14 AND tenant_id=$15 AND deleted=false`,
+		formattedEmpNo, req.Name, req.FactoryName, req.DeptName, req.CardNumber, req.FaceID, req.FaceURL,
 		req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, req.Remark, req.ID, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
@@ -538,7 +564,7 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 		argIdx++
 	}
 	if empNo != "" {
-		where += fmt.Sprintf(" AND h.job_number = $%d", argIdx)
+		where += fmt.Sprintf(" AND (h.job_number = $%d OR h.job_number = 'a' || $%d OR h.job_number = 'x' || $%d)", argIdx, argIdx, argIdx)
 		args = append(args, empNo)
 		argIdx++
 	}
