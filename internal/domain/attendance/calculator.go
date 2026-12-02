@@ -142,6 +142,18 @@ func (c *Calculator) CalculateEmployeeDay(
 				}
 			}
 		}
+		// 兼容 16:00 前提前离厂的白班早退场景 (例如 12:10:20)，至少与上班卡间隔 30 分钟以防误判门禁连刷
+		if clockOut == nil && clockIn != nil {
+			for _, p := range targetDatePunches {
+				pt := p.PunchTime
+				if pt.Sub(clockIn.PunchTime) >= 30*time.Minute {
+					if clockOut == nil || pt.After(clockOut.PunchTime) {
+						pCopy := p
+						clockOut = &pCopy
+					}
+				}
+			}
+		}
 	} else {
 		// 晚班跨天逻辑：
 		// 上班卡：当日 18:00 ~ 23:59:59 取最早

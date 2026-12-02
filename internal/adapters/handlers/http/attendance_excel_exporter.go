@@ -828,6 +828,18 @@ func buildDetailSheet(
 		_ = f.SetCellStyle(sheet, cellName, cellName, styles.DetailHeaderStyle)
 	}
 
+	// 构建昨日夜班索引，避免跨天凌晨下班卡 (00:00~10:30) 被重复显示在次日“当日所有打卡记录”中
+	prevNightMap := make(map[string]bool)
+	for _, s := range summaryList {
+		if strings.EqualFold(s.ShiftCode, "NIGHT_SHIFT") && (s.ClockInTime.Valid || s.ClockOutTime.Valid) {
+			facKey := "新和厂区"
+			if strings.Contains(s.FactoryName, "鳌头") {
+				facKey = "鳌头厂区"
+			}
+			prevNightMap[s.EmployeeNo+"_"+facKey+"_"+s.AttendanceDate] = true
+		}
+	}
+
 	// 数据行
 	rowIdx := 2
 	for _, s := range summaryList {
@@ -940,9 +952,18 @@ func buildDetailSheet(
 				if isNight {
 					wStart = time.Date(aDate.Year(), aDate.Month(), aDate.Day(), 18, 0, 0, 0, loc)
 					nextDay := aDate.AddDate(0, 0, 1)
-					wEnd = time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), 12, 0, 0, 0, loc)
+					wEnd = time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), 10, 30, 0, 0, loc)
 				} else {
-					wStart = time.Date(aDate.Year(), aDate.Month(), aDate.Day(), 5, 0, 0, 0, loc)
+					facKey := "新和厂区"
+					if strings.Contains(s.FactoryName, "鳌头") {
+						facKey = "鳌头厂区"
+					}
+					prevDayKey := s.EmployeeNo + "_" + facKey + "_" + aDate.AddDate(0, 0, -1).Format("2006-01-02")
+					if prevNightMap[prevDayKey] {
+						wStart = time.Date(aDate.Year(), aDate.Month(), aDate.Day(), 10, 30, 0, 0, loc)
+					} else {
+						wStart = time.Date(aDate.Year(), aDate.Month(), aDate.Day(), 5, 0, 0, 0, loc)
+					}
 					wEnd = time.Date(aDate.Year(), aDate.Month(), aDate.Day(), 23, 59, 59, 0, loc)
 				}
 
@@ -1277,24 +1298,11 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 		}
 	}
 
-	// 过滤明细中飞书打卡人员及未入职前历史残留记录
+	// 过滤明细中飞书打卡人员（保留所选日期范围内的所有考勤日，包括 1 号等旷工记录）
 	var filteredSummaryList []*ExportDailySummary
 	for _, s := range summaryList {
 		if strings.Contains(s.DeptName, "飞书") {
 			continue
-		}
-		fac := "新和厂区"
-		if strings.Contains(s.FactoryName, "鳌头") {
-			fac = "鳌头厂区"
-		}
-		entryDate, hasEntry := empEntryDateMap[s.EmployeeNo+"_"+fac]
-		hasPunch := s.ClockInTime.Valid || s.ClockOutTime.Valid || s.ActualWorkHours > 0
-		if !hasPunch && hasEntry {
-			if aDate, err := time.ParseInLocation("2006-01-02", s.AttendanceDate, loc); err == nil {
-				if aDate.Before(entryDate) {
-					continue
-				}
-			}
 		}
 		filteredSummaryList = append(filteredSummaryList, s)
 	}
@@ -1396,6 +1404,8 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 		for rawRows.Next() {
 			var rp ExportRawPunch
 			if err := rawRows.Scan(&rp.EmployeeNo, &rp.FactoryName, &rp.PunchTime); err == nil {
+				pt := rp.PunchTime
+				rp.PunchTime = time.Date(pt.Year(), pt.Month(), pt.Day(), pt.Hour(), pt.Minute(), pt.Second(), pt.Nanosecond(), loc)
 				rawPunchMap[rp.EmployeeNo] = append(rawPunchMap[rp.EmployeeNo], rp)
 			}
 		}

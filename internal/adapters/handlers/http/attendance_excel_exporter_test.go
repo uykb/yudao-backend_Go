@@ -137,4 +137,9 @@ func TestExcelExportStructure(t *testing.T) {
 	outVal, err := f.GetCellValue(sheet2, "M2")
 	require.NoError(t, err)
 	assert.Equal(t, "08:00:00", outVal)
+
+	// 验证同一天全天打卡记录在 Asia/Shanghai 时区下不丢失晚间打卡
+	allVal, err := f.GetCellValue(sheet2, "N2")
+	require.NoError(t, err)
+	assert.Equal(t, "19:45:00 / 08:00:00", allVal)
 }

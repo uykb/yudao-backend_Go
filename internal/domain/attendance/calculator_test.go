@@ -111,6 +111,33 @@ func TestCalculator_MissingClockOut(t *testing.T) {
 	}
 }
 
+func TestCalculator_DayShift_MiddayEarlyOut(t *testing.T) {
+	calc := NewCalculator(DefaultDayShiftRule, DefaultNightShiftRule)
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	targetDate := time.Date(2026, 11, 28, 0, 0, 0, 0, loc)
+	emp := Employee{ID: 1, TenantID: 1, EmployeeNo: "a10046", Name: "徐灼君", FactoryName: "鳌头厂区"}
+
+	punches := []RawPunch{
+		{PunchTime: time.Date(2026, 11, 28, 7, 50, 27, 0, loc), DeviceSN: "GT7038151-1"},
+		{PunchTime: time.Date(2026, 11, 28, 12, 8, 37, 0, loc), DeviceSN: "GT7038151-1"},
+		{PunchTime: time.Date(2026, 11, 28, 12, 10, 20, 0, loc), DeviceSN: "GT7038151-1"},
+	}
+
+	got := calc.CalculateEmployeeDay(emp, targetDate, punches, nil)
+	if got.Status != StatusEarly {
+		t.Fatalf("expected StatusEarly (2), got %d", got.Status)
+	}
+	if got.ClockInTime == nil || got.ClockInTime.Format("15:04:05") != "07:50:27" {
+		t.Fatalf("expected clockIn 07:50:27, got %v", got.ClockInTime)
+	}
+	if got.ClockOutTime == nil || got.ClockOutTime.Format("15:04:05") != "12:10:20" {
+		t.Fatalf("expected clockOut 12:10:20, got %v", got.ClockOutTime)
+	}
+	if got.ActualWorkHours != 4.0 {
+		t.Fatalf("expected 4.0 hours, got %.1f", got.ActualWorkHours)
+	}
+}
+
 func TestCalculator_HalfHourCeilingAndMealDeductions(t *testing.T) {
 	calc := NewCalculator(DefaultDayShiftRule, DefaultNightShiftRule)
 	loc, _ := time.LoadLocation("Asia/Shanghai")
