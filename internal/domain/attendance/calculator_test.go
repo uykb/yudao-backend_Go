@@ -138,6 +138,41 @@ func TestCalculator_DayShift_MiddayEarlyOut(t *testing.T) {
 	}
 }
 
+func TestCalculator_NightShift_MissingClockInNoCascade(t *testing.T) {
+	calc := NewCalculator(DefaultDayShiftRule, DefaultNightShiftRule)
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	emp := Employee{ID: 5, TenantID: 1, EmployeeNo: "xA104", Name: "张赵华", FactoryName: "新和厂区"}
+
+	punches := []RawPunch{
+		{PunchTime: time.Date(2026, 11, 10, 19, 53, 16, 0, loc)},
+		{PunchTime: time.Date(2026, 11, 11, 8, 0, 59, 0, loc)},
+		// 11-11 缺上班卡，次日 01:05:09 & 08:02:43 下班
+		{PunchTime: time.Date(2026, 11, 12, 1, 5, 9, 0, loc)},
+		{PunchTime: time.Date(2026, 11, 12, 8, 2, 43, 0, loc)},
+		// 11-12 正常晚班
+		{PunchTime: time.Date(2026, 11, 12, 19, 57, 45, 0, loc)},
+		{PunchTime: time.Date(2026, 11, 13, 8, 0, 27, 0, loc)},
+		// 11-13 正常晚班
+		{PunchTime: time.Date(2026, 11, 13, 19, 54, 10, 0, loc)},
+		{PunchTime: time.Date(2026, 11, 14, 8, 0, 18, 0, loc)},
+	}
+
+	s10 := calc.CalculateEmployeeDay(emp, time.Date(2026, 11, 10, 0, 0, 0, 0, loc), punches, nil)
+	s11 := calc.CalculateEmployeeDay(emp, time.Date(2026, 11, 11, 0, 0, 0, 0, loc), punches, &s10)
+	s12 := calc.CalculateEmployeeDay(emp, time.Date(2026, 11, 12, 0, 0, 0, 0, loc), punches, &s11)
+	s13 := calc.CalculateEmployeeDay(emp, time.Date(2026, 11, 13, 0, 0, 0, 0, loc), punches, &s12)
+
+	if s11.ShiftCode != string(ShiftNight) || s11.Status != StatusMissingIn || s11.ClockOutTime == nil || s11.ClockOutTime.Format("15:04:05") != "08:02:43" {
+		t.Fatalf("11-11 expected NIGHT_SHIFT StatusMissingIn out=08:02:43, got shift=%s status=%d out=%v", s11.ShiftCode, s11.Status, s11.ClockOutTime)
+	}
+	if s12.ShiftCode != string(ShiftNight) || s12.Status != StatusNormal || s12.ActualWorkHours != 11.5 {
+		t.Fatalf("11-12 expected NIGHT_SHIFT StatusNormal 11.5h, got shift=%s status=%d hrs=%.1f", s12.ShiftCode, s12.Status, s12.ActualWorkHours)
+	}
+	if s13.ShiftCode != string(ShiftNight) || s13.Status != StatusNormal || s13.ActualWorkHours != 11.5 {
+		t.Fatalf("11-13 expected NIGHT_SHIFT StatusNormal 11.5h, got shift=%s status=%d hrs=%.1f", s13.ShiftCode, s13.Status, s13.ActualWorkHours)
+	}
+}
+
 func TestCalculator_HalfHourCeilingAndMealDeductions(t *testing.T) {
 	calc := NewCalculator(DefaultDayShiftRule, DefaultNightShiftRule)
 	loc, _ := time.LoadLocation("Asia/Shanghai")

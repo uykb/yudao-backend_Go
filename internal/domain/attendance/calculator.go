@@ -105,13 +105,40 @@ func (c *Calculator) CalculateEmployeeDay(
 
 	// 4. 研判班次类型：
 	// 只有在【白天(06:00~16:00)完全没有打卡】且【傍晚(18:00后)有打卡】的情况下，才判定为晚班 (ShiftNight)
-	// 只要白天有打卡流水，一律判定为白班 (ShiftDay)！避免白班晚下班(如20:00)与次日早到被误判为跨天晚班
+	// 若当日全天无打卡但次日凌晨(00:00~05:30)有打卡，或延续夜班排班且次日仅早间出厂+傍晚继续进厂，则判定为当日晚班(缺上班卡)，防止次日下班卡误算成次日白班引发连续班次错乱！
 	shiftCode := ShiftDay
 	shiftRule := c.DayRule
 
 	if len(daytimePunches) == 0 && len(eveningPunches) > 0 {
 		shiftCode = ShiftNight
 		shiftRule = c.NightRule
+	} else if len(daytimePunches) == 0 && len(eveningPunches) == 0 && len(nextMorningPunches) > 0 {
+		hasPredawn := false
+		predawnEnd := time.Date(year, month, day+1, 5, 30, 0, 0, loc)
+		for _, p := range nextMorningPunches {
+			if p.PunchTime.Before(predawnEnd) {
+				hasPredawn = true
+				break
+			}
+		}
+		hasNextDayMidday := false
+		hasNextDayEvening := false
+		nextDayMidStart := time.Date(year, month, day+1, 10, 30, 0, 0, loc)
+		nextDayMidEnd := time.Date(year, month, day+1, 16, 0, 0, 0, loc)
+		nextDayEveStart := time.Date(year, month, day+1, 18, 0, 0, 0, loc)
+		for _, p := range validPunches {
+			pt := p.PunchTime
+			if (pt.After(nextDayMidStart) || pt.Equal(nextDayMidStart)) && pt.Before(nextDayMidEnd) {
+				hasNextDayMidday = true
+			}
+			if (pt.After(nextDayEveStart) || pt.Equal(nextDayEveStart)) && (pt.Before(nextDayEnd) || pt.Equal(nextDayEnd)) {
+				hasNextDayEvening = true
+			}
+		}
+		if hasPredawn || (prevIsNight && hasNextDayEvening && !hasNextDayMidday) {
+			shiftCode = ShiftNight
+			shiftRule = c.NightRule
+		}
 	}
 
 	// 5. 寻找上班卡 (ClockIn) 与下班卡 (ClockOut)
