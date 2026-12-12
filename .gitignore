@@ -1,23 +1,38 @@
-# Binaries & Build Output
+# Go Binaries, Build Output & Dependency Cache
 bin/
+dist/
+vendor/
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
+*.tar.gz
+*.zip
 yw-attendance-engine*
 
-# Test binaries & Coverage
+# Test binaries, Coverage & Temporary Export Artifacts
 *.test
 *.out
 *.prof
+*.xlsx
+*.tmp
 
 # Environment variables & Local secrets
 .env
 .env.local
 .env.*.local
+configs/*.local.yaml
 *.pem
 *.key
+*.ppk
+
+# System Logs & TLS / Caddy Runtime Cache
+*.log
+certs/
+caddy_data/
+caddy_config/
+Caddyfile.local
 
 # IDE & Editors
 .idea/
@@ -28,3 +43,4 @@ yw-attendance-engine*
 # OS temporary files
 .DS_Store
 Thumbs.db
+desktop.ini
