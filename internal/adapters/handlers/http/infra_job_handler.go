@@ -76,16 +76,16 @@ func (h *InfraHandler) ensureInfraJobSchema() {
 			cron:         "0 0 8 ? * MON",
 		},
 		{
-			name:         "销售部工作日报-21点当日汇总",
+			name:         "销售部工作日报-22:30当日汇总",
 			handlerName:  "feishuSalesReportDailySummaryJob",
 			handlerParam: `{"ruleName":"销售部工作日报","webhookUrl":""}`,
-			cron:         "0 0 21 * * ?",
+			cron:         "0 30 22 ? * MON-FRI",
 		},
 		{
 			name:         "销售部工作日报-次日8点未提交提醒",
 			handlerName:  "feishuSalesReportMissingJob",
 			handlerParam: `{"ruleName":"销售部工作日报","webhookUrl":""}`,
-			cron:         "0 0 8 * * ?",
+			cron:         "0 0 8 ? * MON-SAT",
 		},
 		{
 			name:         "车间管理群每日考勤异常汇总",

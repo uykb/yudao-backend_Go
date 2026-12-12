@@ -31,7 +31,7 @@
    - **HTTP Handlers**：提供考勤台账、原始流水、月结封档、员工/HRM 同步、海康配置与回调、飞书管理群推送/代申请/周榜/销售部日报、框架原生定时任务（`infra_job` / `infra_job_log`）、Excel 导出、系统鉴权/RBAC 及简化 BPM 接口。
    - **Hikvision Adapter**：接收海康互联 Webhook 实时推送（`/hik-push`），经 256 KB 限流、Token 校验、事件时间戳窗与 `HotCache.SetNXMemory` 防重放后入队 `8192` 容量 channel 异步削峰，由双 Worker 消费并结合 3 秒防抖合并重算；优雅停机时自动排空队列 (`Shutdown`)；内置单设备自适应时钟偏差校准（保留 `raw_punch_time`）与后台云端补拉调度器（每 15 分钟自动拉取最近 1 天；启动后 5 秒补拉最近 3 天，鳌头厂区启用 RSA 私钥加解密）。
    - **Attendance Domain**：纯内存确定性状态机（`Calculator`）按员工 + 日期计算班次、迟到/早退分钟、半小时向上取整扣减、就餐时间重叠扣除及最终工时，并结合已批准请假记录（`attendance_leave_record`）自动标记 `StatusLeave (7)` 消除误判旷工。
-   - **原生定时任务调度器（`InfraHandler`）**：兼容前端「基础设施 → 定时任务」与「任务日志」，内置 Quartz 6 位 Cron 调度器与 `HotCache.SetNX` 分钟级防重触发，托管飞书每周考勤排行榜、销售部工作日报（21:00 汇总 + 次日 08:00 未提交提醒）及车间管理群每日异常汇总（统一通过飞书自定义群机器人 Webhook URL 推送）。
+   - **原生定时任务调度器（`InfraHandler`）**：兼容前端「基础设施 → 定时任务」与「任务日志」，内置 Quartz 6 位 Cron 调度器与 `HotCache.SetNX` 分钟级防重触发，托管飞书每周考勤排行榜、销售部工作日报（周一至周五 22:30 当日汇总 + 周一至周六 08:00 未提交提醒）及车间管理群每日异常汇总（统一通过飞书自定义群机器人 Webhook URL 推送）。
 4. **systemd + Litestream + systemd-journald**：
    - `yw-attendance.service` 守护单二进制运行，`litestream.service` 每 10 秒向 Cloudflare R2 同步增量 WAL，日志统一由 `journald` 采集检索。
 

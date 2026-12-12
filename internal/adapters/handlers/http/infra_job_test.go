@@ -22,10 +22,30 @@ func TestMatchQuartzCronAndNextTimes(t *testing.T) {
 		t.Fatal("expected Tuesday 08:00 NOT to match '0 0 8 ? * MON'")
 	}
 
-	// 2. Every day 21:00: "0 0 21 * * ?"
-	daily21 := time.Date(2026, 12, 12, 21, 0, 0, 0, loc)
-	if !matchQuartzCron("0 0 21 * * ?", daily21) {
-		t.Fatal("expected 21:00 to match '0 0 21 * * ?'")
+	// 2. Mon-Fri 22:30: "0 30 22 ? * MON-FRI" (excludes Sat & Sun)
+	fri2230 := time.Date(2026, 12, 11, 22, 30, 0, 0, loc)
+	sat2230 := time.Date(2026, 12, 12, 22, 30, 0, 0, loc)
+	sun2230 := time.Date(2026, 12, 13, 22, 30, 0, 0, loc)
+	mon2230 := time.Date(2026, 12, 14, 22, 30, 0, 0, loc)
+	mon2100 := time.Date(2026, 12, 14, 21, 0, 0, 0, loc)
+	if !matchQuartzCron("0 30 22 ? * MON-FRI", fri2230) || !matchQuartzCron("0 30 22 ? * MON-FRI", mon2230) {
+		t.Fatal("expected Mon/Fri 22:30 to match '0 30 22 ? * MON-FRI'")
+	}
+	if matchQuartzCron("0 30 22 ? * MON-FRI", sat2230) || matchQuartzCron("0 30 22 ? * MON-FRI", sun2230) {
+		t.Fatal("expected Sat/Sun 22:30 NOT to match '0 30 22 ? * MON-FRI'")
+	}
+	if matchQuartzCron("0 30 22 ? * MON-FRI", mon2100) {
+		t.Fatal("expected Mon 21:00 NOT to match '0 30 22 ? * MON-FRI'")
+	}
+
+	// 3. Mon-Sat 08:00: "0 0 8 ? * MON-SAT" (excludes Sun)
+	sat0800 := time.Date(2026, 12, 12, 8, 0, 0, 0, loc)
+	sun0800 := time.Date(2026, 12, 13, 8, 0, 0, 0, loc)
+	if !matchQuartzCron("0 0 8 ? * MON-SAT", mon8) || !matchQuartzCron("0 0 8 ? * MON-SAT", sat0800) {
+		t.Fatal("expected Mon/Sat 08:00 to match '0 0 8 ? * MON-SAT'")
+	}
+	if matchQuartzCron("0 0 8 ? * MON-SAT", sun0800) {
+		t.Fatal("expected Sun 08:00 NOT to match '0 0 8 ? * MON-SAT'")
 	}
 
 	// 3. Next 3 firing times for "0 0 8 ? * MON" starting Sat 2026-12-12 15:00
