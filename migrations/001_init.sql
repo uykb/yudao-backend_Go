@@ -204,6 +204,7 @@ CREATE TABLE IF NOT EXISTS attendance_proxy_application (
     employee_no TEXT NOT NULL DEFAULT '',
     employee_name TEXT NOT NULL DEFAULT '',
     apply_type TEXT NOT NULL DEFAULT 'MAKEUP',
+    leave_type TEXT NOT NULL DEFAULT '',
     start_time TEXT NOT NULL,
     end_time TEXT,
     hours REAL NOT NULL DEFAULT 0,

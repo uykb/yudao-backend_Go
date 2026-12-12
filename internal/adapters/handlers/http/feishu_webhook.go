@@ -2,10 +2,17 @@ package http
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -25,11 +32,12 @@ func (h *FeishuWebhookHandler) SetAttendanceApprovalHook(fn func(ctx context.Con
 	h.onAttendanceApproval = fn
 }
 
-// RegisterRoutes 注册飞书 Webhook 路由（双路径兼容）
+// RegisterRoutes 注册飞书 Webhook 路由（多路径兼容）
 func (h *FeishuWebhookHandler) RegisterRoutes(r *gin.Engine) {
 	webhookRoutes := []string{
 		"/webhook/feishu",
 		"/admin-api/crm/feishu/webhook",
+		"/admin-api/attendance/feishu/webhook",
 	}
 
 	for _, p := range webhookRoutes {
@@ -40,8 +48,10 @@ func (h *FeishuWebhookHandler) RegisterRoutes(r *gin.Engine) {
 	}
 }
 
-// FeishuCallbackPayload 飞书回调结构
+// FeishuCallbackPayload 飞书回调结构（兼容 1.0 event_callback 与 2.0 schema + 可选 AES 加密）
 type FeishuCallbackPayload struct {
+	Encrypt string `json:"encrypt"`
+
 	// 验证 Challenge 报文
 	Type      string `json:"type"`
 	Challenge string `json:"challenge"`
@@ -57,14 +67,53 @@ type FeishuCallbackPayload struct {
 		AppID      string `json:"app_id"`
 	} `json:"header"`
 	Event struct {
-		ApprovalCode string `json:"approval_code"`
-		InstanceCode string `json:"instance_code"`
-		Status       string `json:"status"` // APPROVED / REJECTED / CANCELED
-		CustomKey    string `json:"custom_key"`
-		Operator     string `json:"operator"`
-		OperateTime  int64  `json:"operate_time"`
-		Remark       string `json:"remark"`
+		Type         string          `json:"type"`
+		ApprovalCode string          `json:"approval_code"`
+		InstanceCode string          `json:"instance_code"`
+		Status       string          `json:"status"` // APPROVED / REJECTED / CANCELED / DELETED
+		CustomKey    string          `json:"custom_key"`
+		Operator     string          `json:"operator"`
+		OperateTime  json.RawMessage `json:"operate_time"`
+		Remark       string          `json:"remark"`
 	} `json:"event"`
+}
+
+// decryptFeishuEventBody 使用飞书 Encrypt Key 进行 AES-256-CBC 解密
+func decryptFeishuEventBody(encryptStr, encryptKey string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encryptStr))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < aes.BlockSize {
+		return nil, fmt.Errorf("ciphertext too short")
+	}
+	keyHash := sha256.Sum256([]byte(encryptKey))
+	block, err := aes.NewCipher(keyHash[:])
+	if err != nil {
+		return nil, err
+	}
+	iv := raw[:aes.BlockSize]
+	ciphertext := raw[aes.BlockSize:]
+	if len(ciphertext)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("ciphertext not a multiple of block size")
+	}
+	mode := cipher.NewCBCDecrypter(block, iv)
+	plaintext := make([]byte, len(ciphertext))
+	mode.CryptBlocks(plaintext, ciphertext)
+
+	if len(plaintext) == 0 {
+		return nil, fmt.Errorf("empty plaintext")
+	}
+	pad := int(plaintext[len(plaintext)-1])
+	if pad <= 0 || pad > aes.BlockSize || pad > len(plaintext) {
+		return nil, fmt.Errorf("invalid pkcs7 padding")
+	}
+	for i := len(plaintext) - pad; i < len(plaintext); i++ {
+		if int(plaintext[i]) != pad {
+			return nil, fmt.Errorf("invalid pkcs7 padding bytes")
+		}
+	}
+	return plaintext[:len(plaintext)-pad], nil
 }
 
 // HandleFeishuCallback 处理飞书审批实例事件回调并触发考勤代申请入账
@@ -82,6 +131,27 @@ func (h *FeishuWebhookHandler) HandleFeishuCallback(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(payload.Encrypt) != "" {
+		encryptKey := strings.TrimSpace(os.Getenv("FEISHU_ENCRYPT_KEY"))
+		if encryptKey == "" {
+			log.Printf("[WARN] Received encrypted Feishu callback but FEISHU_ENCRYPT_KEY is not configured")
+			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ignored"})
+			return
+		}
+		decrypted, dErr := decryptFeishuEventBody(payload.Encrypt, encryptKey)
+		if dErr != nil {
+			log.Printf("[WARN] Failed to decrypt Feishu callback: %v", dErr)
+			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ignored"})
+			return
+		}
+		payload = FeishuCallbackPayload{}
+		if err := json.Unmarshal(decrypted, &payload); err != nil {
+			log.Printf("[WARN] Failed to unmarshal decrypted Feishu callback: %v", err)
+			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ignored"})
+			return
+		}
+	}
+
 	// 1. 处理飞书 URL 验证握手 (Challenge)
 	if payload.Type == "url_verification" {
 		log.Printf("[INFO] Answering Feishu URL verification challenge: %s", payload.Challenge)
@@ -89,15 +159,18 @@ func (h *FeishuWebhookHandler) HandleFeishuCallback(c *gin.Context) {
 		return
 	}
 
-	// 2. 解析审批实例状态变更事件 (approval_instance)
+	// 2. 解析审批实例状态变更事件 (2.0 header.event_type 或 1.0 event.type / instance_code)
 	eventType := payload.Header.EventType
+	if eventType == "" {
+		eventType = payload.Event.Type
+	}
 	if eventType == "approval_instance" || payload.Event.InstanceCode != "" {
 		instanceCode := payload.Event.InstanceCode
 		status := payload.Event.Status
 		operator := payload.Event.Operator
 
-		log.Printf("[INFO] Received Feishu Approval Event: instance=%s, status=%s, operator=%s",
-			instanceCode, status, operator)
+		log.Printf("[INFO] Received Feishu Approval Event: code=%s instance=%s, status=%s, operator=%s",
+			payload.Event.ApprovalCode, instanceCode, status, operator)
 
 		if h.onAttendanceApproval != nil {
 			go h.onAttendanceApproval(context.Background(), payload.Event.ApprovalCode, instanceCode, status, operator)

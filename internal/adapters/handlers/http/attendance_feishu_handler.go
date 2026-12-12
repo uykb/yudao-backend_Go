@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -27,7 +28,14 @@ const (
 )
 
 func (h *AttendanceUIHandler) ensureAttendanceFeishuSchema() {
-	// Managed idempotently by embedded migrations/001_init.sql.
+	if h.store == nil || h.store.WriteDB == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = h.store.EnsureColumn(ctx, "attendance_proxy_application", "leave_type", "TEXT NOT NULL DEFAULT ''")
+	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "feishu_instance_code", "TEXT NOT NULL DEFAULT ''")
+	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "reason", "TEXT NOT NULL DEFAULT ''")
 }
 
 func maskWebhookURL(raw string) string {
@@ -164,7 +172,41 @@ func (h *AttendanceUIHandler) SaveAttendanceFeishuConfig(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
 	}
+	if codes := splitApprovalCodes(req.ProxyApprovalCode); len(codes) > 0 {
+		go h.subscribeCodesBackground(tenantID, codes)
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+}
+
+func splitApprovalCodes(raw string) []string {
+	cleaned := strings.ReplaceAll(raw, "，", ",")
+	var out []string
+	seen := make(map[string]bool)
+	for _, p := range strings.Split(cleaned, ",") {
+		c := strings.TrimSpace(p)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (h *AttendanceUIHandler) subscribeCodesBackground(tenantID int64, codes []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	appID, appSecret, err := h.loadFeishuAppCredentials(ctx, tenantID)
+	if err != nil {
+		return
+	}
+	client := feishu.NewClient(appID, appSecret)
+	for _, code := range codes {
+		if sErr := client.SubscribeApproval(ctx, code); sErr != nil {
+			log.Printf("[Attendance][Feishu] Auto-subscribe approval %s failed: %v", code, sErr)
+		} else {
+			log.Printf("[Attendance][Feishu] Subscribed approval %s successfully", code)
+		}
+	}
 }
 
 // GetFeishuAppConfig GET /admin-api/attendance/feishu/app-config
@@ -544,11 +586,13 @@ func (h *AttendanceUIHandler) StartFeishuDailyNotifier(ctx context.Context, cach
 
 type parsedProxyForm struct {
 	ApplyType    string
+	LeaveType    string
 	FactoryName  string
 	EmployeeNo   string
 	EmployeeName string
 	StartTime    time.Time
 	EndTime      time.Time
+	Hours        float64
 	Reason       string
 }
 
@@ -564,7 +608,7 @@ func normalizeProxyApplyType(raw string) string {
 	case strings.Contains(s, "SHIFT") || strings.Contains(s, "调班"):
 		return ProxyApplyShiftChange
 	default:
-		return ProxyApplyMakeup
+		return ""
 	}
 }
 
@@ -595,79 +639,108 @@ func parseFlexibleTime(raw string, loc *time.Location) time.Time {
 	return time.Time{}
 }
 
-// parseFeishuProxyForm parses Feishu approval instance form JSON array into structured proxy application fields.
-func parseFeishuProxyForm(formJSON string, loc *time.Location) parsedProxyForm {
-	var out parsedProxyForm
-	var widgets []struct {
-		ID    string      `json:"id"`
-		Name  string      `json:"name"`
-		Value interface{} `json:"value"`
-	}
-	if err := json.Unmarshal([]byte(formJSON), &widgets); err != nil {
-		return out
-	}
+type feishuRawFormWidget struct {
+	ID    string      `json:"id"`
+	Name  string      `json:"name"`
+	Type  string      `json:"type"`
+	Value interface{} `json:"value"`
+}
 
-	valToStr := func(v interface{}) string {
-		if v == nil {
-			return ""
-		}
-		switch t := v.(type) {
-		case string:
-			return strings.TrimSpace(t)
-		case float64:
-			return strconv.FormatInt(int64(t), 10)
-		case map[string]interface{}:
-			if start, ok := t["start"].(string); ok {
-				return strings.TrimSpace(start)
-			}
-			if text, ok := t["text"].(string); ok {
-				return strings.TrimSpace(text)
+func extractWidgetText(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case map[string]interface{}:
+		for _, k := range []string{"text", "label", "name", "value", "start", "key"} {
+			if s, ok := t[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
 			}
 		}
-		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	case []interface{}:
+		var parts []string
+		for _, el := range t {
+			if s := extractWidgetText(el); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, ",")
 	}
+	return strings.TrimSpace(fmt.Sprintf("%v", v))
+}
 
+func applyWidgetsToParsedForm(widgets []feishuRawFormWidget, target *parsedProxyForm, loc *time.Location) {
 	for _, w := range widgets {
 		id := strings.ToLower(strings.TrimSpace(w.ID))
 		name := strings.TrimSpace(w.Name)
 
-		// Handle dateInterval widget {"start":"...", "end":"..."}
+		// Handle dateInterval widget {"start":"...", "end":"...", "interval": 8}
 		if m, ok := w.Value.(map[string]interface{}); ok {
-			if s, ok1 := m["start"].(string); ok1 && out.StartTime.IsZero() {
-				out.StartTime = parseFlexibleTime(s, loc)
+			if s, ok1 := m["start"].(string); ok1 && target.StartTime.IsZero() {
+				target.StartTime = parseFlexibleTime(s, loc)
 			}
-			if e, ok2 := m["end"].(string); ok2 && out.EndTime.IsZero() {
-				out.EndTime = parseFlexibleTime(e, loc)
+			if e, ok2 := m["end"].(string); ok2 && target.EndTime.IsZero() {
+				target.EndTime = parseFlexibleTime(e, loc)
+			}
+			if iv, ok3 := m["interval"].(float64); ok3 && iv > 0 && target.Hours <= 0 {
+				target.Hours = iv
 			}
 		}
 
-		val := valToStr(w.Value)
+		val := extractWidgetText(w.Value)
 		if val == "" {
 			continue
 		}
 		switch {
 		case id == "apply_type" || strings.Contains(name, "申请类型") || strings.Contains(name, "考勤类型"):
-			out.ApplyType = normalizeProxyApplyType(val)
+			if norm := normalizeProxyApplyType(val); norm != "" {
+				target.ApplyType = norm
+			}
+		case id == "leave_type" || strings.Contains(name, "请假类型") || strings.Contains(name, "假期类型") || strings.Contains(name, "假别"):
+			target.LeaveType = val
+			if target.ApplyType == "" {
+				target.ApplyType = ProxyApplyLeave
+			}
 		case id == "factory_name" || strings.Contains(name, "厂区"):
-			out.FactoryName = normalizeMonthCloseFactory(val)
+			if f := normalizeMonthCloseFactory(val); f != "" {
+				target.FactoryName = f
+			}
 		case id == "employee_no" || strings.Contains(name, "工号"):
-			out.EmployeeNo = val
-		case id == "employee_name" || strings.Contains(name, "员工姓名") || name == "姓名" || strings.Contains(name, "代申请人员"):
-			out.EmployeeName = val
+			target.EmployeeNo = val
+		case id == "employee_name" || strings.Contains(name, "员工姓名") || name == "姓名" || strings.Contains(name, "代申请人员") || strings.Contains(name, "被代请假人") || strings.Contains(name, "请假人"):
+			target.EmployeeName = val
 		case id == "start_time" || strings.Contains(name, "开始时间") || strings.Contains(name, "补卡时间"):
 			if t := parseFlexibleTime(val, loc); !t.IsZero() {
-				out.StartTime = t
+				target.StartTime = t
 			}
 		case id == "end_time" || strings.Contains(name, "结束时间"):
 			if t := parseFlexibleTime(val, loc); !t.IsZero() {
-				out.EndTime = t
+				target.EndTime = t
+			}
+		case id == "hours" || id == "duration" || strings.Contains(name, "时长") || strings.Contains(name, "小时"):
+			if h, err := strconv.ParseFloat(val, 64); err == nil && h > 0 {
+				target.Hours = h
 			}
 		case id == "reason" || strings.Contains(name, "事由") || strings.Contains(name, "原因") || strings.Contains(name, "备注"):
-			out.Reason = val
+			target.Reason = val
 		}
 	}
+}
+
+func finalizeParsedProxyForm(out *parsedProxyForm, approvalName string) {
 	if out.ApplyType == "" {
-		out.ApplyType = ProxyApplyMakeup
+		if out.LeaveType != "" || strings.Contains(approvalName, "请假") || strings.Contains(approvalName, "休假") {
+			out.ApplyType = ProxyApplyLeave
+		} else {
+			out.ApplyType = ProxyApplyMakeup
+		}
+	}
+	if out.ApplyType == ProxyApplyLeave && out.LeaveType == "" {
+		out.LeaveType = "事假"
 	}
 	if out.FactoryName == "" {
 		out.FactoryName = "新和厂区"
@@ -675,7 +748,201 @@ func parseFeishuProxyForm(formJSON string, loc *time.Location) parsedProxyForm {
 	if out.EndTime.IsZero() && !out.StartTime.IsZero() {
 		out.EndTime = out.StartTime
 	}
-	return out
+	if out.Hours <= 0 && !out.StartTime.IsZero() && out.EndTime.After(out.StartTime) {
+		out.Hours = out.EndTime.Sub(out.StartTime).Hours()
+	}
+}
+
+// parseFeishuProxyForms parses Feishu approval form JSON (supporting both single forms and fieldList detail rows).
+func parseFeishuProxyForms(formJSON, approvalName string, loc *time.Location) []parsedProxyForm {
+	var widgets []feishuRawFormWidget
+	if err := json.Unmarshal([]byte(formJSON), &widgets); err != nil {
+		return nil
+	}
+
+	var master parsedProxyForm
+	applyWidgetsToParsedForm(widgets, &master, loc)
+
+	var detailForms []parsedProxyForm
+	for _, w := range widgets {
+		if !strings.EqualFold(w.Type, "fieldList") && !strings.Contains(strings.ToLower(w.ID), "detail") && !strings.Contains(w.Name, "明细") {
+			continue
+		}
+		rawRows, ok := w.Value.([]interface{})
+		if !ok {
+			continue
+		}
+		for _, rawRow := range rawRows {
+			rowBytes, err := json.Marshal(rawRow)
+			if err != nil {
+				continue
+			}
+			var rowWidgets []feishuRawFormWidget
+			if err := json.Unmarshal(rowBytes, &rowWidgets); err != nil || len(rowWidgets) == 0 {
+				continue
+			}
+			item := master
+			item.EmployeeNo = ""
+			item.EmployeeName = ""
+			applyWidgetsToParsedForm(rowWidgets, &item, loc)
+			if item.EmployeeNo == "" && item.EmployeeName == "" {
+				continue
+			}
+			finalizeParsedProxyForm(&item, approvalName)
+			detailForms = append(detailForms, item)
+		}
+	}
+
+	if len(detailForms) > 0 {
+		return detailForms
+	}
+
+	finalizeParsedProxyForm(&master, approvalName)
+	return []parsedProxyForm{master}
+}
+
+// parseFeishuProxyForm parses the primary proxy form entry for backwards compatibility.
+func parseFeishuProxyForm(formJSON string, loc *time.Location) parsedProxyForm {
+	items := parseFeishuProxyForms(formJSON, "", loc)
+	if len(items) == 0 {
+		return parsedProxyForm{ApplyType: ProxyApplyMakeup, FactoryName: "新和厂区"}
+	}
+	return items[0]
+}
+
+// buildFeishuProxyFormJSON dynamically maps PC proxy fields onto an existing Feishu approval template's widgets.
+func buildFeishuProxyFormJSON(
+	widgets []feishu.ApprovalWidget,
+	applyType, leaveType, factoryName, empNo, empName string,
+	startTime, endTime time.Time,
+	hours float64,
+	reason string,
+) string {
+	loc := db.ShanghaiLoc()
+	if endTime.IsZero() {
+		endTime = startTime
+	}
+	if hours <= 0 && endTime.After(startTime) {
+		hours = endTime.Sub(startTime).Hours()
+	}
+
+	applyLabel := "请假"
+	switch normalizeProxyApplyType(applyType) {
+	case ProxyApplyMakeup:
+		applyLabel = "补卡"
+	case ProxyApplyOvertime:
+		applyLabel = "加班"
+	case ProxyApplyShiftChange:
+		applyLabel = "调班"
+	}
+
+	matchOption := func(opts []feishu.ApprovalWidgetOption, target string) string {
+		if len(opts) == 0 {
+			return target
+		}
+		low := strings.ToLower(strings.TrimSpace(target))
+		for _, opt := range opts {
+			if strings.ToLower(strings.TrimSpace(opt.Key)) == low ||
+				strings.ToLower(strings.TrimSpace(opt.Text)) == low ||
+				strings.Contains(strings.ToLower(opt.Text), low) {
+				if opt.Key != "" {
+					return opt.Key
+				}
+				return opt.Text
+			}
+		}
+		if opts[0].Key != "" {
+			return opts[0].Key
+		}
+		return target
+	}
+
+	buildWidgetItem := func(w feishu.ApprovalWidget) (map[string]interface{}, bool) {
+		keyID := strings.ToLower(strings.TrimSpace(w.CustomID))
+		if keyID == "" {
+			keyID = strings.ToLower(strings.TrimSpace(w.ID))
+		}
+		name := strings.TrimSpace(w.Name)
+		wType := strings.TrimSpace(w.Type)
+
+		var val interface{}
+		switch {
+		case keyID == "apply_type" || strings.Contains(name, "申请类型") || strings.Contains(name, "考勤类型"):
+			val = matchOption(w.Options, applyLabel)
+		case keyID == "leave_type" || strings.Contains(name, "请假类型") || strings.Contains(name, "假期类型") || strings.Contains(name, "假别"):
+			if leaveType != "" {
+				val = matchOption(w.Options, leaveType)
+			}
+		case keyID == "factory_name" || strings.Contains(name, "厂区"):
+			val = matchOption(w.Options, factoryName)
+		case keyID == "employee_no" || strings.Contains(name, "工号"):
+			val = empNo
+		case keyID == "employee_name" || strings.Contains(name, "员工姓名") || name == "姓名" || strings.Contains(name, "代申请人员") || strings.Contains(name, "被代请假人") || strings.Contains(name, "请假人"):
+			val = empName
+		case keyID == "start_time" || strings.Contains(name, "开始时间") || strings.Contains(name, "补卡时间") || strings.EqualFold(wType, "dateInterval"):
+			if strings.EqualFold(wType, "dateInterval") {
+				val = map[string]interface{}{
+					"start": startTime.In(loc).Format(time.RFC3339),
+					"end":   endTime.In(loc).Format(time.RFC3339),
+				}
+			} else {
+				val = startTime.In(loc).Format(time.RFC3339)
+			}
+		case keyID == "end_time" || strings.Contains(name, "结束时间"):
+			val = endTime.In(loc).Format(time.RFC3339)
+		case keyID == "hours" || keyID == "duration" || strings.Contains(name, "时长") || strings.Contains(name, "小时"):
+			if hours > 0 {
+				val = hours
+			}
+		case keyID == "reason" || strings.Contains(name, "事由") || strings.Contains(name, "原因") || strings.Contains(name, "备注"):
+			if strings.TrimSpace(reason) != "" {
+				val = reason
+			} else {
+				val = applyLabel + "申请"
+			}
+		}
+
+		if val == nil || val == "" {
+			return nil, false
+		}
+		item := map[string]interface{}{
+			"id":    w.ID,
+			"type":  wType,
+			"value": val,
+		}
+		if strings.TrimSpace(w.CustomID) != "" {
+			item["custom_id"] = w.CustomID
+		}
+		return item, true
+	}
+
+	var formEntries []interface{}
+	detailBuckets := make(map[string][]map[string]interface{})
+	var detailOrder []string
+
+	for _, w := range widgets {
+		item, ok := buildWidgetItem(w)
+		if !ok {
+			continue
+		}
+		if w.ParentWidgetID != "" {
+			if _, exists := detailBuckets[w.ParentWidgetID]; !exists {
+				detailOrder = append(detailOrder, w.ParentWidgetID)
+			}
+			detailBuckets[w.ParentWidgetID] = append(detailBuckets[w.ParentWidgetID], item)
+		} else {
+			formEntries = append(formEntries, item)
+		}
+	}
+	for _, parentID := range detailOrder {
+		formEntries = append(formEntries, map[string]interface{}{
+			"id":    parentID,
+			"type":  "fieldList",
+			"value": [][]map[string]interface{}{detailBuckets[parentID]},
+		})
+	}
+	raw, _ := json.Marshal(formEntries)
+	return string(raw)
 }
 
 func (h *AttendanceUIHandler) loadFeishuAppCredentials(ctx context.Context, tenantID int64) (string, string, error) {
@@ -731,14 +998,87 @@ func (h *AttendanceUIHandler) resolveEmployeeForProxy(ctx context.Context, tenan
 	return "", strings.TrimSpace(empName), fName
 }
 
+func (h *AttendanceUIHandler) syncSingleLeaveToHrm(
+	ctx context.Context,
+	tenantID int64,
+	factoryName, empNo, empName, leaveType, startStr, endStr string,
+	hours float64,
+	reason, procID string,
+	hrmAppStatus, deletedInt int,
+) {
+	if h.store == nil || strings.TrimSpace(procID) == "" {
+		return
+	}
+	var hrmEmpID int64
+	if strings.TrimSpace(empNo) != "" {
+		_ = h.store.ReadDB.QueryRowContext(ctx, `
+			SELECT id FROM hrm_employee WHERE tenant_id=? AND deleted=0 AND job_number=? AND work_address=? ORDER BY id ASC LIMIT 1`,
+			tenantID, empNo, factoryName).Scan(&hrmEmpID)
+		if hrmEmpID == 0 {
+			stripped := attendance.StripFactoryPrefix(empNo)
+			_ = h.store.ReadDB.QueryRowContext(ctx, `
+				SELECT id FROM hrm_employee WHERE tenant_id=? AND deleted=0 AND (job_number=? OR job_number=?) ORDER BY id ASC LIMIT 1`,
+				tenantID, empNo, stripped).Scan(&hrmEmpID)
+		}
+	}
+	if hrmEmpID == 0 && strings.TrimSpace(empName) != "" {
+		_ = h.store.ReadDB.QueryRowContext(ctx, `
+			SELECT id FROM hrm_employee WHERE tenant_id=? AND deleted=0 AND name=? AND work_address=? ORDER BY id ASC LIMIT 1`,
+			tenantID, empName, factoryName).Scan(&hrmEmpID)
+	}
+	if hrmEmpID == 0 {
+		return
+	}
+	days := hours / 8.0
+	if days <= 0 {
+		days = 1.0
+	}
+	_, _ = h.store.ExecWrite(ctx, `
+		INSERT INTO hrm_attendance_leave
+		(employee_id, type, start_time, end_time, day, reason, remark, approval_status, process_instance_id, tenant_id, deleted)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT (process_instance_id) DO UPDATE SET
+			employee_id = excluded.employee_id,
+			type = excluded.type,
+			start_time = excluded.start_time,
+			end_time = excluded.end_time,
+			day = excluded.day,
+			reason = excluded.reason,
+			approval_status = excluded.approval_status,
+			deleted = excluded.deleted,
+			update_time = datetime('now', '+8 hours')`,
+		hrmEmpID, leaveType, startStr, endStr, days, reason, "车间代申请联动["+factoryName+"]", hrmAppStatus, procID, tenantID, deletedInt)
+}
+
+func (h *AttendanceUIHandler) notifyProxyLeaveResult(ctx context.Context, tenantID int64, factoryName, title, color, markdown string) {
+	if h.store == nil || h.store.ReadDB == nil {
+		return
+	}
+	var encURL string
+	err := h.store.ReadDB.QueryRowContext(ctx, `
+		SELECT COALESCE(notify_webhook_url,'') FROM attendance_feishu_config
+		WHERE tenant_id = ? AND factory_name = ? AND deleted = 0 LIMIT 1`, tenantID, factoryName).Scan(&encURL)
+	if err != nil || strings.TrimSpace(encURL) == "" {
+		return
+	}
+	webhookURL := strings.TrimSpace(hikvision.DecryptSecretHex(encURL))
+	if webhookURL == "" {
+		return
+	}
+	if sErr := feishu.SendGroupWebhookCardWithColor(ctx, webhookURL, title, color, markdown); sErr != nil {
+		log.Printf("[Attendance][ProxyApply] Group webhook notify failed (%s): %v", factoryName, sErr)
+	}
+}
+
 // applyProxyApplication persists and applies a proxy attendance request (MAKEUP / LEAVE / OVERTIME / SHIFT_CHANGE).
 func (h *AttendanceUIHandler) applyProxyApplication(
 	ctx context.Context,
 	tenantID int64,
-	applyType, factoryName, empNo, empName string,
+	applyType, leaveType, factoryName, empNo, empName string,
 	startTime, endTime time.Time,
 	hours float64,
 	reason, applicantName, instanceCode string,
+	notifyGroup bool,
 ) error {
 	if startTime.IsZero() {
 		return fmt.Errorf("开始/补卡时间不能为空")
@@ -746,7 +1086,16 @@ func (h *AttendanceUIHandler) applyProxyApplication(
 	if endTime.IsZero() {
 		endTime = startTime
 	}
-	applyType = normalizeProxyApplyType(applyType)
+	if norm := normalizeProxyApplyType(applyType); norm != "" {
+		applyType = norm
+	} else {
+		applyType = ProxyApplyMakeup
+	}
+	leaveType = strings.TrimSpace(leaveType)
+	if applyType == ProxyApplyLeave && leaveType == "" {
+		leaveType = "事假"
+	}
+
 	resolvedNo, resolvedName, resolvedFactory := h.resolveEmployeeForProxy(ctx, tenantID, factoryName, empNo, empName)
 	if resolvedNo == "" {
 		return fmt.Errorf("未找到匹配的考勤员工（工号=%s, 姓名=%s, 厂区=%s）", empNo, empName, factoryName)
@@ -757,13 +1106,14 @@ func (h *AttendanceUIHandler) applyProxyApplication(
 		return fmt.Errorf("%s %s 已完成月结封档锁账，禁止代申请写入", closedFac, closedYM)
 	}
 
-	// Idempotency check by Feishu instance code.
-	if strings.TrimSpace(instanceCode) != "" {
+	instCode := strings.TrimSpace(instanceCode)
+	// Idempotency check by Feishu instance code (only skip if already APPROVED & applied).
+	if instCode != "" {
 		var exists int
 		_ = h.store.ReadDB.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM attendance_proxy_application
-			WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0`,
-			tenantID, strings.TrimSpace(instanceCode)).Scan(&exists)
+			WHERE tenant_id = ? AND feishu_instance_code = ? AND approval_status = 1 AND deleted = 0`,
+			tenantID, instCode).Scan(&exists)
 		if exists > 0 {
 			return nil
 		}
@@ -775,34 +1125,39 @@ func (h *AttendanceUIHandler) applyProxyApplication(
 
 	applied := false
 	loc := db.ShanghaiLoc()
+	stStr := startTime.In(loc).Format("2006-01-02 15:04:05")
+	etStr := endTime.In(loc).Format("2006-01-02 15:04:05")
 
 	switch applyType {
 	case ProxyApplyMakeup:
-		stStr := startTime.In(loc).Format("2006-01-02 15:04:05")
 		_, err := h.store.ExecWrite(ctx, `
 			INSERT INTO attendance_raw_record
 			(tenant_id, device_sn, channel_no, direction, employee_no, employee_name, card_number,
 			 punch_time, raw_punch_time, calibration_offset_seconds, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, factory_name, deleted)
 			VALUES (?,'FEISHU_PROXY',1,0,?,?,'',?,?,0,'PROXY','FEISHU_PROXY',0,?,1,1,?,0)`,
 			tenantID, resolvedNo, resolvedName, stStr, stStr,
-			fmt.Sprintf(`{"applicant":"%s","instanceCode":"%s","reason":"%s"}`, applicantName, instanceCode, reason),
+			fmt.Sprintf(`{"applicant":"%s","instanceCode":"%s","reason":"%s"}`, applicantName, instCode, reason),
 			resolvedFactory)
 		if err != nil {
 			return err
 		}
 		applied = true
 	case ProxyApplyLeave:
-		_, err := h.store.ExecWrite(ctx, `
+		res, err := h.store.ExecWrite(ctx, `
 			INSERT INTO attendance_leave_record
-			(tenant_id, factory_name, employee_no, employee_name, leave_type, start_time, end_time, leave_hours, approval_status, deleted)
-			VALUES (?,?,?,?,'代申请请假',?,?,?,1,0)`,
-			tenantID, resolvedFactory, resolvedNo, resolvedName,
-			startTime.In(loc).Format("2006-01-02 15:04:05"),
-			endTime.In(loc).Format("2006-01-02 15:04:05"),
-			hours)
+			(tenant_id, factory_name, employee_no, employee_name, leave_type, start_time, end_time, leave_hours, approval_status, feishu_instance_code, reason, deleted)
+			VALUES (?,?,?,?,?,?,?,?,1,?,?,0)`,
+			tenantID, resolvedFactory, resolvedNo, resolvedName, leaveType,
+			stStr, etStr, hours, instCode, reason)
 		if err != nil {
 			return err
 		}
+		leaveRowID, _ := res.LastInsertId()
+		procID := instCode
+		if procID == "" {
+			procID = fmt.Sprintf("ATT-%d", leaveRowID)
+		}
+		h.syncSingleLeaveToHrm(ctx, tenantID, resolvedFactory, resolvedNo, resolvedName, leaveType, stStr, etStr, hours, reason, procID, 2, 0)
 		applied = true
 	default:
 		applied = true
@@ -812,16 +1167,33 @@ func (h *AttendanceUIHandler) applyProxyApplication(
 	if applied {
 		appliedInt = 1
 	}
-	_, err := h.store.ExecWrite(ctx, `
-		INSERT INTO attendance_proxy_application
-		(tenant_id, factory_name, employee_no, employee_name, apply_type, start_time, end_time, hours, reason, applicant_name, feishu_instance_code, approval_status, applied_to_attendance, deleted)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,0)`,
-		tenantID, resolvedFactory, resolvedNo, resolvedName, applyType,
-		startTime.In(loc).Format("2006-01-02 15:04:05"),
-		endTime.In(loc).Format("2006-01-02 15:04:05"),
-		hours, reason, applicantName, strings.TrimSpace(instanceCode), appliedInt)
-	if err != nil {
-		return err
+
+	updatedExisting := false
+	if instCode != "" {
+		res, err := h.store.ExecWrite(ctx, `
+			UPDATE attendance_proxy_application
+			SET factory_name = ?, employee_no = ?, employee_name = ?, apply_type = ?, leave_type = ?,
+			    start_time = ?, end_time = ?, hours = ?, reason = ?, applicant_name = ?,
+			    approval_status = 1, applied_to_attendance = ?, update_time = datetime('now', '+8 hours')
+			WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0`,
+			resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
+			stStr, etStr, hours, reason, applicantName, appliedInt, tenantID, instCode)
+		if err == nil {
+			if aff, _ := res.RowsAffected(); aff > 0 {
+				updatedExisting = true
+			}
+		}
+	}
+	if !updatedExisting {
+		_, err := h.store.ExecWrite(ctx, `
+			INSERT INTO attendance_proxy_application
+			(tenant_id, factory_name, employee_no, employee_name, apply_type, leave_type, start_time, end_time, hours, reason, applicant_name, feishu_instance_code, approval_status, applied_to_attendance, deleted)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,0)`,
+			tenantID, resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
+			stStr, etStr, hours, reason, applicantName, instCode, appliedInt)
+		if err != nil {
+			return err
+		}
 	}
 
 	if h.useCase != nil && (applyType == ProxyApplyMakeup || applyType == ProxyApplyLeave) {
@@ -838,14 +1210,151 @@ func (h *AttendanceUIHandler) applyProxyApplication(
 			FactoryName: resolvedFactory,
 		})
 	}
+
+	if notifyGroup {
+		typeLabel := "考勤补卡"
+		if applyType == ProxyApplyLeave {
+			typeLabel = "代员工请假（" + leaveType + "）"
+		} else if applyType == ProxyApplyOvertime {
+			typeLabel = "加班申请"
+		} else if applyType == ProxyApplyShiftChange {
+			typeLabel = "调班申请"
+		}
+		sourceTag := "PC 台账代录"
+		if instCode != "" {
+			sourceTag = "飞书审批通过 (" + instCode + ")"
+		}
+		md := fmt.Sprintf("**厂区**：%s\n**员工**：%s (`%s`)\n**类型**：%s\n**时段**：%s ~ %s (%.1fh)\n**代申请人**：%s\n**事由**：%s\n**来源**：%s",
+			resolvedFactory, resolvedName, resolvedNo, typeLabel, stStr, etStr, hours, applicantName, reason, sourceTag)
+		go h.notifyProxyLeaveResult(context.Background(), tenantID, resolvedFactory, "✅ "+typeLabel+"已生效并完成考勤重算", "green", md)
+	}
 	return nil
 }
 
-// HandleAttendanceFeishuApproval is invoked from FeishuWebhookHandler when an approval_instance callback arrives.
+// revokeProxyApplication rolls back a previously applied or pending proxy request on rejection/cancel/manual revoke.
+func (h *AttendanceUIHandler) revokeProxyApplication(
+	ctx context.Context,
+	tenantID int64,
+	proxyID int64,
+	instanceCode string,
+	newStatus int,
+	operator, remark string,
+	notifyGroup bool,
+) error {
+	var (
+		id, tenant                       int64
+		fName, empNo, empName, aType     string
+		leaveType, reason, inst, appName string
+		st, et                           db.LocalTime
+		currStatus, appliedInt           int
+	)
+
+	var row *sql.Row
+	if proxyID > 0 {
+		row = h.store.ReadDB.QueryRowContext(ctx, `
+			SELECT id, tenant_id, factory_name, employee_no, employee_name, apply_type, COALESCE(leave_type,''),
+			       start_time, COALESCE(end_time, start_time), COALESCE(reason,''), COALESCE(applicant_name,''),
+			       COALESCE(feishu_instance_code,''), approval_status, applied_to_attendance
+			FROM attendance_proxy_application
+			WHERE id = ? AND tenant_id = ? AND deleted = 0 LIMIT 1`, proxyID, tenantID)
+	} else if strings.TrimSpace(instanceCode) != "" {
+		row = h.store.ReadDB.QueryRowContext(ctx, `
+			SELECT id, tenant_id, factory_name, employee_no, employee_name, apply_type, COALESCE(leave_type,''),
+			       start_time, COALESCE(end_time, start_time), COALESCE(reason,''), COALESCE(applicant_name,''),
+			       COALESCE(feishu_instance_code,''), approval_status, applied_to_attendance
+			FROM attendance_proxy_application
+			WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0 LIMIT 1`, tenantID, strings.TrimSpace(instanceCode))
+	} else {
+		return fmt.Errorf("id 与 instanceCode 不能同时为空")
+	}
+
+	if err := row.Scan(&id, &tenant, &fName, &empNo, &empName, &aType, &leaveType, &st, &et, &reason, &appName, &inst, &currStatus, &appliedInt); err != nil {
+		if err == sql.ErrNoRows && proxyID == 0 {
+			return nil
+		}
+		return fmt.Errorf("未找到可撤销的代申请记录")
+	}
+
+	if currStatus == newStatus && appliedInt == 0 {
+		return nil
+	}
+
+	if closedYM, closedFac := h.findClosedMonthInRange(ctx, tenant, fName, st.Time, et.Time); closedYM != "" {
+		return fmt.Errorf("%s %s 已完成月结封档锁账，禁止撤回/变更", closedFac, closedYM)
+	}
+
+	loc := db.ShanghaiLoc()
+	stStr := st.Time.In(loc).Format("2006-01-02 15:04:05")
+	etStr := et.Time.In(loc).Format("2006-01-02 15:04:05")
+
+	hrmStatus := 4
+	if newStatus == 2 {
+		hrmStatus = 3
+	}
+
+	if aType == ProxyApplyLeave {
+		if inst != "" {
+			_, _ = h.store.ExecWrite(ctx, `
+				UPDATE attendance_leave_record
+				SET approval_status = ?, deleted = 1, update_time = datetime('now', '+8 hours')
+				WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0`,
+				newStatus, tenant, inst)
+			h.syncSingleLeaveToHrm(ctx, tenant, fName, empNo, empName, leaveType, stStr, etStr, 0, reason, inst, hrmStatus, 1)
+		} else {
+			_, _ = h.store.ExecWrite(ctx, `
+				UPDATE attendance_leave_record
+				SET approval_status = ?, deleted = 1, update_time = datetime('now', '+8 hours')
+				WHERE tenant_id = ? AND factory_name = ? AND employee_no = ? AND start_time = ? AND deleted = 0`,
+				newStatus, tenant, fName, empNo, stStr)
+		}
+	} else if aType == ProxyApplyMakeup {
+		_, _ = h.store.ExecWrite(ctx, `
+			UPDATE attendance_raw_record
+			SET deleted = 1, update_time = datetime('now', '+8 hours')
+			WHERE tenant_id = ? AND factory_name = ? AND employee_no = ? AND punch_time = ? AND source_type = 'FEISHU_PROXY' AND deleted = 0`,
+			tenant, fName, empNo, stStr)
+	}
+
+	_, err := h.store.ExecWrite(ctx, `
+		UPDATE attendance_proxy_application
+		SET approval_status = ?, applied_to_attendance = 0, update_time = datetime('now', '+8 hours')
+		WHERE id = ?`, newStatus, id)
+	if err != nil {
+		return err
+	}
+
+	if h.useCase != nil && appliedInt != 0 && (aType == ProxyApplyLeave || aType == ProxyApplyMakeup) {
+		startD := time.Date(st.Time.In(loc).Year(), st.Time.In(loc).Month(), st.Time.In(loc).Day(), 0, 0, 0, 0, loc)
+		endD := time.Date(et.Time.In(loc).Year(), et.Time.In(loc).Month(), et.Time.In(loc).Day(), 0, 0, 0, 0, loc)
+		_, _ = h.useCase.Recalculate(ctx, attendance.RecalculateRequest{
+			TenantID:    tenant,
+			StartDate:   startD,
+			EndDate:     endD,
+			EmployeeNo:  empNo,
+			FactoryName: fName,
+		})
+	}
+
+	if notifyGroup {
+		statusText := "已撤回"
+		if newStatus == 2 {
+			statusText = "已驳回"
+		}
+		md := fmt.Sprintf("**厂区**：%s\n**员工**：%s (`%s`)\n**时段**：%s ~ %s\n**状态**：%s\n**操作人**：%s\n**备注**：%s",
+			fName, empName, empNo, stStr, etStr, statusText, operator, remark)
+		go h.notifyProxyLeaveResult(context.Background(), tenant, fName, "↩️ 员工代申请"+statusText, "grey", md)
+	}
+	return nil
+}
+
+// HandleAttendanceFeishuApproval is invoked from FeishuWebhookHandler or sync job when an approval_instance status changes.
 func (h *AttendanceUIHandler) HandleAttendanceFeishuApproval(ctx context.Context, approvalCode, instanceCode, status, operator string) {
-	if !strings.EqualFold(strings.TrimSpace(status), "APPROVED") || strings.TrimSpace(instanceCode) == "" {
+	normStatus := strings.ToUpper(strings.TrimSpace(status))
+	instCode := strings.TrimSpace(instanceCode)
+	if instCode == "" {
 		return
 	}
+
 	tenantID := int64(1)
 	rows, err := h.store.ReadDB.QueryContext(ctx, `
 		SELECT factory_name, COALESCE(proxy_approval_code,'')
@@ -869,40 +1378,259 @@ func (h *AttendanceUIHandler) HandleAttendanceFeishuApproval(ctx context.Context
 		return
 	}
 
+	if normStatus == "REJECTED" || normStatus == "CANCELED" || normStatus == "CANCELLED" || normStatus == "DELETED" {
+		newSt := 3
+		if normStatus == "REJECTED" {
+			newSt = 2
+		}
+		// Match primary instance and any batch rows (#1, #2...)
+		matchRows, _ := h.store.ReadDB.QueryContext(ctx, `
+			SELECT id FROM attendance_proxy_application
+			WHERE tenant_id = ? AND deleted = 0
+			  AND (feishu_instance_code = ? OR feishu_instance_code LIKE ?)`,
+			tenantID, instCode, instCode+"#%")
+		var ids []int64
+		if matchRows != nil {
+			for matchRows.Next() {
+				var pid int64
+				if matchRows.Scan(&pid) == nil {
+					ids = append(ids, pid)
+				}
+			}
+			matchRows.Close()
+		}
+		for _, pid := range ids {
+			if rErr := h.revokeProxyApplication(ctx, tenantID, pid, "", newSt, operator, normStatus, true); rErr != nil {
+				log.Printf("[Attendance][Feishu] Revoke proxy %d (%s) failed: %v", pid, instCode, rErr)
+			}
+		}
+		return
+	}
+
+	if normStatus != "APPROVED" {
+		return
+	}
+
 	appID, appSecret, err := h.loadFeishuAppCredentials(ctx, tenantID)
 	if err != nil {
-		log.Printf("[Attendance][Feishu] Load credentials failed for proxy approval %s: %v", instanceCode, err)
+		log.Printf("[Attendance][Feishu] Load credentials failed for proxy approval %s: %v", instCode, err)
 		return
 	}
-	detail, err := feishu.NewClient(appID, appSecret).GetApprovalInstance(ctx, instanceCode)
+	client := feishu.NewClient(appID, appSecret)
+	detail, err := client.GetApprovalInstance(ctx, instCode)
 	if err != nil {
-		log.Printf("[Attendance][Feishu] Fetch approval instance %s failed: %v", instanceCode, err)
+		log.Printf("[Attendance][Feishu] Fetch approval instance %s failed: %v", instCode, err)
 		return
 	}
 
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	if loc == nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
-	parsed := parseFeishuProxyForm(detail.Form, loc)
-	if parsed.FactoryName == "" {
-		parsed.FactoryName = matchedFactory
-	}
+	loc := db.ShanghaiLoc()
+	parsedItems := parseFeishuProxyForms(detail.Form, detail.ApprovalName, loc)
 	applicant := strings.TrimSpace(operator)
-	if applicant == "" {
-		applicant = detail.UserID
+	if applicant == "" && detail.UserID != "" {
+		if name := client.GetUserNameByID(ctx, detail.UserID); name != "" {
+			applicant = name
+		} else {
+			applicant = detail.UserID
+		}
 	}
 
-	if err := h.applyProxyApplication(
-		ctx, tenantID,
-		parsed.ApplyType, parsed.FactoryName, parsed.EmployeeNo, parsed.EmployeeName,
-		parsed.StartTime, parsed.EndTime, 0, parsed.Reason, applicant, instanceCode,
-	); err != nil {
-		log.Printf("[Attendance][Feishu] Apply proxy approval %s failed: %v", instanceCode, err)
+	for idx, parsed := range parsedItems {
+		if parsed.FactoryName == "" {
+			parsed.FactoryName = matchedFactory
+		}
+		rowInstCode := instCode
+		if len(parsedItems) > 1 {
+			rowInstCode = fmt.Sprintf("%s#%d", instCode, idx+1)
+		}
+		if err := h.applyProxyApplication(
+			ctx, tenantID,
+			parsed.ApplyType, parsed.LeaveType, parsed.FactoryName, parsed.EmployeeNo, parsed.EmployeeName,
+			parsed.StartTime, parsed.EndTime, parsed.Hours, parsed.Reason, applicant, rowInstCode, true,
+		); err != nil {
+			log.Printf("[Attendance][Feishu] Apply proxy approval %s failed: %v", rowInstCode, err)
+			continue
+		}
+		log.Printf("[Attendance][Feishu] Applied proxy approval %s (%s %s %s)",
+			rowInstCode, parsed.ApplyType, parsed.FactoryName, parsed.EmployeeName)
+	}
+}
+
+// GetFeishuApprovalSchema GET /admin-api/attendance/feishu/approval-schema?approvalCode=...
+func (h *AttendanceUIHandler) GetFeishuApprovalSchema(c *gin.Context) {
+	tenantID := getTenantID(c)
+	code := strings.TrimSpace(c.Query("approvalCode"))
+	if code == "" {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空", "data": nil})
 		return
 	}
-	log.Printf("[Attendance][Feishu] Applied proxy approval %s (%s %s %s)",
-		instanceCode, parsed.ApplyType, parsed.FactoryName, parsed.EmployeeName)
+	appID, appSecret, err := h.loadFeishuAppCredentials(c.Request.Context(), tenantID)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
+		return
+	}
+	widgets, err := feishu.NewClient(appID, appSecret).GetApprovalSchema(c.Request.Context(), code)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": gin.H{
+		"approvalCode": code,
+		"widgets":      widgets,
+	}})
+}
+
+// SubscribeFeishuApproval POST /admin-api/attendance/feishu/subscribe-approval
+func (h *AttendanceUIHandler) SubscribeFeishuApproval(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		ApprovalCode string `json:"approvalCode"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	codes := splitApprovalCodes(req.ApprovalCode)
+	if len(codes) == 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请先填写 approval_code", "data": false})
+		return
+	}
+	appID, appSecret, err := h.loadFeishuAppCredentials(c.Request.Context(), tenantID)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	client := feishu.NewClient(appID, appSecret)
+	for _, code := range codes {
+		if sErr := client.SubscribeApproval(c.Request.Context(), code); sErr != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": fmt.Sprintf("订阅 %s 失败: %v", code, sErr), "data": false})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "已成功订阅飞书审批事件回调", "data": true})
+}
+
+// SyncFeishuProxyApprovalsForTenant 主动拉取最近 N 天内已绑定审批模版的实例状态，作为飞书 Webhook 的兜底同步。
+func (h *AttendanceUIHandler) SyncFeishuProxyApprovalsForTenant(ctx context.Context, tenantID int64, days int) (int, int, int, error) {
+	if days <= 0 {
+		days = 7
+	}
+	if days > 30 {
+		days = 30
+	}
+	rows, err := h.store.ReadDB.QueryContext(ctx, `
+		SELECT COALESCE(proxy_approval_code,'')
+		FROM attendance_feishu_config
+		WHERE tenant_id = ? AND deleted = 0 AND proxy_approval_code != ''`, tenantID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	codeSet := make(map[string]bool)
+	var codes []string
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil {
+			for _, c := range splitApprovalCodes(raw) {
+				if !codeSet[c] {
+					codeSet[c] = true
+					codes = append(codes, c)
+				}
+			}
+		}
+	}
+	rows.Close()
+	if len(codes) == 0 {
+		return 0, 0, 0, nil
+	}
+
+	appID, appSecret, err := h.loadFeishuAppCredentials(ctx, tenantID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	client := feishu.NewClient(appID, appSecret)
+
+	now := time.Now()
+	startMs := now.AddDate(0, 0, -days).UnixMilli()
+	endMs := now.UnixMilli()
+
+	checked, synced, failed := 0, 0, 0
+	for _, appCode := range codes {
+		instCodes, lErr := client.ListApprovalInstanceCodes(ctx, appCode, startMs, endMs)
+		if lErr != nil {
+			failed++
+			log.Printf("[Attendance][FeishuSync] List instances for %s failed: %v", appCode, lErr)
+			continue
+		}
+		for _, instCode := range instCodes {
+			checked++
+			detail, dErr := client.GetApprovalInstance(ctx, instCode)
+			if dErr != nil {
+				failed++
+				continue
+			}
+			st := strings.ToUpper(strings.TrimSpace(detail.Status))
+			var localCnt int
+			var localStatus int
+			_ = h.store.ReadDB.QueryRowContext(ctx, `
+				SELECT COUNT(*), COALESCE(MAX(approval_status), 0)
+				FROM attendance_proxy_application
+				WHERE tenant_id = ? AND deleted = 0
+				  AND (feishu_instance_code = ? OR feishu_instance_code LIKE ?)`,
+				tenantID, instCode, instCode+"#%").Scan(&localCnt, &localStatus)
+
+			if st == "APPROVED" && localCnt > 0 && localStatus == 1 {
+				continue
+			}
+			if (st == "REJECTED" && localCnt > 0 && localStatus == 2) ||
+				((st == "CANCELED" || st == "CANCELLED" || st == "DELETED") && localCnt > 0 && localStatus == 3) {
+				continue
+			}
+			if st == "PENDING" {
+				continue
+			}
+			h.HandleAttendanceFeishuApproval(ctx, appCode, instCode, st, "")
+			synced++
+		}
+	}
+	return checked, synced, failed, nil
+}
+
+// SyncFeishuProxyApprovals POST /admin-api/attendance/proxy-apply/sync-feishu
+func (h *AttendanceUIHandler) SyncFeishuProxyApprovals(c *gin.Context) {
+	tenantID := getTenantID(c)
+	days, _ := strconv.Atoi(c.DefaultQuery("days", "7"))
+	checked, synced, failed, err := h.SyncFeishuProxyApprovalsForTenant(c.Request.Context(), tenantID, days)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"msg":  fmt.Sprintf("已扫描 %d 条飞书审批，新同步 %d 条", checked, synced),
+		"data": gin.H{
+			"checked": checked,
+			"synced":  synced,
+			"failed":  failed,
+		},
+	})
+}
+
+// CancelProxyApplication DELETE /admin-api/attendance/proxy-apply/cancel?id=...
+func (h *AttendanceUIHandler) CancelProxyApplication(c *gin.Context) {
+	tenantID := getTenantID(c)
+	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "id 无效", "data": false})
+		return
+	}
+	operator := strings.TrimSpace(c.GetString("username"))
+	if operator == "" {
+		operator = "admin"
+	}
+	if err := h.revokeProxyApplication(c.Request.Context(), tenantID, id, "", 3, operator, "PC端手动撤销", true); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "已撤销并恢复考勤重算", "data": true})
 }
 
 // PageProxyApplications GET /admin-api/attendance/proxy-apply/page
@@ -918,17 +1646,37 @@ func (h *AttendanceUIHandler) PageProxyApplications(c *gin.Context) {
 	}
 	offset := (pageNo - 1) * pageSize
 
-	var total int64
-	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
-		SELECT COUNT(*) FROM attendance_proxy_application WHERE tenant_id = ? AND deleted = 0`, tenantID).Scan(&total)
+	where := "WHERE tenant_id = ? AND deleted = 0"
+	args := []interface{}{tenantID}
+	if f := normalizeMonthCloseFactory(c.Query("factoryName")); f != "" {
+		where += " AND factory_name = ?"
+		args = append(args, f)
+	}
+	if at := strings.TrimSpace(c.Query("applyType")); at != "" {
+		where += " AND apply_type = ?"
+		args = append(args, at)
+	}
+	if stStr := strings.TrimSpace(c.Query("approvalStatus")); stStr != "" {
+		if st, err := strconv.Atoi(stStr); err == nil {
+			where += " AND approval_status = ?"
+			args = append(args, st)
+		}
+	}
+	if emp := strings.TrimSpace(c.Query("employeeName")); emp != "" {
+		where += " AND (employee_name LIKE ? OR employee_no LIKE ?)"
+		args = append(args, "%"+emp+"%", "%"+emp+"%")
+	}
 
-	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
-		SELECT id, factory_name, employee_no, employee_name, apply_type, start_time, end_time,
-		       COALESCE(hours,0), COALESCE(reason,''), COALESCE(applicant_name,''),
+	var total int64
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_proxy_application "+where, args...).Scan(&total)
+
+	query := fmt.Sprintf(`
+		SELECT id, factory_name, employee_no, employee_name, apply_type, COALESCE(leave_type,''),
+		       start_time, end_time, COALESCE(hours,0), COALESCE(reason,''), COALESCE(applicant_name,''),
 		       COALESCE(feishu_instance_code,''), approval_status, applied_to_attendance, create_time
-		FROM attendance_proxy_application
-		WHERE tenant_id = ? AND deleted = 0
-		ORDER BY id DESC LIMIT ? OFFSET ?`, tenantID, pageSize, offset)
+		FROM attendance_proxy_application %s
+		ORDER BY id DESC LIMIT ? OFFSET ?`, where)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, append(args, pageSize, offset)...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": gin.H{"list": []gin.H{}, "total": 0}})
 		return
@@ -938,18 +1686,19 @@ func (h *AttendanceUIHandler) PageProxyApplications(c *gin.Context) {
 	var list []gin.H
 	for rows.Next() {
 		var id int64
-		var fName, empNo, empName, aType, reason, applicant, instCode string
+		var fName, empNo, empName, aType, lType, reason, applicant, instCode string
 		var st, ct db.LocalTime
 		var et db.NullLocalTime
 		var hours float64
 		var status, appliedInt int
-		if err := rows.Scan(&id, &fName, &empNo, &empName, &aType, &st, &et, &hours, &reason, &applicant, &instCode, &status, &appliedInt, &ct); err == nil {
+		if err := rows.Scan(&id, &fName, &empNo, &empName, &aType, &lType, &st, &et, &hours, &reason, &applicant, &instCode, &status, &appliedInt, &ct); err == nil {
 			item := gin.H{
 				"id":                  id,
 				"factoryName":         fName,
 				"employeeNo":          empNo,
 				"employeeName":        empName,
 				"applyType":           aType,
+				"leaveType":           lType,
 				"startTime":           st.Time.Format("2006-01-02 15:04:05"),
 				"hours":               hours,
 				"reason":              reason,
@@ -975,26 +1724,31 @@ func (h *AttendanceUIHandler) PageProxyApplications(c *gin.Context) {
 func (h *AttendanceUIHandler) CreateProxyApplication(c *gin.Context) {
 	tenantID := getTenantID(c)
 	var req struct {
-		FactoryName   string  `json:"factoryName"`
-		EmployeeNo    string  `json:"employeeNo"`
-		EmployeeName  string  `json:"employeeName"`
-		ApplyType     string  `json:"applyType"`
-		StartTime     string  `json:"startTime"`
-		EndTime       string  `json:"endTime"`
-		Hours         float64 `json:"hours"`
-		Reason        string  `json:"reason"`
-		ApplicantName string  `json:"applicantName"`
+		FactoryName       string  `json:"factoryName"`
+		EmployeeNo        string  `json:"employeeNo"`
+		EmployeeName      string  `json:"employeeName"`
+		ApplyType         string  `json:"applyType"`
+		LeaveType         string  `json:"leaveType"`
+		StartTime         string  `json:"startTime"`
+		EndTime           string  `json:"endTime"`
+		Hours             float64 `json:"hours"`
+		Reason            string  `json:"reason"`
+		ApplicantName     string  `json:"applicantName"`
+		SubmitToFeishu    bool    `json:"submitToFeishu"`
+		ApplicantFeishuID string  `json:"applicantFeishuId"`
+		ApprovalCode      string  `json:"approvalCode"`
+		NotifyGroup       *bool   `json:"notifyGroup"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
 		return
 	}
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	if loc == nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
+	loc := db.ShanghaiLoc()
 	st := parseFlexibleTime(req.StartTime, loc)
 	et := parseFlexibleTime(req.EndTime, loc)
+	if et.IsZero() {
+		et = st
+	}
 	applicant := strings.TrimSpace(req.ApplicantName)
 	if applicant == "" {
 		applicant = strings.TrimSpace(c.GetString("username"))
@@ -1002,11 +1756,94 @@ func (h *AttendanceUIHandler) CreateProxyApplication(c *gin.Context) {
 	if applicant == "" {
 		applicant = "车间领班/文员"
 	}
+	notifyGroup := true
+	if req.NotifyGroup != nil {
+		notifyGroup = *req.NotifyGroup
+	}
+
+	if req.SubmitToFeishu {
+		if st.IsZero() {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "开始时间不能为空", "data": nil})
+			return
+		}
+		applyType := normalizeProxyApplyType(req.ApplyType)
+		if applyType == "" {
+			applyType = ProxyApplyLeave
+		}
+		leaveType := strings.TrimSpace(req.LeaveType)
+		if applyType == ProxyApplyLeave && leaveType == "" {
+			leaveType = "事假"
+		}
+		resolvedNo, resolvedName, resolvedFactory := h.resolveEmployeeForProxy(c.Request.Context(), tenantID, req.FactoryName, req.EmployeeNo, req.EmployeeName)
+		if resolvedNo == "" {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "未找到匹配的考勤员工", "data": nil})
+			return
+		}
+		if closedYM, closedFac := h.findClosedMonthInRange(c.Request.Context(), tenantID, resolvedFactory, st, et); closedYM != "" {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": fmt.Sprintf("%s %s 已完成月结封档锁账", closedFac, closedYM), "data": nil})
+			return
+		}
+		approvalCode := strings.TrimSpace(req.ApprovalCode)
+		if approvalCode == "" {
+			var cfgCodes string
+			_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+				SELECT COALESCE(proxy_approval_code,'') FROM attendance_feishu_config
+				WHERE tenant_id = ? AND factory_name = ? AND deleted = 0 LIMIT 1`, tenantID, resolvedFactory).Scan(&cfgCodes)
+			if codes := splitApprovalCodes(cfgCodes); len(codes) > 0 {
+				approvalCode = codes[0]
+			}
+		}
+		if approvalCode == "" {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "该厂区未绑定代申请审批 approval_code，请先在配置中填写已有飞书审批 Code", "data": nil})
+			return
+		}
+		feishuApplicant := strings.TrimSpace(req.ApplicantFeishuID)
+		if feishuApplicant == "" {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "发起飞书审批时必须填写发起人飞书 user_id 或 open_id", "data": nil})
+			return
+		}
+
+		appID, appSecret, err := h.loadFeishuAppCredentials(c.Request.Context(), tenantID)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
+			return
+		}
+		client := feishu.NewClient(appID, appSecret)
+		widgets, err := client.GetApprovalSchema(c.Request.Context(), approvalCode)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "拉取飞书审批模版控件失败: " + err.Error(), "data": nil})
+			return
+		}
+		formJSON := buildFeishuProxyFormJSON(widgets, applyType, leaveType, resolvedFactory, resolvedNo, resolvedName, st, et, req.Hours, req.Reason)
+		instCode, err := client.CreateApprovalInstance(c.Request.Context(), approvalCode, feishuApplicant, formJSON)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "发起飞书审批失败: " + err.Error(), "data": nil})
+			return
+		}
+		hours := req.Hours
+		if hours <= 0 && et.After(st) {
+			hours = et.Sub(st).Hours()
+		}
+		_, _ = h.store.ExecWrite(c.Request.Context(), `
+			INSERT INTO attendance_proxy_application
+			(tenant_id, factory_name, employee_no, employee_name, apply_type, leave_type, start_time, end_time, hours, reason, applicant_name, feishu_instance_code, approval_status, applied_to_attendance, deleted)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,0)`,
+			tenantID, resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
+			st.In(loc).Format("2006-01-02 15:04:05"), et.In(loc).Format("2006-01-02 15:04:05"),
+			hours, req.Reason, applicant, instCode)
+
+		c.JSON(http.StatusOK, gin.H{
+			"code": 0,
+			"msg":  "已提交飞书审批，审批通过后自动回写考勤",
+			"data": gin.H{"instanceCode": instCode, "status": "PENDING"},
+		})
+		return
+	}
 
 	if err := h.applyProxyApplication(
 		c.Request.Context(), tenantID,
-		req.ApplyType, req.FactoryName, req.EmployeeNo, req.EmployeeName,
-		st, et, req.Hours, req.Reason, applicant, "",
+		req.ApplyType, req.LeaveType, req.FactoryName, req.EmployeeNo, req.EmployeeName,
+		st, et, req.Hours, req.Reason, applicant, "", notifyGroup,
 	); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
 		return

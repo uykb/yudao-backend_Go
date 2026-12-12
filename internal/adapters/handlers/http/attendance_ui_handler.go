@@ -23,7 +23,9 @@ type AttendanceUIHandler struct {
 }
 
 func NewAttendanceUIHandler(store *db.Store, useCase attendance.UseCase, hikService *hikvision.Service) *AttendanceUIHandler {
-	return &AttendanceUIHandler{store: store, useCase: useCase, hikService: hikService}
+	h := &AttendanceUIHandler{store: store, useCase: useCase, hikService: hikService}
+	h.ensureAttendanceFeishuSchema()
+	return h
 }
 
 func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
@@ -52,6 +54,8 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			fs.PUT("/config/save", h.SaveAttendanceFeishuConfig)
 			fs.GET("/app-config", h.GetFeishuAppConfig)
 			fs.PUT("/app-config", h.SaveFeishuAppConfig)
+			fs.GET("/approval-schema", h.GetFeishuApprovalSchema)
+			fs.POST("/subscribe-approval", h.SubscribeFeishuApproval)
 			fs.POST("/send-anomaly-summary", h.TriggerSendAnomalySummary)
 			fs.GET("/weekly-rank/get", h.GetWeeklyRankConfig)
 			fs.PUT("/weekly-rank/save", h.SaveWeeklyRankConfig)
@@ -62,6 +66,8 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 		{
 			pa.GET("/page", h.PageProxyApplications)
 			pa.POST("/create", h.CreateProxyApplication)
+			pa.POST("/sync-feishu", h.SyncFeishuProxyApprovals)
+			pa.DELETE("/cancel", h.CancelProxyApplication)
 		}
 
 		emp := att.Group("/employee")

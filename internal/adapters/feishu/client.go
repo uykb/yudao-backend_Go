@@ -103,7 +103,12 @@ func (c *Client) CreateApprovalInstance(ctx context.Context, approvalCode, appli
 	url := "https://open.feishu.cn/open-apis/approval/v4/instances"
 	payload := map[string]interface{}{
 		"approval_code": approvalCode,
-		"open_id":       applicantOpenID,
+	}
+	trimmedID := strings.TrimSpace(applicantOpenID)
+	if strings.HasPrefix(trimmedID, "ou_") {
+		payload["open_id"] = trimmedID
+	} else if trimmedID != "" {
+		payload["user_id"] = trimmedID
 	}
 	if formJSON != "" {
 		payload["form"] = formJSON
@@ -162,20 +167,27 @@ func (c *Client) TestConnection(ctx context.Context) (latencyMs int64, ok bool, 
 	return latencyMs, true, fmt.Sprintf("飞书开放平台连通成功！耗时: %dms", latencyMs)
 }
 
+// ApprovalWidgetOption 单选/多选控件选项
+type ApprovalWidgetOption struct {
+	Key  string `json:"key"`
+	Text string `json:"text"`
+}
+
 // ApprovalWidget 飞书审批模板表单控件定义
 type ApprovalWidget struct {
-	ID             string `json:"id"`
-	CustomID       string `json:"customId"`
-	Name           string `json:"name"`
-	Type           string `json:"type"`
-	Scope          string `json:"scope"`
-	ParentWidgetID string `json:"parentWidgetId,omitempty"`
+	ID             string                 `json:"id"`
+	CustomID       string                 `json:"customId"`
+	Name           string                 `json:"name"`
+	Type           string                 `json:"type"`
+	Scope          string                 `json:"scope"`
+	ParentWidgetID string                 `json:"parentWidgetId,omitempty"`
+	Options        []ApprovalWidgetOption `json:"options,omitempty"`
 }
 
 // GetApprovalSchema 只读拉取管理后台已配置的飞书审批模板表单控件定义 (不调用创建接口)
 func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]ApprovalWidget, error) {
 	if strings.TrimSpace(approvalCode) == "" {
-		return []ApprovalWidget{}, nil
+		return []ApprovalWidget{}, fmt.Errorf("approvalCode cannot be empty")
 	}
 	token, err := c.getTenantAccessToken(ctx)
 	if err != nil {
@@ -202,23 +214,28 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 			Form string `json:"form"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &res); err != nil || res.Code != 0 {
-		return []ApprovalWidget{}, nil
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("parse feishu schema response failed: %w", err)
+	}
+	if res.Code != 0 {
+		return nil, fmt.Errorf("feishu approval schema error [%d]: %s", res.Code, res.Msg)
 	}
 	if strings.TrimSpace(res.Data.Form) == "" {
 		return []ApprovalWidget{}, nil
 	}
 
 	var rawWidgets []struct {
-		ID       string `json:"id"`
-		CustomID string `json:"custom_id"`
-		Name     string `json:"name"`
-		Type     string `json:"type"`
+		ID       string                 `json:"id"`
+		CustomID string                 `json:"custom_id"`
+		Name     string                 `json:"name"`
+		Type     string                 `json:"type"`
+		Option   []ApprovalWidgetOption `json:"option"`
 		Children []struct {
-			ID       string `json:"id"`
-			CustomID string `json:"custom_id"`
-			Name     string `json:"name"`
-			Type     string `json:"type"`
+			ID       string                 `json:"id"`
+			CustomID string                 `json:"custom_id"`
+			Name     string                 `json:"name"`
+			Type     string                 `json:"type"`
+			Option   []ApprovalWidgetOption `json:"option"`
 		} `json:"children"`
 	}
 	if err := json.Unmarshal([]byte(res.Data.Form), &rawWidgets); err != nil {
@@ -236,6 +253,7 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 					Type:           ch.Type,
 					Scope:          "detail",
 					ParentWidgetID: w.ID,
+					Options:        ch.Option,
 				})
 			}
 		} else {
@@ -245,10 +263,109 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 				Name:     w.Name,
 				Type:     w.Type,
 				Scope:    "master",
+				Options:  w.Option,
 			})
 		}
 	}
 	return out, nil
+}
+
+// SubscribeApproval 订阅飞书已有审批定义的事件回调 (POST /open-apis/approval/v4/approvals/{approval_code}/subscribe)
+func (c *Client) SubscribeApproval(ctx context.Context, approvalCode string) error {
+	code := strings.TrimSpace(approvalCode)
+	if code == "" {
+		return fmt.Errorf("approvalCode cannot be empty")
+	}
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	endpoint := "https://open.feishu.cn/open-apis/approval/v4/approvals/" + url.PathEscape(code) + "/subscribe"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return fmt.Errorf("parse subscribe approval response failed: %w", err)
+	}
+	if res.Code == 0 || res.Code == 1390007 ||
+		strings.Contains(strings.ToLower(res.Msg), "already") ||
+		strings.Contains(res.Msg, "已订阅") {
+		return nil
+	}
+	return fmt.Errorf("feishu subscribe approval error [%d]: %s", res.Code, res.Msg)
+}
+
+// ListApprovalInstanceCodes 分页查询时间窗内的飞书审批实例 Code 列表，用于回调漏失兜底对齐
+func (c *Client) ListApprovalInstanceCodes(ctx context.Context, approvalCode string, startTimeMs, endTimeMs int64) ([]string, error) {
+	code := strings.TrimSpace(approvalCode)
+	if code == "" {
+		return nil, fmt.Errorf("approvalCode cannot be empty")
+	}
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var allCodes []string
+	pageToken := ""
+	for {
+		endpoint := fmt.Sprintf(
+			"https://open.feishu.cn/open-apis/approval/v4/instances?approval_code=%s&start_time=%d&end_time=%d&page_size=100",
+			url.QueryEscape(code), startTimeMs, endTimeMs,
+		)
+		if pageToken != "" {
+			endpoint += "&page_token=" + url.QueryEscape(pageToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var parsed struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				InstanceCodeList []string `json:"instance_code_list"`
+				PageToken        string   `json:"page_token"`
+				HasMore          bool     `json:"has_more"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("decode list approval instances failed: %w", err)
+		}
+		if parsed.Code != 0 {
+			return nil, fmt.Errorf("feishu list approval instances error [%d]: %s", parsed.Code, parsed.Msg)
+		}
+		allCodes = append(allCodes, parsed.Data.InstanceCodeList...)
+		if !parsed.Data.HasMore || parsed.Data.PageToken == "" {
+			break
+		}
+		pageToken = parsed.Data.PageToken
+	}
+	return allCodes, nil
 }
 
 // DeptRecord 飞书部门镜像记录
@@ -481,9 +598,18 @@ func (c *Client) GetApprovalInstance(ctx context.Context, instanceCode string) (
 
 // SendGroupWebhookCard 通过飞书群自定义机器人 Webhook 发送交互式 Markdown 卡片
 func SendGroupWebhookCard(ctx context.Context, webhookURL, title, markdown string) error {
+	return SendGroupWebhookCardWithColor(ctx, webhookURL, title, "orange", markdown)
+}
+
+// SendGroupWebhookCardWithColor 支持自定义标题模板色 (green/blue/orange/red/grey) 发送群卡片
+func SendGroupWebhookCardWithColor(ctx context.Context, webhookURL, title, templateColor, markdown string) error {
 	target := strings.TrimSpace(webhookURL)
 	if target == "" {
 		return fmt.Errorf("feishu group webhook url is empty")
+	}
+	color := strings.TrimSpace(templateColor)
+	if color == "" {
+		color = "orange"
 	}
 	payload := map[string]interface{}{
 		"msg_type": "interactive",
@@ -496,7 +622,7 @@ func SendGroupWebhookCard(ctx context.Context, webhookURL, title, markdown strin
 					"tag":     "plain_text",
 					"content": title,
 				},
-				"template": "orange",
+				"template": color,
 			},
 			"elements": []map[string]interface{}{
 				{

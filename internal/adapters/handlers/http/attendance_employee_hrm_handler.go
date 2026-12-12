@@ -530,6 +530,17 @@ func (h *AttendanceUIHandler) syncAllLeavesToHrm(ctx context.Context, tenantID i
 			if days <= 0 {
 				days = 1.0
 			}
+			hrmAppSt := 2
+			switch it.appSt {
+			case 0:
+				hrmAppSt = 1
+			case 2:
+				hrmAppSt = 3
+			case 3:
+				hrmAppSt = 4
+			default:
+				hrmAppSt = 2
+			}
 			_, _ = tx.ExecContext(ctx, `
 				INSERT INTO hrm_attendance_leave
 				(employee_id, type, start_time, end_time, day, reason, remark, approval_status, process_instance_id, tenant_id, deleted)
@@ -538,7 +549,7 @@ func (h *AttendanceUIHandler) syncAllLeavesToHrm(ctx context.Context, tenantID i
 				employee_id=excluded.employee_id, type=excluded.type, start_time=excluded.start_time,
 				end_time=excluded.end_time, day=excluded.day, reason=excluded.reason,
 				approval_status=excluded.approval_status, update_time=datetime('now', '+8 hours')`,
-				hrmEmpID, it.lType, it.st, it.et, days, it.reason, "车间考勤联动["+it.fName+"]", it.appSt, procID, tenantID)
+				hrmEmpID, it.lType, it.st, it.et, days, it.reason, "车间考勤联动["+it.fName+"]", hrmAppSt, procID, tenantID)
 		}
 		return nil
 	})

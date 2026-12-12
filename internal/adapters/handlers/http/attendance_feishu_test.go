@@ -1,10 +1,23 @@
 package http
 
 import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+
+	"yw-attendance-engine/internal/adapters/feishu"
 	"yw-attendance-engine/internal/domain/attendance"
 )
 
@@ -53,4 +66,216 @@ func TestBuildAnomalySummaryMarkdown(t *testing.T) {
 	if !strings.Contains(md, "李四") || !strings.Contains(md, "缺下班卡") || !strings.Contains(md, "迟到 5 分钟") {
 		t.Fatalf("missing expected details in markdown:\n%s", md)
 	}
+}
+
+func TestParseFeishuProxyForms_LeaveAndBatchDetails(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+
+	// 1. Dedicated leave template auto-detects LEAVE via leave_type / approvalName + dateInterval
+	singleLeave := `[
+		{"id":"w1","name":"请假类型","type":"radioV2","value":{"key":"opt1","text":"病假"}},
+		{"id":"w2","name":"所属厂区","type":"radioV2","value":"鳌头厂区"},
+		{"id":"w3","name":"被代请假人","type":"input","value":"王五"},
+		{"id":"w4","name":"工号","type":"input","value":"10088"},
+		{"id":"w5","name":"请假时间","type":"dateInterval","value":{"start":"2026-12-10T08:00:00+08:00","end":"2026-12-10T20:00:00+08:00","interval":11.0}},
+		{"id":"w6","name":"请假事由","type":"textarea","value":"领班代员工病假"}
+	]`
+	forms := parseFeishuProxyForms(singleLeave, "车间代员工请假", loc)
+	require.Len(t, forms, 1)
+	require.Equal(t, ProxyApplyLeave, forms[0].ApplyType)
+	require.Equal(t, "病假", forms[0].LeaveType)
+	require.Equal(t, "鳌头厂区", forms[0].FactoryName)
+	require.Equal(t, "10088", forms[0].EmployeeNo)
+	require.Equal(t, "王五", forms[0].EmployeeName)
+	require.Equal(t, 11.0, forms[0].Hours)
+
+	// 2. Multi-employee fieldList batch leave
+	batchLeave := `[
+		{"id":"m1","name":"请假类型","type":"radioV2","value":"事假"},
+		{"id":"m2","name":"开始时间","type":"date","value":"2026-12-11 08:00:00"},
+		{"id":"m3","name":"结束时间","type":"date","value":"2026-12-11 20:00:00"},
+		{"id":"d1","name":"代请假明细","type":"fieldList","value":[
+			[
+				{"id":"e1","name":"员工姓名","type":"input","value":"赵六"},
+				{"id":"no1","name":"工号","type":"input","value":"10091"}
+			],
+			[
+				{"id":"e2","name":"员工姓名","type":"input","value":"钱七"},
+				{"id":"no2","name":"工号","type":"input","value":"10092"}
+			]
+		]}
+	]`
+	batch := parseFeishuProxyForms(batchLeave, "车间领班代请假", loc)
+	require.Len(t, batch, 2)
+	require.Equal(t, ProxyApplyLeave, batch[0].ApplyType)
+	require.Equal(t, "赵六", batch[0].EmployeeName)
+	require.Equal(t, "钱七", batch[1].EmployeeName)
+	require.Equal(t, "事假", batch[1].LeaveType)
+}
+
+func TestBuildFeishuProxyFormJSON(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	widgets := []feishu.ApprovalWidget{
+		{ID: "wid_type", CustomID: "leave_type", Name: "请假类型", Type: "radioV2", Scope: "master", Options: []feishu.ApprovalWidgetOption{{Key: "k_sick", Text: "病假"}, {Key: "k_priv", Text: "事假"}}},
+		{ID: "wid_emp", CustomID: "employee_name", Name: "员工姓名", Type: "input", Scope: "master"},
+		{ID: "wid_no", CustomID: "employee_no", Name: "员工工号", Type: "input", Scope: "master"},
+		{ID: "wid_range", CustomID: "leave_time", Name: "请假时间", Type: "dateInterval", Scope: "master"},
+		{ID: "wid_reason", CustomID: "reason", Name: "事由", Type: "textarea", Scope: "master"},
+	}
+	st := time.Date(2026, 12, 12, 8, 0, 0, 0, loc)
+	et := time.Date(2026, 12, 12, 20, 0, 0, 0, loc)
+	raw := buildFeishuProxyFormJSON(widgets, ProxyApplyLeave, "病假", "新和厂区", "x10035", "张三", st, et, 11.0, "发烧休息")
+
+	var decoded []map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(raw), &decoded))
+	require.Len(t, decoded, 5)
+	require.Equal(t, "k_sick", decoded[0]["value"])
+	require.Equal(t, "张三", decoded[1]["value"])
+}
+
+func encryptTestFeishuPayload(t *testing.T, plain []byte, key string) string {
+	t.Helper()
+	keyHash := sha256.Sum256([]byte(key))
+	block, err := aes.NewCipher(keyHash[:])
+	require.NoError(t, err)
+	pad := aes.BlockSize - (len(plain) % aes.BlockSize)
+	padded := append(append([]byte{}, plain...), bytes.Repeat([]byte{byte(pad)}, pad)...)
+	iv := bytes.Repeat([]byte{0x12}, aes.BlockSize)
+	ct := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, padded)
+	return base64.StdEncoding.EncodeToString(append(iv, ct...))
+}
+
+func TestFeishuWebhookHandler_V1StringOperateTimeAndEncryptedAES(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewFeishuWebhookHandler()
+	ch := make(chan string, 2)
+	h.SetAttendanceApprovalHook(func(ctx context.Context, approvalCode, instanceCode, status, operator string) {
+		ch <- approvalCode + "|" + instanceCode + "|" + status + "|" + operator
+	})
+
+	r := gin.New()
+	h.RegisterRoutes(r)
+
+	// 1. Feishu 1.0 payload where operate_time is a JSON string
+	v1Body := []byte(`{"type":"event_callback","event":{"type":"approval_instance","approval_code":"APP_1","instance_code":"INST_V1","status":"APPROVED","operator":"emp_mgr","operate_time":"1666079207003"}}`)
+	req := httptest.NewRequest(http.MethodPost, "/admin-api/attendance/feishu/webhook", bytes.NewReader(v1Body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	select {
+	case got := <-ch:
+		require.Equal(t, "APP_1|INST_V1|APPROVED|emp_mgr", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for V1 approval hook")
+	}
+
+	// 2. AES-256-CBC encrypted event payload
+	t.Setenv("FEISHU_ENCRYPT_KEY", "test_feishu_encrypt_key_123")
+	plainEvent := []byte(`{"schema":"2.0","header":{"event_type":"approval_instance"},"event":{"approval_code":"APP_2","instance_code":"INST_ENC","status":"CANCELED","operator":"mgr2"}}`)
+	enc := encryptTestFeishuPayload(t, plainEvent, "test_feishu_encrypt_key_123")
+	encBody, _ := json.Marshal(map[string]string{"encrypt": enc})
+	req2 := httptest.NewRequest(http.MethodPost, "/webhook/feishu", bytes.NewReader(encBody))
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	require.Equal(t, http.StatusOK, w2.Code)
+
+	select {
+	case got := <-ch:
+		require.Equal(t, "APP_2|INST_ENC|CANCELED|mgr2", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for encrypted approval hook")
+	}
+}
+
+func TestProxyLeaveSQLiteLifecycle_ApplyAndRevoke(t *testing.T) {
+	store, _, router, attUI, _, _ := setupHTTPTestEnv(t)
+	ctx := context.Background()
+
+	// Seed active attendance employee & matching HRM employee (for StatusLeave + HRM leave sync verification)
+	_, err := store.ExecWrite(ctx, `
+		INSERT INTO attendance_employee (tenant_id, employee_no, name, factory_name, dept_id, dept_name, status, deleted)
+		VALUES (1, 'x10050', '陈工', '新和厂区', 10, '注塑车间', 0, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO hrm_employee (tenant_id, name, job_number, work_address, entry_status, status, deleted)
+		VALUES (1, '陈工', 'x10050', '新和厂区', 1, 1, 0)`)
+	require.NoError(t, err)
+
+	// Initial day summary is Absent (6) on 2026-12-08
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO attendance_daily_summary (tenant_id, attendance_date, employee_no, employee_name, factory_name, shift_code, actual_work_hours, status, deleted)
+		VALUES (1, '2026-12-08', 'x10050', '陈工', '新和厂区', 'DAY_SHIFT', 0, 6, 0)`)
+	require.NoError(t, err)
+
+	// 1. Apply proxy leave via POST /admin-api/attendance/proxy-apply/create
+	createBody := []byte(`{
+		"applyType":"LEAVE",
+		"leaveType":"病假",
+		"factoryName":"新和厂区",
+		"employeeNo":"10050",
+		"employeeName":"陈工",
+		"startTime":"2026-12-08 08:00:00",
+		"endTime":"2026-12-08 20:00:00",
+		"hours":11,
+		"reason":"领班代员工请病假",
+		"applicantName":"张领班",
+		"notifyGroup":false
+	}`)
+	req := httptest.NewRequest(http.MethodPost, "/admin-api/attendance/proxy-apply/create", bytes.NewReader(createBody))
+	req.Header.Set("tenant-id", "1")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"code":0`)
+
+	// Daily summary must now be StatusLeave (7)
+	var status int
+	err = store.ReadDB.QueryRowContext(ctx, `
+		SELECT status FROM attendance_daily_summary
+		WHERE tenant_id=1 AND attendance_date='2026-12-08' AND employee_no='x10050'`).Scan(&status)
+	require.NoError(t, err)
+	require.Equal(t, attendance.StatusLeave, status)
+
+	// Verify HRM leave synced with approval_status=2 (已通过) & type='病假'
+	var hrmStatus int
+	var hrmType string
+	err = store.ReadDB.QueryRowContext(ctx, `
+		SELECT approval_status, type FROM hrm_attendance_leave WHERE tenant_id=1 AND deleted=0 LIMIT 1`).Scan(&hrmStatus, &hrmType)
+	require.NoError(t, err)
+	require.Equal(t, 2, hrmStatus)
+	require.Equal(t, "病假", hrmType)
+
+	// Check proxy application row id
+	var proxyID int64
+	err = store.ReadDB.QueryRowContext(ctx, `
+		SELECT id FROM attendance_proxy_application WHERE tenant_id=1 AND deleted=0 LIMIT 1`).Scan(&proxyID)
+	require.NoError(t, err)
+
+	// 2. Revoke/cancel the proxy leave and confirm rollback back to StatusAbsent (6)
+	delReq := httptest.NewRequest(http.MethodDelete, "/admin-api/attendance/proxy-apply/cancel?id="+func() string {
+		b, _ := json.Marshal(proxyID)
+		return string(b)
+	}(), nil)
+	delReq.Header.Set("tenant-id", "1")
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, delReq)
+	require.Equal(t, http.StatusOK, w2.Code)
+	require.Contains(t, w2.Body.String(), `"code":0`)
+
+	// Wait any async work (none here since notifyGroup=false/unconfigured)
+	_ = attUI
+	err = store.ReadDB.QueryRowContext(ctx, `
+		SELECT status FROM attendance_daily_summary
+		WHERE tenant_id=1 AND attendance_date='2026-12-08' AND employee_no='x10050'`).Scan(&status)
+	require.NoError(t, err)
+	require.Equal(t, attendance.StatusAbsent, status)
+
+	var activeLeaveCnt int
+	err = store.ReadDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM attendance_leave_record WHERE tenant_id=1 AND deleted=0`).Scan(&activeLeaveCnt)
+	require.NoError(t, err)
+	require.Equal(t, 0, activeLeaveCnt)
 }

@@ -105,6 +105,20 @@ func main() {
 		}
 		return fmt.Sprintf("已推送[%s %s]异常汇总（异常 %d 人）", factory, yesterday, cnt), nil
 	})
+	infraHandler.RegisterJobHandler("feishuProxyApprovalSyncJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		var p struct {
+			Days int `json:"days"`
+		}
+		_ = json.Unmarshal([]byte(param), &p)
+		if p.Days <= 0 {
+			p.Days = 3
+		}
+		checked, synced, failed, err := attUIHandler.SyncFeishuProxyApprovalsForTenant(ctx, tenantID, p.Days)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("检查飞书审批实例 %d 条，新同步/更新 %d 条，失败 %d 条", checked, synced, failed), nil
+	})
 
 	// 4. 配置 Gin 路由引擎
 	gin.SetMode(gin.ReleaseMode)

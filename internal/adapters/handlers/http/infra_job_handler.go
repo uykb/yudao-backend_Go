@@ -93,13 +93,23 @@ func (h *InfraHandler) ensureInfraJobSchema() {
 			handlerParam: `{"factoryName":"新和厂区","webhookUrl":""}`,
 			cron:         "0 30 9 * * ?",
 		},
+		{
+			name:         "飞书代员工请假审批同步兜底",
+			handlerName:  "feishuProxyApprovalSyncJob",
+			handlerParam: `{"days":3}`,
+			cron:         "0 */15 * * * ?",
+		},
 	}
 	_ = h.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, s := range seeds {
+			initStatus := 2
+			if s.handlerName == "feishuProxyApprovalSyncJob" {
+				initStatus = 1
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO infra_job (name, status, handler_name, handler_param, cron_expression, retry_count, retry_interval, monitor_timeout, deleted)
-				VALUES (?, 2, ?, ?, ?, 0, 0, 0, 0)`,
-				s.name, s.handlerName, s.handlerParam, s.cron); err != nil {
+				VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0)`,
+				s.name, initStatus, s.handlerName, s.handlerParam, s.cron); err != nil {
 				log.Printf("[Infra][Job] Seed warning (%s): %v", s.handlerName, err)
 			}
 		}
