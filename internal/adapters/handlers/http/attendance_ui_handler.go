@@ -2,7 +2,6 @@ package http
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,19 +10,20 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/adapters/hikvision"
 	"yw-attendance-engine/internal/domain/attendance"
 )
 
 // AttendanceUIHandler 考勤前端完整页面接口与 Excel 导出处理器
 type AttendanceUIHandler struct {
-	db         *sql.DB
+	store      *db.Store
 	useCase    attendance.UseCase
 	hikService *hikvision.Service
 }
 
-func NewAttendanceUIHandler(db *sql.DB, useCase attendance.UseCase, hikService *hikvision.Service) *AttendanceUIHandler {
-	return &AttendanceUIHandler{db: db, useCase: useCase, hikService: hikService}
+func NewAttendanceUIHandler(store *db.Store, useCase attendance.UseCase, hikService *hikvision.Service) *AttendanceUIHandler {
+	return &AttendanceUIHandler{store: store, useCase: useCase, hikService: hikService}
 }
 
 func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
@@ -38,6 +38,31 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			summary.PUT("/manual-modify", h.ManualModify)
 		}
 		att.GET("/raw-record/page", h.PageRawRecord)
+
+		mc := att.Group("/month-close")
+		{
+			mc.GET("/list", h.ListMonthCloses)
+			mc.POST("/close", h.CloseMonth)
+			mc.POST("/reopen", h.ReopenMonth)
+		}
+
+		fs := att.Group("/feishu")
+		{
+			fs.GET("/config/list", h.ListAttendanceFeishuConfigs)
+			fs.PUT("/config/save", h.SaveAttendanceFeishuConfig)
+			fs.GET("/app-config", h.GetFeishuAppConfig)
+			fs.PUT("/app-config", h.SaveFeishuAppConfig)
+			fs.POST("/send-anomaly-summary", h.TriggerSendAnomalySummary)
+			fs.GET("/weekly-rank/get", h.GetWeeklyRankConfig)
+			fs.PUT("/weekly-rank/save", h.SaveWeeklyRankConfig)
+			fs.POST("/weekly-rank/trigger", h.TriggerWeeklyRankPush)
+		}
+
+		pa := att.Group("/proxy-apply")
+		{
+			pa.GET("/page", h.PageProxyApplications)
+			pa.POST("/create", h.CreateProxyApplication)
+		}
 
 		emp := att.Group("/employee")
 		{
@@ -63,6 +88,7 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			dev.PUT("/update", h.UpdateDeviceConfig)
 			dev.DELETE("/delete", h.DeleteDeviceConfig)
 			dev.POST("/sync-from-records", h.SyncDevicesFromRecords)
+			dev.POST("/recalibrate-records", h.RecalibrateDeviceRecords)
 		}
 
 		hik := att.Group("/hikvision-config")
@@ -163,78 +189,69 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 	startDate, endDate := getQueryDateRange(c)
 	statusStr := strings.TrimSpace(c.Query("status"))
 
-	where := "WHERE tenant_id = $1 AND deleted = false"
+	where := "WHERE tenant_id = ? AND deleted = 0"
 	args := []interface{}{tenantID}
-	argIdx := 2
 
 	if empNo != "" {
-		where += fmt.Sprintf(" AND (employee_no = $%d OR employee_no = 'a' || $%d OR employee_no = 'x' || $%d)", argIdx, argIdx, argIdx)
-		args = append(args, empNo)
-		argIdx++
+		where += " AND (employee_no = ? OR employee_no = 'a' || ? OR employee_no = 'x' || ?)"
+		args = append(args, empNo, empNo, empNo)
 	}
 	if empName != "" {
-		where += fmt.Sprintf(" AND employee_name LIKE $%d", argIdx)
+		where += " AND employee_name LIKE ?"
 		args = append(args, "%"+empName+"%")
-		argIdx++
 	}
 	if factory != "" {
 		if strings.Contains(factory, "鳌头") {
-			where += fmt.Sprintf(" AND factory_name LIKE $%d", argIdx)
+			where += " AND factory_name LIKE ?"
 			args = append(args, "%鳌头%")
 		} else if strings.Contains(factory, "新和") {
-			where += fmt.Sprintf(" AND factory_name LIKE $%d", argIdx)
+			where += " AND factory_name LIKE ?"
 			args = append(args, "%新和%")
 		} else {
-			where += fmt.Sprintf(" AND factory_name = $%d", argIdx)
+			where += " AND factory_name = ?"
 			args = append(args, factory)
 		}
-		argIdx++
 	}
 	if shiftCode != "" {
-		where += fmt.Sprintf(" AND shift_code = $%d", argIdx)
+		where += " AND shift_code = ?"
 		args = append(args, shiftCode)
-		argIdx++
 	}
 	if attDate != "" {
-		where += fmt.Sprintf(" AND attendance_date = $%d::date", argIdx)
+		where += " AND attendance_date = ?"
 		args = append(args, attDate)
-		argIdx++
 	}
 	if startDate != "" {
-		where += fmt.Sprintf(" AND attendance_date >= $%d::date", argIdx)
+		where += " AND attendance_date >= ?"
 		args = append(args, startDate)
-		argIdx++
 	}
 	if endDate != "" {
-		where += fmt.Sprintf(" AND attendance_date <= $%d::date", argIdx)
+		where += " AND attendance_date <= ?"
 		args = append(args, endDate)
-		argIdx++
 	}
 	if statusStr != "" {
 		if st, err := strconv.Atoi(statusStr); err == nil {
 			if st == -1 {
 				where += " AND status IN (1,2,3,4,5,6)"
 			} else {
-				where += fmt.Sprintf(" AND status = $%d", argIdx)
+				where += " AND status = ?"
 				args = append(args, st)
-				argIdx++
 			}
 		}
 	}
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_daily_summary "+where, args...).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_daily_summary "+where, args...).Scan(&total)
 
-	query := fmt.Sprintf(`SELECT id, attendance_date::text, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
+	query := fmt.Sprintf(`SELECT id, attendance_date, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
                                  COALESCE(shift_code,''), clock_in_time, clock_out_time, COALESCE(clock_in_device,''),
                                  COALESCE(clock_out_device,''), actual_work_hours, status, late_minutes, early_minutes,
                                  is_manual_modified, COALESCE(modify_reason,'')
                           FROM attendance_daily_summary %s
                           ORDER BY attendance_date DESC, id DESC
-                          LIMIT $%d OFFSET $%d`, where, argIdx, argIdx+1)
+                          LIMIT ? OFFSET ?`, where)
 	args = append(args, pageSize, offset)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, args...)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -245,12 +262,11 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 	for rows.Next() {
 		var id int64
 		var dateStr, eNo, eName, fName, dName, sCode, inDev, outDev, mReason string
-		var cIn, cOut sql.NullTime
+		var cIn, cOut db.NullLocalTime
 		var hours float64
-		var status, late, early int
-		var manual bool
+		var status, late, early, manualInt int
 
-		if err := rows.Scan(&id, &dateStr, &eNo, &eName, &fName, &dName, &sCode, &cIn, &cOut, &inDev, &outDev, &hours, &status, &late, &early, &manual, &mReason); err == nil {
+		if err := rows.Scan(&id, &dateStr, &eNo, &eName, &fName, &dName, &sCode, &cIn, &cOut, &inDev, &outDev, &hours, &status, &late, &early, &manualInt, &mReason); err == nil {
 			item := gin.H{
 				"id":               id,
 				"attendanceDate":   dateStr,
@@ -265,7 +281,7 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 				"status":           status,
 				"lateMinutes":      late,
 				"earlyMinutes":     early,
-				"isManualModified": manual,
+				"isManualModified": manualInt != 0,
 				"modifyReason":     mReason,
 			}
 			if cIn.Valid {
@@ -341,6 +357,15 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 		}
 	}
 
+	if closedYM, closedFac := h.findClosedMonthInRange(c.Request.Context(), tenantID, factory, startDate, endDate); closedYM != "" {
+		c.JSON(http.StatusOK, gin.H{
+			"code": 400,
+			"msg":  fmt.Sprintf("%s %s 已完成月结封档锁账，禁止重算该月考勤", closedFac, closedYM),
+			"data": false,
+		})
+		return
+	}
+
 	res, err := h.useCase.Recalculate(c.Request.Context(), attendance.RecalculateRequest{
 		TenantID:    tenantID,
 		StartDate:   startDate,
@@ -354,12 +379,12 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 	}
 
 	// 同步标记已匹配的原始打卡流水为已匹配 (1)
-	_, _ = h.db.ExecContext(context.Background(), `
+	_, _ = h.store.ExecWrite(context.Background(), `
 		UPDATE attendance_raw_record
-		SET process_status = 1, update_time = NOW()
-		WHERE tenant_id = $1 AND deleted = false AND process_status = 0
+		SET process_status = 1, update_time = datetime('now', '+8 hours')
+		WHERE tenant_id = ? AND deleted = 0 AND process_status = 0
 		  AND employee_no IS NOT NULL AND employee_no != ''
-		  AND punch_time >= $2::timestamp AND punch_time <= $3::timestamp`,
+		  AND punch_time >= ? AND punch_time <= ?`,
 		tenantID, startDate.Format("2006-01-02 00:00:00"), endDate.AddDate(0, 0, 1).Format("2006-01-02 23:59:59"))
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": res.Message, "data": res})
@@ -389,105 +414,107 @@ func (h *AttendanceUIHandler) PageRawRecord(c *gin.Context) {
 	procStatusStr := strings.TrimSpace(c.Query("processStatus"))
 	startDate, endDate := getQueryDateRange(c)
 
-	where := "WHERE tenant_id = $1 AND deleted = false"
+	where := "WHERE tenant_id = ? AND deleted = 0"
 	args := []interface{}{tenantID}
-	argIdx := 2
 
 	if deviceSn != "" {
-		where += fmt.Sprintf(" AND device_sn LIKE $%d", argIdx)
+		where += " AND device_sn LIKE ?"
 		args = append(args, "%"+deviceSn+"%")
-		argIdx++
 	}
 	if factory != "" {
 		if strings.Contains(factory, "鳌头") {
-			where += fmt.Sprintf(" AND factory_name LIKE $%d", argIdx)
+			where += " AND factory_name LIKE ?"
 			args = append(args, "%鳌头%")
 		} else if strings.Contains(factory, "新和") {
-			where += fmt.Sprintf(" AND factory_name LIKE $%d", argIdx)
+			where += " AND factory_name LIKE ?"
 			args = append(args, "%新和%")
 		} else {
-			where += fmt.Sprintf(" AND factory_name = $%d", argIdx)
+			where += " AND factory_name = ?"
 			args = append(args, factory)
 		}
-		argIdx++
 	}
 	if empNo != "" {
-		where += fmt.Sprintf(" AND (employee_no = $%d OR employee_no = 'a' || $%d OR employee_no = 'x' || $%d)", argIdx, argIdx, argIdx)
-		args = append(args, empNo)
-		argIdx++
+		where += " AND (employee_no = ? OR employee_no = 'a' || ? OR employee_no = 'x' || ?)"
+		args = append(args, empNo, empNo, empNo)
 	}
 	if directionStr != "" {
 		if dir, err := strconv.Atoi(directionStr); err == nil {
-			where += fmt.Sprintf(" AND direction = $%d", argIdx)
+			where += " AND direction = ?"
 			args = append(args, dir)
-			argIdx++
 		}
 	}
 	if procStatusStr != "" {
 		if ps, err := strconv.Atoi(procStatusStr); err == nil {
-			where += fmt.Sprintf(" AND process_status = $%d", argIdx)
+			where += " AND process_status = ?"
 			args = append(args, ps)
-			argIdx++
 		}
 	}
 	if startDate != "" {
-		where += fmt.Sprintf(" AND punch_time >= $%d::timestamp", argIdx)
+		where += " AND punch_time >= ?"
 		args = append(args, startDate+" 00:00:00")
-		argIdx++
 	}
 	if endDate != "" {
-		where += fmt.Sprintf(" AND punch_time <= $%d::timestamp", argIdx)
+		where += " AND punch_time <= ?"
 		args = append(args, endDate+" 23:59:59")
-		argIdx++
 	}
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_raw_record "+where, args...).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_raw_record "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
 		SELECT id, COALESCE(device_sn,''), COALESCE(channel_no,1), COALESCE(direction,0),
 		       COALESCE(employee_no,''), COALESCE(employee_name,''), COALESCE(factory_name,'新和厂区'),
-		       COALESCE(card_number,''), punch_time, COALESCE(verify_mode,'FACE'),
+		       COALESCE(card_number,''), punch_time, raw_punch_time, COALESCE(calibration_offset_seconds,0),
+		       COALESCE(verify_mode,'FACE'),
 		       COALESCE(source_type,'HIKVISION'), COALESCE(process_status,0),
 		       COALESCE(access_type,2), COALESCE(auth_result,1), COALESCE(sec_msg_code,''), COALESCE(raw_payload,'')
 		FROM attendance_raw_record
 		%s
 		ORDER BY punch_time DESC, id DESC
-		LIMIT $%d OFFSET $%d`, where, argIdx, argIdx+1)
+		LIMIT ? OFFSET ?`, where)
 	args = append(args, pageSize, offset)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, args...)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
 	defer rows.Close()
 
+	includePayload := c.Query("includePayload") == "1"
 	var list []gin.H
 	for rows.Next() {
 		var id int64
-		var ch, dir, ps, accType, authRes int
+		var ch, dir, ps, accType, authRes, calOffsetSec int
 		var dev, eNo, eName, fName, card, mode, src, secCode, rawPayload string
-		var pt time.Time
-		if err := rows.Scan(&id, &dev, &ch, &dir, &eNo, &eName, &fName, &card, &pt, &mode, &src, &ps, &accType, &authRes, &secCode, &rawPayload); err == nil {
-			list = append(list, gin.H{
-				"id":            id,
-				"deviceSn":      dev,
-				"channelNo":     ch,
-				"direction":     dir,
-				"employeeNo":    eNo,
-				"employeeName":  eName,
-				"factoryName":   fName,
-				"cardNumber":    card,
-				"punchTime":     pt.Format("2006-01-02 15:04:05"),
-				"verifyMode":    mode,
-				"sourceType":    src,
-				"processStatus": ps,
-				"accessType":    accType,
-				"authResult":    authRes,
-				"secMsgCode":    secCode,
-				"rawPayload":    rawPayload,
-			})
+		var pt db.LocalTime
+		var rawPt db.NullLocalTime
+		if err := rows.Scan(&id, &dev, &ch, &dir, &eNo, &eName, &fName, &card, &pt, &rawPt, &calOffsetSec, &mode, &src, &ps, &accType, &authRes, &secCode, &rawPayload); err == nil {
+			item := gin.H{
+				"id":                       id,
+				"deviceSn":                 dev,
+				"channelNo":                ch,
+				"direction":                dir,
+				"employeeNo":               eNo,
+				"employeeName":             eName,
+				"factoryName":              fName,
+				"cardNumber":               card,
+				"punchTime":                pt.Time.Format("2006-01-02 15:04:05"),
+				"calibrationOffsetSeconds": calOffsetSec,
+				"verifyMode":               mode,
+				"sourceType":               src,
+				"processStatus":            ps,
+				"accessType":               accType,
+				"authResult":               authRes,
+				"secMsgCode":               secCode,
+			}
+			if includePayload {
+				item["rawPayload"] = rawPayload
+			}
+			if rawPt.Valid {
+				item["rawPunchTime"] = rawPt.Time.Format("2006-01-02 15:04:05")
+			}
+			list = append(list, item)
 		}
 	}
 	if list == nil {
@@ -498,12 +525,12 @@ func (h *AttendanceUIHandler) PageRawRecord(c *gin.Context) {
 
 func (h *AttendanceUIHandler) ListShiftRules(c *gin.Context) {
 	tenantID := getTenantID(c)
-	rows, err := h.db.QueryContext(c.Request.Context(), `
-		SELECT id, shift_code, shift_name, start_time::text, end_time::text, is_cross_day,
-		       COALESCE(clock_in_window_start::text,''), COALESCE(clock_in_window_end::text,''),
-		       COALESCE(clock_out_window_start::text,''), COALESCE(clock_out_window_end::text,''),
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
+		SELECT id, shift_code, shift_name, start_time, end_time, is_cross_day,
+		       COALESCE(clock_in_window_start,''), COALESCE(clock_in_window_end,''),
+		       COALESCE(clock_out_window_start,''), COALESCE(clock_out_window_end,''),
 		       late_tolerance_minutes, early_tolerance_minutes, standard_work_hours, status, COALESCE(remark,'')
-		FROM attendance_shift_rule WHERE tenant_id = $1 AND deleted = false ORDER BY id ASC`, tenantID)
+		FROM attendance_shift_rule WHERE tenant_id = ? AND deleted = 0 ORDER BY id ASC`, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -514,17 +541,16 @@ func (h *AttendanceUIHandler) ListShiftRules(c *gin.Context) {
 	for rows.Next() {
 		var id int64
 		var code, name, st, et, inStart, inEnd, outStart, outEnd, remark string
-		var cross bool
-		var lateTol, earlyTol, status int
+		var crossInt, lateTol, earlyTol, status int
 		var hrs float64
-		if err := rows.Scan(&id, &code, &name, &st, &et, &cross, &inStart, &inEnd, &outStart, &outEnd, &lateTol, &earlyTol, &hrs, &status, &remark); err == nil {
+		if err := rows.Scan(&id, &code, &name, &st, &et, &crossInt, &inStart, &inEnd, &outStart, &outEnd, &lateTol, &earlyTol, &hrs, &status, &remark); err == nil {
 			list = append(list, gin.H{
 				"id":                    id,
 				"shiftCode":             code,
 				"shiftName":             name,
 				"startTime":             st,
 				"endTime":               et,
-				"isCrossDay":            cross,
+				"isCrossDay":            crossInt != 0,
 				"clockInWindowStart":    inStart,
 				"clockInWindowEnd":      inEnd,
 				"clockOutWindowStart":   outStart,
@@ -561,13 +587,13 @@ func (h *AttendanceUIHandler) UpdateShiftRule(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数无效", "data": false})
 		return
 	}
-	_, err := h.db.ExecContext(c.Request.Context(), `
+	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_shift_rule
-		SET shift_name=$1, start_time=$2::time, end_time=$3::time,
-		    clock_in_window_start=NULLIF($4,'')::time, clock_in_window_end=NULLIF($5,'')::time,
-		    clock_out_window_start=NULLIF($6,'')::time, clock_out_window_end=NULLIF($7,'')::time,
-		    late_tolerance_minutes=$8, early_tolerance_minutes=$9, standard_work_hours=$10, update_time=NOW()
-		WHERE id=$11`,
+		SET shift_name=?, start_time=?, end_time=?,
+		    clock_in_window_start=COALESCE(NULLIF(?,''),''), clock_in_window_end=COALESCE(NULLIF(?,''),''),
+		    clock_out_window_start=COALESCE(NULLIF(?,''),''), clock_out_window_end=COALESCE(NULLIF(?,''),''),
+		    late_tolerance_minutes=?, early_tolerance_minutes=?, standard_work_hours=?, update_time=datetime('now', '+8 hours')
+		WHERE id=?`,
 		req.ShiftName, req.StartTime, req.EndTime, req.ClockInWindowStart, req.ClockInWindowEnd,
 		req.ClockOutWindowStart, req.ClockOutWindowEnd, req.LateToleranceMinutes, req.EarlyToleranceMinutes,
 		req.StandardWorkHours, req.ID)
@@ -584,12 +610,12 @@ func (h *AttendanceUIHandler) MonthPayrollSummary(c *gin.Context) {
 	factory := strings.TrimSpace(c.Query("factoryName"))
 
 	startDate := fmt.Sprintf("%04d-%02d-01", year, month)
-	endDate := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.Local).Format("2006-01-02")
+	endDate := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, db.ShanghaiLoc()).Format("2006-01-02")
 
-	where := "WHERE tenant_id = $1 AND deleted = false AND attendance_date >= $2::date AND attendance_date <= $3::date"
+	where := "WHERE tenant_id = ? AND deleted = 0 AND attendance_date >= ? AND attendance_date <= ?"
 	args := []interface{}{tenantID, startDate, endDate}
 	if factory != "" {
-		where += " AND factory_name = $4"
+		where += " AND factory_name = ?"
 		args = append(args, factory)
 	}
 
@@ -601,7 +627,7 @@ func (h *AttendanceUIHandler) MonthPayrollSummary(c *gin.Context) {
 		       COALESCE(SUM(CASE WHEN shift_code = 'DAY_SHIFT' THEN actual_work_hours ELSE 0 END), 0) AS day_hours,
 		       COALESCE(SUM(CASE WHEN shift_code = 'NIGHT_SHIFT' THEN actual_work_hours ELSE 0 END), 0) AS night_hours,
 		       COUNT(CASE WHEN shift_code = 'NIGHT_SHIFT' AND (status IN (0,1,2,3) OR actual_work_hours > 0) THEN 1 END) AS night_days,
-		       COALESCE(SUM(CASE WHEN EXTRACT(ISODOW FROM attendance_date) IN (6,7) THEN actual_work_hours ELSE 0 END), 0) AS weekend_hours,
+		       COALESCE(SUM(CASE WHEN CAST(strftime('%%w', attendance_date) AS INTEGER) IN (0,6) THEN actual_work_hours ELSE 0 END), 0) AS weekend_hours,
 		       COALESCE(SUM(late_minutes), 0) AS late_minutes,
 		       COUNT(CASE WHEN late_minutes > 0 THEN 1 END) AS late_count,
 		       COALESCE(SUM(early_minutes), 0) AS early_minutes,
@@ -614,7 +640,7 @@ func (h *AttendanceUIHandler) MonthPayrollSummary(c *gin.Context) {
 		GROUP BY employee_no, employee_name, factory_name, dept_name
 		ORDER BY factory_name ASC, employee_no ASC`, where)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, args...)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -671,13 +697,13 @@ func (h *AttendanceUIHandler) MonthRecordPage(c *gin.Context) {
 	offset := (pageNo - 1) * pageSize
 
 	startDate := fmt.Sprintf("%04d-%02d-01", year, month)
-	endDate := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.Local).Format("2006-01-02")
+	endDate := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, db.ShanghaiLoc()).Format("2006-01-02")
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), `
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT COUNT(*) FROM (
 			SELECT 1 FROM attendance_daily_summary
-			WHERE tenant_id = $1 AND deleted = false AND attendance_date >= $2::date AND attendance_date <= $3::date
+			WHERE tenant_id = ? AND deleted = 0 AND attendance_date >= ? AND attendance_date <= ?
 			GROUP BY employee_no, employee_name, factory_name, dept_name
 		) t`, tenantID, startDate, endDate).Scan(&total)
 
@@ -692,12 +718,12 @@ func (h *AttendanceUIHandler) MonthRecordPage(c *gin.Context) {
 		       COUNT(CASE WHEN status = 6 THEN 1 END) AS absent_days,
 		       COUNT(CASE WHEN status = 7 THEN 1 END) AS leave_days
 		FROM attendance_daily_summary
-		WHERE tenant_id = $1 AND deleted = false AND attendance_date >= $2::date AND attendance_date <= $3::date
+		WHERE tenant_id = ? AND deleted = 0 AND attendance_date >= ? AND attendance_date <= ?
 		GROUP BY employee_no, employee_name, factory_name, dept_name
 		ORDER BY factory_name ASC, employee_no ASC
-		LIMIT $4 OFFSET $5`
+		LIMIT ? OFFSET ?`
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, tenantID, startDate, endDate, pageSize, offset)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, tenantID, startDate, endDate, pageSize, offset)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -750,19 +776,17 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 	offset := (pageNo - 1) * pageSize
 	appStatus := strings.TrimSpace(c.Query("approvalStatus"))
 
-	where := "WHERE l.tenant_id = $1 AND l.deleted = false"
+	where := "WHERE l.tenant_id = ? AND l.deleted = 0"
 	args := []interface{}{tenantID}
-	argIdx := 2
 	if appStatus != "" {
 		if st, err := strconv.Atoi(appStatus); err == nil {
-			where += fmt.Sprintf(" AND l.approval_status = $%d", argIdx)
+			where += " AND l.approval_status = ?"
 			args = append(args, st)
-			argIdx++
 		}
 	}
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM hrm_attendance_leave l "+where, args...).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM hrm_attendance_leave l "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
 		SELECT l.id, COALESCE(e.name,''), COALESCE(e.job_number,''), COALESCE(l.type,''),
@@ -771,10 +795,10 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 		LEFT JOIN hrm_employee e ON l.employee_id = e.id
 		%s
 		ORDER BY l.id DESC
-		LIMIT $%d OFFSET $%d`, where, argIdx, argIdx+1)
+		LIMIT ? OFFSET ?`, where)
 	args = append(args, pageSize, offset)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, args...)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": gin.H{"list": []gin.H{}, "total": 0}})
 		return
@@ -785,7 +809,7 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 	for rows.Next() {
 		var id int64
 		var empName, jobNo, lType, reason, remark string
-		var st, et sql.NullTime
+		var st, et db.NullLocalTime
 		var day float64
 		var approvalStatus int
 		if err := rows.Scan(&id, &empName, &jobNo, &lType, &st, &et, &day, &approvalStatus, &reason, &remark); err == nil {
@@ -828,19 +852,37 @@ func (h *AttendanceUIHandler) ManualModify(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
 		return
 	}
-	_, err := h.db.ExecContext(c.Request.Context(), `
+	var recFactory string
+	var recDate db.LocalTime
+	if err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT COALESCE(factory_name,''), attendance_date FROM attendance_daily_summary WHERE id = ? AND deleted = 0`,
+		req.ID).Scan(&recFactory, &recDate); err == nil {
+		if closedYM, closedFac := h.findClosedMonthInRange(c.Request.Context(), getTenantID(c), recFactory, recDate.Time, recDate.Time); closedYM != "" {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 400,
+				"msg":  fmt.Sprintf("%s %s 已完成月结封档锁账，禁止修改（如需调整请先反结账）", closedFac, closedYM),
+				"data": false,
+			})
+			return
+		}
+	}
+	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_daily_summary
-		SET actual_work_hours = $1,
-		    status = $2,
-		    modify_reason = $3,
-		    shift_code = CASE WHEN $4 != '' THEN $4 ELSE shift_code END,
-		    clock_in_time = CASE WHEN $5 != '' THEN $5::timestamp ELSE clock_in_time END,
-		    clock_out_time = CASE WHEN $6 != '' THEN $6::timestamp ELSE clock_out_time END,
-		    is_manual_modified = true,
-		    modify_time = NOW(),
-		    update_time = NOW()
-		WHERE id = $7`,
-		req.ActualWorkHours, req.Status, req.ModifyReason, req.ShiftCode, req.ClockInTime, req.ClockOutTime, req.ID)
+		SET actual_work_hours = ?,
+		    status = ?,
+		    modify_reason = ?,
+		    shift_code = CASE WHEN ? != '' THEN ? ELSE shift_code END,
+		    clock_in_time = CASE WHEN ? != '' THEN ? ELSE clock_in_time END,
+		    clock_out_time = CASE WHEN ? != '' THEN ? ELSE clock_out_time END,
+		    is_manual_modified = 1,
+		    modify_time = datetime('now', '+8 hours'),
+		    update_time = datetime('now', '+8 hours')
+		WHERE id = ?`,
+		req.ActualWorkHours, req.Status, req.ModifyReason,
+		req.ShiftCode, req.ShiftCode,
+		req.ClockInTime, req.ClockInTime,
+		req.ClockOutTime, req.ClockOutTime,
+		req.ID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return

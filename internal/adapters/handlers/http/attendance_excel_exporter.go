@@ -11,6 +11,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/xuri/excelize/v2"
+
+	"yw-attendance-engine/internal/adapters/db"
 )
 
 // ExportEmployee 导出考勤专用的员工基础信息
@@ -1123,33 +1125,28 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	queryEmps := func(status int) ([]*ExportEmployee, error) {
 		q := `SELECT employee_no, name, factory_name, COALESCE(dept_name,''), status, entry_date
               FROM attendance_employee
-              WHERE tenant_id = $1 AND deleted = false AND status = $2`
+              WHERE tenant_id = ? AND deleted = 0 AND status = ?`
 		args := []interface{}{tenantID, status}
-		argIdx := 3
 
 		if factoryNameParam != "" {
 			facTrim := strings.ReplaceAll(factoryNameParam, "厂区", "")
-			q += fmt.Sprintf(" AND (factory_name LIKE $%d OR factory_name LIKE $%d)", argIdx, argIdx+1)
+			q += " AND (factory_name LIKE ? OR factory_name LIKE ?)"
 			args = append(args, "%"+factoryNameParam+"%", "%"+facTrim+"%")
-			argIdx += 2
 		}
 		if employeeNoParam != "" {
-			q += fmt.Sprintf(" AND employee_no LIKE $%d", argIdx)
+			q += " AND employee_no LIKE ?"
 			args = append(args, "%"+employeeNoParam+"%")
-			argIdx++
 		}
 		if employeeNameParam != "" {
-			q += fmt.Sprintf(" AND name LIKE $%d", argIdx)
+			q += " AND name LIKE ?"
 			args = append(args, "%"+employeeNameParam+"%")
-			argIdx++
 		}
 		if deptIdParam > 0 {
-			q += fmt.Sprintf(" AND dept_id = $%d", argIdx)
+			q += " AND dept_id = ?"
 			args = append(args, deptIdParam)
-			argIdx++
 		}
 
-		rows, err := h.db.QueryContext(c.Request.Context(), q, args...)
+		rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), q, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1158,10 +1155,11 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 		var emps []*ExportEmployee
 		for rows.Next() {
 			var e ExportEmployee
-			var entryDate sql.NullTime
+			var entryDate db.NullLocalTime
 			if err := rows.Scan(&e.EmployeeNo, &e.Name, &e.FactoryName, &e.DeptName, &e.Status, &entryDate); err == nil {
 				if entryDate.Valid {
-					e.EntryDate = &entryDate.Time
+					t := entryDate.Time
+					e.EntryDate = &t
 				}
 				emps = append(emps, &e)
 			}
@@ -1182,54 +1180,47 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	allResigned, _ := queryEmps(1)
 
 	// 3. 查询考勤日核算记录
-	sumQ := `SELECT id, attendance_date::text, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
+	sumQ := `SELECT id, attendance_date, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
                     COALESCE(shift_code,''), clock_in_time, clock_out_time, COALESCE(clock_in_device,''),
                     COALESCE(clock_out_device,''), actual_work_hours, status, late_minutes, early_minutes,
                     is_manual_modified, COALESCE(modify_reason,''), COALESCE(modify_user,''), modify_time
              FROM attendance_daily_summary
-             WHERE tenant_id = $1 AND deleted = false
-               AND attendance_date >= $2::date AND attendance_date <= $3::date`
+             WHERE tenant_id = ? AND deleted = 0
+               AND attendance_date >= ? AND attendance_date <= ?`
 	sumArgs := []interface{}{tenantID, startDate.Format("2006-01-02"), endDate.Format("2006-01-02")}
-	sIdx := 4
 
 	if factoryNameParam != "" {
 		facTrim := strings.ReplaceAll(factoryNameParam, "厂区", "")
-		sumQ += fmt.Sprintf(" AND (factory_name LIKE $%d OR factory_name LIKE $%d)", sIdx, sIdx+1)
+		sumQ += " AND (factory_name LIKE ? OR factory_name LIKE ?)"
 		sumArgs = append(sumArgs, "%"+factoryNameParam+"%", "%"+facTrim+"%")
-		sIdx += 2
 	}
 	if employeeNoParam != "" {
-		sumQ += fmt.Sprintf(" AND employee_no LIKE $%d", sIdx)
+		sumQ += " AND employee_no LIKE ?"
 		sumArgs = append(sumArgs, "%"+employeeNoParam+"%")
-		sIdx++
 	}
 	if employeeNameParam != "" {
-		sumQ += fmt.Sprintf(" AND employee_name LIKE $%d", sIdx)
+		sumQ += " AND employee_name LIKE ?"
 		sumArgs = append(sumArgs, "%"+employeeNameParam+"%")
-		sIdx++
 	}
 	if deptIdParam > 0 {
-		sumQ += fmt.Sprintf(" AND dept_id = $%d", sIdx)
+		sumQ += " AND dept_id = ?"
 		sumArgs = append(sumArgs, deptIdParam)
-		sIdx++
 	}
 	if shiftCodeParam != "" {
-		sumQ += fmt.Sprintf(" AND shift_code = $%d", sIdx)
+		sumQ += " AND shift_code = ?"
 		sumArgs = append(sumArgs, shiftCodeParam)
-		sIdx++
 	}
 	if statusParam != nil {
 		if *statusParam == -1 {
 			sumQ += " AND status IN (1, 2, 3, 4, 5, 6)"
 		} else {
-			sumQ += fmt.Sprintf(" AND status = $%d", sIdx)
+			sumQ += " AND status = ?"
 			sumArgs = append(sumArgs, *statusParam)
-			sIdx++
 		}
 	}
 	sumQ += " ORDER BY attendance_date DESC, employee_no ASC"
 
-	sumRows, err := h.db.QueryContext(c.Request.Context(), sumQ, sumArgs...)
+	sumRows, err := h.store.ReadDB.QueryContext(c.Request.Context(), sumQ, sumArgs...)
 	if err != nil {
 		c.JSON(500, gin.H{"code": 500, "msg": "查询考勤日统计失败: " + err.Error()})
 		return
@@ -1241,12 +1232,18 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 
 	for sumRows.Next() {
 		var s ExportDailySummary
+		var cIn, cOut, modTime db.NullLocalTime
+		var manualInt int
 		if err := sumRows.Scan(
 			&s.ID, &s.AttendanceDate, &s.EmployeeNo, &s.EmployeeName, &s.FactoryName, &s.DeptName,
-			&s.ShiftCode, &s.ClockInTime, &s.ClockOutTime, &s.ClockInDevice, &s.ClockOutDevice,
-			&s.ActualWorkHours, &s.Status, &s.LateMinutes, &s.EarlyMinutes, &s.IsManualModified,
-			&s.ModifyReason, &s.ModifyUser, &s.ModifyTime,
+			&s.ShiftCode, &cIn, &cOut, &s.ClockInDevice, &s.ClockOutDevice,
+			&s.ActualWorkHours, &s.Status, &s.LateMinutes, &s.EarlyMinutes, &manualInt,
+			&s.ModifyReason, &s.ModifyUser, &modTime,
 		); err == nil {
+			s.IsManualModified = manualInt != 0
+			s.ClockInTime = sql.NullTime{Time: cIn.Time, Valid: cIn.Valid}
+			s.ClockOutTime = sql.NullTime{Time: cOut.Time, Valid: cOut.Valid}
+			s.ModifyTime = sql.NullTime{Time: modTime.Time, Valid: modTime.Valid}
 			summaryList = append(summaryList, &s)
 			fac := s.FactoryName
 			if fac == "" {
@@ -1383,29 +1380,29 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	rawEnd := endDate.AddDate(0, 0, 1)
 	rawQ := `SELECT employee_no, factory_name, punch_time
              FROM attendance_raw_record
-             WHERE tenant_id = $1 AND deleted = false
-               AND punch_time >= $2 AND punch_time <= $3`
+             WHERE tenant_id = ? AND deleted = 0
+               AND punch_time >= ? AND punch_time <= ?`
 	rawArgs := []interface{}{
 		tenantID,
-		time.Date(rawStart.Year(), rawStart.Month(), rawStart.Day(), 0, 0, 0, 0, loc),
-		time.Date(rawEnd.Year(), rawEnd.Month(), rawEnd.Day(), 23, 59, 59, 0, loc),
+		rawStart.Format("2006-01-02") + " 00:00:00",
+		rawEnd.Format("2006-01-02") + " 23:59:59",
 	}
 	if factoryNameParam != "" {
 		facTrim := strings.ReplaceAll(factoryNameParam, "厂区", "")
-		rawQ += " AND (factory_name LIKE $4 OR factory_name LIKE $5)"
+		rawQ += " AND (factory_name LIKE ? OR factory_name LIKE ?)"
 		rawArgs = append(rawArgs, "%"+factoryNameParam+"%", "%"+facTrim+"%")
 	}
 	rawQ += " ORDER BY employee_no, punch_time ASC"
 
-	rawRows, err := h.db.QueryContext(c.Request.Context(), rawQ, rawArgs...)
+	rawRows, err := h.store.ReadDB.QueryContext(c.Request.Context(), rawQ, rawArgs...)
 	rawPunchMap := make(map[string][]ExportRawPunch)
 	if err == nil {
 		defer rawRows.Close()
 		for rawRows.Next() {
 			var rp ExportRawPunch
-			if err := rawRows.Scan(&rp.EmployeeNo, &rp.FactoryName, &rp.PunchTime); err == nil {
-				pt := rp.PunchTime
-				rp.PunchTime = time.Date(pt.Year(), pt.Month(), pt.Day(), pt.Hour(), pt.Minute(), pt.Second(), pt.Nanosecond(), loc)
+			var pt db.LocalTime
+			if err := rawRows.Scan(&rp.EmployeeNo, &rp.FactoryName, &pt); err == nil {
+				rp.PunchTime = pt.Time
 				rawPunchMap[rp.EmployeeNo] = append(rawPunchMap[rp.EmployeeNo], rp)
 			}
 		}

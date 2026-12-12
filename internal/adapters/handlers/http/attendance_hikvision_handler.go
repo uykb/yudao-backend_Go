@@ -1,7 +1,6 @@
 package http
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"io"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/adapters/hikvision"
 )
 
@@ -30,7 +30,7 @@ func (h *AttendanceUIHandler) HikPushVerify(c *gin.Context) {
 
 // HikPushReceive POST /admin-api/attendance/device/hik-push (海康实时打卡推送接收)
 func (h *AttendanceUIHandler) HikPushReceive(c *gin.Context) {
-	rawBytes, err := io.ReadAll(c.Request.Body)
+	rawBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, 256*1024))
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 		return
@@ -43,9 +43,10 @@ func (h *AttendanceUIHandler) HikPushReceive(c *gin.Context) {
 		}
 	}
 	verToken := c.GetHeader("Verification-Token")
+	receivedAt := time.Now()
 
 	if h.hikService != nil && strings.TrimSpace(rawBody) != "" {
-		go h.hikService.ReceiveHikPush(context.Background(), tenantID, verToken, rawBody)
+		h.hikService.EnqueueHikPush(c.Request.Context(), tenantID, verToken, rawBody, receivedAt)
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
@@ -147,6 +148,15 @@ func (h *AttendanceUIHandler) SyncHikvisionRawRecords(c *gin.Context) {
 		endDate = startDate
 	}
 
+	if closedYM, closedFac := h.findClosedMonthInRange(c.Request.Context(), tenantID, factoryCode, startDate, endDate); closedYM != "" {
+		c.JSON(http.StatusOK, gin.H{
+			"code": 400,
+			"msg":  fmt.Sprintf("%s %s 已完成月结封档锁账，禁止再向该月补拉原始打卡流水", closedFac, closedYM),
+			"data": 0,
+		})
+		return
+	}
+
 	cnt, err := h.hikService.PullAndCompensateRawRecords(c.Request.Context(), tenantID, startDate, endDate, empNo, empName, factoryCode)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": 0})
@@ -168,15 +178,16 @@ func (h *AttendanceUIHandler) PageDeviceConfig(c *gin.Context) {
 	offset := (pageNo - 1) * pageSize
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM attendance_device WHERE tenant_id = $1 AND deleted = false`, tenantID).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM attendance_device WHERE tenant_id = ? AND deleted = 0`, tenantID).Scan(&total)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), `
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
 		SELECT id, device_sn, name, COALESCE(channel_no,1), direction, COALESCE(location,''),
-		       status, last_heartbeat_time, COALESCE(factory_code,'XINHE'), COALESCE(factory_name,'新和'), COALESCE(remark,'')
+		       status, last_heartbeat_time, COALESCE(factory_code,'XINHE'), COALESCE(factory_name,'新和'), COALESCE(remark,''),
+		       COALESCE(calibration_mode,'AUTO'), COALESCE(time_offset_seconds,0), COALESCE(observed_offset_seconds,0), last_calibrated_at
 		FROM attendance_device
-		WHERE tenant_id = $1 AND deleted = false
+		WHERE tenant_id = ? AND deleted = 0
 		ORDER BY id ASC
-		LIMIT $2 OFFSET $3`, tenantID, pageSize, offset)
+		LIMIT ? OFFSET ?`, tenantID, pageSize, offset)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -186,24 +197,30 @@ func (h *AttendanceUIHandler) PageDeviceConfig(c *gin.Context) {
 	var list []gin.H
 	for rows.Next() {
 		var id int64
-		var sn, name, loc, fCode, fName, remark string
-		var ch, dir, status int
-		var hb sql.NullTime
-		if err := rows.Scan(&id, &sn, &name, &ch, &dir, &loc, &status, &hb, &fCode, &fName, &remark); err == nil {
+		var sn, name, loc, fCode, fName, remark, calMode string
+		var ch, dir, status, timeOffsetSec, obsOffsetSec int
+		var hb, lastCal db.NullLocalTime
+		if err := rows.Scan(&id, &sn, &name, &ch, &dir, &loc, &status, &hb, &fCode, &fName, &remark, &calMode, &timeOffsetSec, &obsOffsetSec, &lastCal); err == nil {
 			item := gin.H{
-				"id":          id,
-				"deviceSn":    sn,
-				"name":        name,
-				"channelNo":   ch,
-				"direction":   dir,
-				"location":    loc,
-				"status":      status,
-				"factoryCode": fCode,
-				"factoryName": fName,
-				"remark":      remark,
+				"id":                    id,
+				"deviceSn":              sn,
+				"name":                  name,
+				"channelNo":             ch,
+				"direction":             dir,
+				"location":              loc,
+				"status":                status,
+				"factoryCode":           fCode,
+				"factoryName":           fName,
+				"remark":                remark,
+				"calibrationMode":       calMode,
+				"timeOffsetSeconds":     timeOffsetSec,
+				"observedOffsetSeconds": obsOffsetSec,
 			}
 			if hb.Valid {
 				item["lastHeartbeatTime"] = hb.Time.Format("2006-01-02 15:04:05")
+			}
+			if lastCal.Valid {
+				item["lastCalibratedAt"] = lastCal.Time.Format("2006-01-02 15:04:05")
 			}
 			list = append(list, item)
 		}
@@ -216,14 +233,15 @@ func (h *AttendanceUIHandler) PageDeviceConfig(c *gin.Context) {
 
 func (h *AttendanceUIHandler) GetDeviceConfig(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
-	var sn, name, loc, fCode, fName, remark string
-	var ch, dir, status int
-	var hb sql.NullTime
-	err := h.db.QueryRowContext(c.Request.Context(), `
+	var sn, name, loc, fCode, fName, remark, calMode string
+	var ch, dir, status, timeOffsetSec, obsOffsetSec int
+	var hb, lastCal db.NullLocalTime
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT device_sn, name, COALESCE(channel_no,1), direction, COALESCE(location,''),
-		       status, last_heartbeat_time, COALESCE(factory_code,'XINHE'), COALESCE(factory_name,'新和'), COALESCE(remark,'')
-		FROM attendance_device WHERE id = $1 AND deleted = false`, id).Scan(
-		&sn, &name, &ch, &dir, &loc, &status, &hb, &fCode, &fName, &remark)
+		       status, last_heartbeat_time, COALESCE(factory_code,'XINHE'), COALESCE(factory_name,'新和'), COALESCE(remark,''),
+		       COALESCE(calibration_mode,'AUTO'), COALESCE(time_offset_seconds,0), COALESCE(observed_offset_seconds,0), last_calibrated_at
+		FROM attendance_device WHERE id = ? AND deleted = 0`, id).Scan(
+		&sn, &name, &ch, &dir, &loc, &status, &hb, &fCode, &fName, &remark, &calMode, &timeOffsetSec, &obsOffsetSec, &lastCal)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": nil})
 		return
@@ -231,25 +249,42 @@ func (h *AttendanceUIHandler) GetDeviceConfig(c *gin.Context) {
 	item := gin.H{
 		"id": id, "deviceSn": sn, "name": name, "channelNo": ch, "direction": dir,
 		"location": loc, "status": status, "factoryCode": fCode, "factoryName": fName, "remark": remark,
+		"calibrationMode": calMode, "timeOffsetSeconds": timeOffsetSec, "observedOffsetSeconds": obsOffsetSec,
 	}
 	if hb.Valid {
 		item["lastHeartbeatTime"] = hb.Time.Format("2006-01-02 15:04:05")
 	}
+	if lastCal.Valid {
+		item["lastCalibratedAt"] = lastCal.Time.Format("2006-01-02 15:04:05")
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": item})
+}
+
+func normalizeDeviceCalibrationMode(mode string) string {
+	switch strings.ToUpper(strings.TrimSpace(mode)) {
+	case hikvision.CalibrationModeManual:
+		return hikvision.CalibrationModeManual
+	case hikvision.CalibrationModeNone, "DISABLED":
+		return hikvision.CalibrationModeNone
+	default:
+		return hikvision.CalibrationModeAuto
+	}
 }
 
 func (h *AttendanceUIHandler) CreateDeviceConfig(c *gin.Context) {
 	tenantID := getTenantID(c)
 	var req struct {
-		DeviceSN    string `json:"deviceSn"`
-		Name        string `json:"name"`
-		ChannelNo   int    `json:"channelNo"`
-		Direction   int    `json:"direction"`
-		Location    string `json:"location"`
-		Status      int    `json:"status"`
-		FactoryCode string `json:"factoryCode"`
-		FactoryName string `json:"factoryName"`
-		Remark      string `json:"remark"`
+		DeviceSN          string `json:"deviceSn"`
+		Name              string `json:"name"`
+		ChannelNo         int    `json:"channelNo"`
+		Direction         int    `json:"direction"`
+		Location          string `json:"location"`
+		Status            int    `json:"status"`
+		FactoryCode       string `json:"factoryCode"`
+		FactoryName       string `json:"factoryName"`
+		Remark            string `json:"remark"`
+		CalibrationMode   string `json:"calibrationMode"`
+		TimeOffsetSeconds int    `json:"timeOffsetSeconds"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
@@ -257,6 +292,10 @@ func (h *AttendanceUIHandler) CreateDeviceConfig(c *gin.Context) {
 	}
 	if req.ChannelNo <= 0 {
 		req.ChannelNo = 1
+	}
+	calMode := normalizeDeviceCalibrationMode(req.CalibrationMode)
+	if calMode == hikvision.CalibrationModeNone {
+		req.TimeOffsetSeconds = 0
 	}
 	if req.FactoryCode == "" {
 		if strings.Contains(req.FactoryName, "鳌头") {
@@ -272,14 +311,13 @@ func (h *AttendanceUIHandler) CreateDeviceConfig(c *gin.Context) {
 			req.FactoryName = "新和厂区"
 		}
 	}
-	var newID int64
-	err := h.db.QueryRowContext(c.Request.Context(), `
+	newID, err := h.store.WriteQueryRowInt64(c.Request.Context(), `
 		INSERT INTO attendance_device
-		(tenant_id, device_sn, name, channel_no, direction, location, status, factory_code, factory_name, remark, deleted)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,false)
+		(tenant_id, device_sn, name, channel_no, direction, location, status, factory_code, factory_name, remark, calibration_mode, time_offset_seconds, deleted)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)
 		RETURNING id`,
 		tenantID, strings.TrimSpace(req.DeviceSN), strings.TrimSpace(req.Name), req.ChannelNo,
-		req.Direction, req.Location, req.Status, req.FactoryCode, req.FactoryName, req.Remark).Scan(&newID)
+		req.Direction, req.Location, req.Status, req.FactoryCode, req.FactoryName, req.Remark, calMode, req.TimeOffsetSeconds)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -290,28 +328,35 @@ func (h *AttendanceUIHandler) CreateDeviceConfig(c *gin.Context) {
 func (h *AttendanceUIHandler) UpdateDeviceConfig(c *gin.Context) {
 	tenantID := getTenantID(c)
 	var req struct {
-		ID          int64  `json:"id"`
-		DeviceSN    string `json:"deviceSn"`
-		Name        string `json:"name"`
-		ChannelNo   int    `json:"channelNo"`
-		Direction   int    `json:"direction"`
-		Location    string `json:"location"`
-		Status      int    `json:"status"`
-		FactoryCode string `json:"factoryCode"`
-		FactoryName string `json:"factoryName"`
-		Remark      string `json:"remark"`
+		ID                int64  `json:"id"`
+		DeviceSN          string `json:"deviceSn"`
+		Name              string `json:"name"`
+		ChannelNo         int    `json:"channelNo"`
+		Direction         int    `json:"direction"`
+		Location          string `json:"location"`
+		Status            int    `json:"status"`
+		FactoryCode       string `json:"factoryCode"`
+		FactoryName       string `json:"factoryName"`
+		Remark            string `json:"remark"`
+		CalibrationMode   string `json:"calibrationMode"`
+		TimeOffsetSeconds int    `json:"timeOffsetSeconds"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.ID <= 0 {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数无效", "data": false})
 		return
 	}
-	_, err := h.db.ExecContext(c.Request.Context(), `
+	calMode := normalizeDeviceCalibrationMode(req.CalibrationMode)
+	if calMode == hikvision.CalibrationModeNone {
+		req.TimeOffsetSeconds = 0
+	}
+	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_device
-		SET device_sn=$1, name=$2, channel_no=$3, direction=$4, location=$5,
-		    status=$6, factory_code=$7, factory_name=$8, remark=$9, update_time=NOW()
-		WHERE id=$10 AND tenant_id=$11 AND deleted=false`,
+		SET device_sn=?, name=?, channel_no=?, direction=?, location=?,
+		    status=?, factory_code=?, factory_name=?, remark=?,
+		    calibration_mode=?, time_offset_seconds=?, update_time=datetime('now', '+8 hours')
+		WHERE id=? AND tenant_id=? AND deleted=0`,
 		req.DeviceSN, req.Name, req.ChannelNo, req.Direction, req.Location,
-		req.Status, req.FactoryCode, req.FactoryName, req.Remark, req.ID, tenantID)
+		req.Status, req.FactoryCode, req.FactoryName, req.Remark, calMode, req.TimeOffsetSeconds, req.ID, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
@@ -322,8 +367,8 @@ func (h *AttendanceUIHandler) UpdateDeviceConfig(c *gin.Context) {
 func (h *AttendanceUIHandler) DeleteDeviceConfig(c *gin.Context) {
 	tenantID := getTenantID(c)
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
-	_, err := h.db.ExecContext(c.Request.Context(), `
-		UPDATE attendance_device SET deleted=true, update_time=NOW() WHERE id=$1 AND tenant_id=$2`, id, tenantID)
+	_, err := h.store.ExecWrite(c.Request.Context(), `
+		UPDATE attendance_device SET deleted=1, update_time=datetime('now', '+8 hours') WHERE id=? AND tenant_id=?`, id, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
@@ -333,40 +378,94 @@ func (h *AttendanceUIHandler) DeleteDeviceConfig(c *gin.Context) {
 
 func (h *AttendanceUIHandler) SyncDevicesFromRecords(c *gin.Context) {
 	tenantID := getTenantID(c)
-	rows, err := h.db.QueryContext(c.Request.Context(), `
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
 		SELECT device_sn, COALESCE(MAX(factory_name),'新和厂区'), MAX(punch_time)
 		FROM attendance_raw_record
-		WHERE tenant_id = $1 AND deleted = false AND device_sn IS NOT NULL AND device_sn != ''
+		WHERE tenant_id = ? AND deleted = 0 AND device_sn IS NOT NULL AND device_sn != ''
 		GROUP BY device_sn`, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": 0})
 		return
 	}
-	defer rows.Close()
 
-	added := 0
+	type devRec struct {
+		sn     string
+		fName  string
+		lastPt string
+	}
+	var devs []devRec
 	for rows.Next() {
 		var sn, fName string
-		var lastPt time.Time
-		if err := rows.Scan(&sn, &fName, &lastPt); err != nil {
-			continue
-		}
-		fCode := "XINHE"
-		if strings.Contains(fName, "鳌头") {
-			fCode = "AOTOU"
-		}
-		var exists int
-		_ = h.db.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM attendance_device WHERE tenant_id=$1 AND device_sn=$2 AND deleted=false`, tenantID, sn).Scan(&exists)
-		if exists == 0 {
-			res, err := h.db.ExecContext(c.Request.Context(), `
-				INSERT INTO attendance_device (tenant_id, device_sn, name, channel_no, direction, status, last_heartbeat_time, factory_code, factory_name, deleted)
-				VALUES ($1,$2,$3,1,0,0,$4,$5,$6,false)`, tenantID, sn, fmt.Sprintf("门禁设备(%s)", sn), lastPt, fCode, fName)
-			if err == nil {
-				if n, _ := res.RowsAffected(); n > 0 {
-					added++
-				}
-			}
+		var lastPt db.LocalTime
+		if err := rows.Scan(&sn, &fName, &lastPt); err == nil {
+			devs = append(devs, devRec{sn: sn, fName: fName, lastPt: db.FormatDateTime(lastPt.Time)})
 		}
 	}
+	_ = rows.Close()
+
+	added := 0
+	if len(devs) > 0 {
+		_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+			for _, d := range devs {
+				fCode := "XINHE"
+				if strings.Contains(d.fName, "鳌头") {
+					fCode = "AOTOU"
+				}
+				var exists int
+				_ = tx.QueryRowContext(c.Request.Context(), `SELECT COUNT(*) FROM attendance_device WHERE tenant_id=? AND device_sn=? AND deleted=0`, tenantID, d.sn).Scan(&exists)
+				if exists == 0 {
+					res, err := tx.ExecContext(c.Request.Context(), `
+						INSERT INTO attendance_device (tenant_id, device_sn, name, channel_no, direction, status, last_heartbeat_time, factory_code, factory_name, deleted)
+						VALUES (?,?,?,1,0,0,?,?,?,0)`, tenantID, d.sn, fmt.Sprintf("门禁设备(%s)", d.sn), d.lastPt, fCode, d.fName)
+					if err == nil {
+						if n, _ := res.RowsAffected(); n > 0 {
+							added++
+						}
+					}
+				}
+			}
+			return nil
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": added})
+}
+
+// RecalibrateDeviceRecords POST /admin-api/attendance/device-config/recalibrate-records
+func (h *AttendanceUIHandler) RecalibrateDeviceRecords(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": 0})
+		return
+	}
+	var req struct {
+		DeviceSN  string `json:"deviceSn"`
+		StartDate string `json:"startDate"`
+		EndDate   string `json:"endDate"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.DeviceSN) == "" {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "deviceSn is required", "data": 0})
+		return
+	}
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	if loc == nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	now := time.Now().In(loc)
+	startDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	endDate := startDate
+	if s := strings.TrimSpace(req.StartDate); s != "" {
+		if t, err := time.ParseInLocation("2006-01-02", s, loc); err == nil {
+			startDate = t
+		}
+	}
+	if e := strings.TrimSpace(req.EndDate); e != "" {
+		if t, err := time.ParseInLocation("2006-01-02", e, loc); err == nil {
+			endDate = t
+		}
+	}
+	affected, err := h.hikService.RecalibrateDeviceRecords(c.Request.Context(), getTenantID(c), req.DeviceSN, startDate, endDate)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": 0})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": affected})
 }

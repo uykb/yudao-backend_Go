@@ -16,8 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/domain/attendance"
 )
 
@@ -48,20 +47,23 @@ type ConfigDTO struct {
 
 // Service handles Hikvision Open Platform auth, webhook ingestion, cloud pull & device/employee sync.
 type Service struct {
-	db         *sql.DB
-	rdb        *redis.Client
-	useCase    attendance.UseCase
-	httpClient *http.Client
-	loc        *time.Location
-	syncMu     sync.Mutex
+	store       *db.Store
+	cache       *db.HotCache
+	useCase     attendance.UseCase
+	httpClient  *http.Client
+	loc         *time.Location
+	syncMu      sync.Mutex
+	calibrator  *calibrationTracker
+	debouncer   *recalcDebouncer
+	queueCh     chan webhookQueueItem
+	queueMu     sync.RWMutex
+	queueClosed bool
+	workerWG    sync.WaitGroup
 }
 
 // NewService constructs the Hikvision integration service.
-func NewService(db *sql.DB, rdb *redis.Client, useCase attendance.UseCase) *Service {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil || loc == nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
+func NewService(store *db.Store, cache *db.HotCache, useCase attendance.UseCase) *Service {
+	loc := db.ShanghaiLoc()
 	// Force IPv4 ("tcp4") so outbound Hikvision API calls always use the whitelisted EC2 IPv4 EIP.
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
@@ -76,16 +78,21 @@ func NewService(db *sql.DB, rdb *redis.Client, useCase attendance.UseCase) *Serv
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 	}
-	return &Service{
-		db:      db,
-		rdb:     rdb,
+	svc := &Service{
+		store:   store,
+		cache:   cache,
 		useCase: useCase,
 		httpClient: &http.Client{
 			Timeout:   12 * time.Second,
 			Transport: transport,
 		},
-		loc: loc,
+		loc:        loc,
+		calibrator: newCalibrationTracker(),
+		debouncer:  newRecalcDebouncer(recalcDebounceInterval),
+		queueCh:    make(chan webhookQueueItem, webhookQueueCapacity),
 	}
+	svc.ensureCalibrationSchema()
+	return svc
 }
 
 func normalizeFactoryCode(factoryCode string) string {
@@ -122,13 +129,12 @@ func (s *Service) GetConfig(ctx context.Context, tenantID int64, factoryCode str
 	}
 	if cfg == nil {
 		fName := factoryNameFromCode(fCode)
-		var newID int64
-		err = s.db.QueryRowContext(ctx, `
+		newID, err := s.store.WriteQueryRowInt64(ctx, `
 			INSERT INTO attendance_hikvision_config
 			(tenant_id, factory_code, factory_name, app_key, app_secret, api_base_url, auto_sync_employee, enabled, remark, deleted)
-			VALUES ($1, $2, $3, '', '', $4, true, true, $5, false)
+			VALUES (?, ?, ?, '', '', ?, 1, 1, ?, 0)
 			RETURNING id`,
-			tenantID, fCode, fName, defaultAPIBaseURL, "耀威"+fName+"海康互联门禁考勤").Scan(&newID)
+			tenantID, fCode, fName, defaultAPIBaseURL, "耀威"+fName+"海康互联门禁考勤")
 		if err != nil {
 			return nil, err
 		}
@@ -150,12 +156,12 @@ func (s *Service) GetConfig(ctx context.Context, tenantID int64, factoryCode str
 
 // GetConfigList returns all configured factory entries (masked secrets).
 func (s *Service) GetConfigList(ctx context.Context, tenantID int64) ([]ConfigDTO, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.store.ReadDB.QueryContext(ctx, `
 		SELECT id, factory_code, factory_name, COALESCE(app_key,''), COALESCE(app_secret,''),
 		       COALESCE(verification_token,''), COALESCE(encrypt_key,''), COALESCE(team_no,''),
 		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,'')
 		FROM attendance_hikvision_config
-		WHERE tenant_id = $1 AND deleted = false
+		WHERE tenant_id = ? AND deleted = 0
 		ORDER BY id ASC`, tenantID)
 	if err != nil {
 		return nil, err
@@ -165,8 +171,11 @@ func (s *Service) GetConfigList(ctx context.Context, tenantID int64) ([]ConfigDT
 	var list []ConfigDTO
 	for rows.Next() {
 		var c ConfigDTO
+		var autoSyncInt, enabledInt int
 		if err := rows.Scan(&c.ID, &c.FactoryCode, &c.FactoryName, &c.AppKey, &c.AppSecret,
-			&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &c.AutoSyncEmployee, &c.Enabled, &c.Remark); err == nil {
+			&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark); err == nil {
+			c.AutoSyncEmployee = autoSyncInt != 0
+			c.Enabled = enabledInt != 0
 			c.AppSecret = maskSecret(DecryptSecretHex(c.AppSecret))
 			c.WebhookURL = defaultWebhookURL
 			list = append(list, c)
@@ -181,15 +190,16 @@ func (s *Service) GetConfigList(ctx context.Context, tenantID int64) ([]ConfigDT
 func (s *Service) getRawConfigByFactory(ctx context.Context, tenantID int64, factoryCode string) (*ConfigDTO, error) {
 	fCode := normalizeFactoryCode(factoryCode)
 	var c ConfigDTO
-	err := s.db.QueryRowContext(ctx, `
+	var autoSyncInt, enabledInt int
+	err := s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT id, factory_code, factory_name, COALESCE(app_key,''), COALESCE(app_secret,''),
 		       COALESCE(verification_token,''), COALESCE(encrypt_key,''), COALESCE(team_no,''),
 		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,'')
 		FROM attendance_hikvision_config
-		WHERE tenant_id = $1 AND factory_code = $2 AND deleted = false
+		WHERE tenant_id = ? AND factory_code = ? AND deleted = 0
 		ORDER BY id DESC LIMIT 1`, tenantID, fCode).Scan(
 		&c.ID, &c.FactoryCode, &c.FactoryName, &c.AppKey, &c.AppSecret,
-		&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &c.AutoSyncEmployee, &c.Enabled, &c.Remark,
+		&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -197,6 +207,8 @@ func (s *Service) getRawConfigByFactory(ctx context.Context, tenantID int64, fac
 	if err != nil {
 		return nil, err
 	}
+	c.AutoSyncEmployee = autoSyncInt != 0
+	c.Enabled = enabledInt != 0
 	return &c, nil
 }
 
@@ -217,15 +229,16 @@ func (s *Service) getDecryptedConfigByAppKey(ctx context.Context, tenantID int64
 		return s.getDecryptedConfig(ctx, tenantID, "XINHE")
 	}
 	var c ConfigDTO
-	err := s.db.QueryRowContext(ctx, `
+	var autoSyncInt, enabledInt int
+	err := s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT id, factory_code, factory_name, COALESCE(app_key,''), COALESCE(app_secret,''),
 		       COALESCE(verification_token,''), COALESCE(encrypt_key,''), COALESCE(team_no,''),
 		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,'')
 		FROM attendance_hikvision_config
-		WHERE tenant_id = $1 AND app_key = $2 AND deleted = false
+		WHERE tenant_id = ? AND app_key = ? AND deleted = 0
 		ORDER BY id DESC LIMIT 1`, tenantID, strings.TrimSpace(appKey)).Scan(
 		&c.ID, &c.FactoryCode, &c.FactoryName, &c.AppKey, &c.AppSecret,
-		&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &c.AutoSyncEmployee, &c.Enabled, &c.Remark,
+		&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark,
 	)
 	if err == sql.ErrNoRows {
 		return s.getDecryptedConfig(ctx, tenantID, "XINHE")
@@ -233,6 +246,8 @@ func (s *Service) getDecryptedConfigByAppKey(ctx context.Context, tenantID int64
 	if err != nil {
 		return nil, err
 	}
+	c.AutoSyncEmployee = autoSyncInt != 0
+	c.Enabled = enabledInt != 0
 	c.AppSecret = DecryptSecretHex(c.AppSecret)
 	if strings.TrimSpace(c.APIBaseURL) == "" {
 		c.APIBaseURL = defaultAPIBaseURL
@@ -268,26 +283,34 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID int64, req ConfigDTO)
 		}
 	}
 
+	autoSyncInt, enabledInt := 0, 0
+	if req.AutoSyncEmployee {
+		autoSyncInt = 1
+	}
+	if req.Enabled {
+		enabledInt = 1
+	}
+
 	if existing == nil {
-		_, err = s.db.ExecContext(ctx, `
+		_, err = s.store.ExecWrite(ctx, `
 			INSERT INTO attendance_hikvision_config
 			(tenant_id, factory_code, factory_name, app_key, app_secret, verification_token, encrypt_key, team_no, api_base_url, auto_sync_employee, enabled, remark, deleted)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,false)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)`,
 			tenantID, fCode, fName, strings.TrimSpace(req.AppKey), encSecret,
 			strings.TrimSpace(req.VerificationToken), strings.TrimSpace(req.EncryptKey),
-			strings.TrimSpace(req.TeamNo), baseURL, req.AutoSyncEmployee, req.Enabled, req.Remark)
+			strings.TrimSpace(req.TeamNo), baseURL, autoSyncInt, enabledInt, req.Remark)
 	} else {
-		_, err = s.db.ExecContext(ctx, `
+		_, err = s.store.ExecWrite(ctx, `
 			UPDATE attendance_hikvision_config
-			SET factory_name=$1, app_key=$2, app_secret=$3, verification_token=$4, encrypt_key=$5,
-			    team_no=$6, api_base_url=$7, auto_sync_employee=$8, enabled=$9, remark=$10, update_time=NOW()
-			WHERE id=$11`,
+			SET factory_name=?, app_key=?, app_secret=?, verification_token=?, encrypt_key=?,
+			    team_no=?, api_base_url=?, auto_sync_employee=?, enabled=?, remark=?, update_time=datetime('now', '+8 hours')
+			WHERE id=?`,
 			fName, strings.TrimSpace(req.AppKey), encSecret,
 			strings.TrimSpace(req.VerificationToken), strings.TrimSpace(req.EncryptKey),
-			strings.TrimSpace(req.TeamNo), baseURL, req.AutoSyncEmployee, req.Enabled, req.Remark, existing.ID)
+			strings.TrimSpace(req.TeamNo), baseURL, autoSyncInt, enabledInt, req.Remark, existing.ID)
 	}
-	if err == nil && s.rdb != nil {
-		_ = s.rdb.Del(ctx, fmt.Sprintf("%s%d:%s", redisKeyTokenPrefix, tenantID, fCode)).Err()
+	if err == nil && s.cache != nil {
+		_ = s.cache.Del(ctx, fmt.Sprintf("%s%d:%s", redisKeyTokenPrefix, tenantID, fCode))
 	}
 	return err
 }
@@ -383,7 +406,7 @@ func (s *Service) exchangeToken(ctx context.Context, baseURL, appKey, appSecret 
 	return parsed.Data.AppAccessToken, expiresIn, ""
 }
 
-// GetAppAccessToken retrieves cached token from Redis or refreshes from Hikvision Open API.
+// GetAppAccessToken retrieves cached token from HotCache or refreshes from Hikvision Open API.
 func (s *Service) GetAppAccessToken(ctx context.Context, tenantID int64, factoryCode string) (string, *ConfigDTO) {
 	fCode := normalizeFactoryCode(factoryCode)
 	cfg, err := s.getDecryptedConfig(ctx, tenantID, fCode)
@@ -392,8 +415,8 @@ func (s *Service) GetAppAccessToken(ctx context.Context, tenantID int64, factory
 	}
 
 	cacheKey := fmt.Sprintf("%s%d:%s", redisKeyTokenPrefix, tenantID, fCode)
-	if s.rdb != nil {
-		if cached, err := s.rdb.Get(ctx, cacheKey).Result(); err == nil && strings.TrimSpace(cached) != "" {
+	if s.cache != nil {
+		if cached, ok := s.cache.Get(ctx, cacheKey); ok && strings.TrimSpace(cached) != "" {
 			return cached, cfg
 		}
 	}
@@ -412,15 +435,15 @@ func (s *Service) GetAppAccessToken(ctx context.Context, tenantID int64, factory
 	if ttlHours < 1 {
 		ttlHours = 1
 	}
-	if s.rdb != nil {
-		_ = s.rdb.Set(ctx, cacheKey, token, time.Duration(ttlHours)*time.Hour).Err()
+	if s.cache != nil {
+		_ = s.cache.Set(ctx, cacheKey, token, time.Duration(ttlHours)*time.Hour)
 	}
 	return token, cfg
 }
 
 func (s *Service) invalidateToken(ctx context.Context, tenantID int64, factoryCode string) {
-	if s.rdb != nil {
-		_ = s.rdb.Del(ctx, fmt.Sprintf("%s%d:%s", redisKeyTokenPrefix, tenantID, normalizeFactoryCode(factoryCode))).Err()
+	if s.cache != nil {
+		_ = s.cache.Del(ctx, fmt.Sprintf("%s%d:%s", redisKeyTokenPrefix, tenantID, normalizeFactoryCode(factoryCode)))
 	}
 }
 
@@ -428,10 +451,10 @@ func (s *Service) invalidateToken(ctx context.Context, tenantID int64, factoryCo
 func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID int64) (bool, error) {
 	var empNo, name, fName, mobile, idCard, cardNo, faceURL, personNo string
 	var gender int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT employee_no, name, factory_name, COALESCE(mobile,''), COALESCE(id_card,''),
 		       COALESCE(card_number,''), COALESCE(face_url,''), COALESCE(hik_person_no,''), COALESCE(gender, 1)
-		FROM attendance_employee WHERE id = $1 AND deleted = false`, empID).Scan(
+		FROM attendance_employee WHERE id = ? AND deleted = 0`, empID).Scan(
 		&empNo, &name, &fName, &mobile, &idCard, &cardNo, &faceURL, &personNo, &gender,
 	)
 	if err != nil {
@@ -441,7 +464,7 @@ func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID i
 	fCode := normalizeFactoryCode(fName)
 	token, cfg := s.GetAppAccessToken(ctx, tenantID, fCode)
 	if cfg == nil || token == "" {
-		_, _ = s.db.ExecContext(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = $1, update_time = NOW() WHERE id = $2`,
+		_, _ = s.store.ExecWrite(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = ?, update_time = datetime('now', '+8 hours') WHERE id = ?`,
 			"无法获取海康 AppAccessToken，请检查配置", empID)
 		return false, nil
 	}
@@ -467,7 +490,7 @@ func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID i
 		}
 		respBytes, err := s.postHikJSON(ctx, baseURL+"/team/v1/person/add", token, body)
 		if err != nil {
-			_, _ = s.db.ExecContext(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = $1, update_time = NOW() WHERE id = $2`,
+			_, _ = s.store.ExecWrite(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = ?, update_time = datetime('now', '+8 hours') WHERE id = ?`,
 				"创建海康人员异常: "+err.Error(), empID)
 			return false, nil
 		}
@@ -483,7 +506,7 @@ func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID i
 			if msg == "" {
 				msg = "海康返回异常"
 			}
-			_, _ = s.db.ExecContext(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = $1, update_time = NOW() WHERE id = $2`,
+			_, _ = s.store.ExecWrite(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = ?, update_time = datetime('now', '+8 hours') WHERE id = ?`,
 				"创建海康人员失败: "+msg, empID)
 			return false, nil
 		}
@@ -505,10 +528,10 @@ func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID i
 		})
 	}
 
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.store.ExecWrite(ctx, `
 		UPDATE attendance_employee
-		SET hik_person_no = $1, sync_status = 1, sync_error = '', sync_time = NOW(), update_time = NOW()
-		WHERE id = $2`, personNo, empID)
+		SET hik_person_no = ?, sync_status = 1, sync_error = '', sync_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+		WHERE id = ?`, personNo, empID)
 	return true, nil
 }
 
@@ -645,9 +668,9 @@ func (s *Service) pullFactoryRawRecords(
 	prefixedTargetEmpNo := ""
 	if reqEmpTrimmed != "" {
 		prefixedTargetEmpNo = attendance.FormatFactoryEmployeeNo(reqEmpTrimmed, targetFactoryName)
-		_ = s.db.QueryRowContext(ctx, `
+		_ = s.store.ReadDB.QueryRowContext(ctx, `
 			SELECT COALESCE(hik_person_no,'') FROM attendance_employee
-			WHERE tenant_id = $1 AND deleted = false AND (employee_no = $2 OR employee_no = $3) AND factory_name = $4
+			WHERE tenant_id = ? AND deleted = 0 AND (employee_no = ? OR employee_no = ?) AND factory_name = ?
 			LIMIT 1`, tenantID, prefixedTargetEmpNo, reqEmpTrimmed, targetFactoryName).Scan(&targetHikPersonNo)
 	}
 
@@ -787,22 +810,27 @@ func (s *Service) pullFactoryRawRecords(
 					}
 					clockTimeStr = clockTimeStr + ":" + sec
 				}
-				punchTime, err := time.ParseInLocation("2006-01-02 15:04:05", clockTimeStr, s.loc)
+				rawPunchTime, err := time.ParseInLocation("2006-01-02 15:04:05", clockTimeStr, s.loc)
 				if err != nil {
 					continue
 				}
+				offsetSec := s.resolveStoredDeviceOffset(ctx, tenantID, deviceSn, 1)
+				punchTime := rawPunchTime.Add(time.Duration(offsetSec) * time.Second)
 
-				if s.isDuplicatePunch(ctx, tenantID, recordEmpNo, "", deviceSn, targetFactoryName, punchTime) {
+				if s.isDuplicatePunch(ctx, tenantID, recordEmpNo, "", deviceSn, targetFactoryName, punchTime, rawPunchTime) {
 					continue
 				}
 
 				rawBytes, _ := json.Marshal(item)
-				_, insErr := s.db.ExecContext(ctx, `
+				_, insErr := s.store.ExecWrite(ctx, `
 					INSERT INTO attendance_raw_record
 					(tenant_id, device_sn, channel_no, direction, employee_no, employee_name, card_number,
-					 punch_time, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, factory_name, deleted)
-					VALUES ($1,$2,1,0,$3,$4,'',$5,'FACE','HIKVISION_CLOUD',0,$6,2,1,$7,false)`,
-					tenantID, deviceSn, recordEmpNo, personName, punchTime.Format("2006-01-02 15:04:05"),
+					 punch_time, raw_punch_time, calibration_offset_seconds, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, factory_name, deleted)
+					VALUES (?,?,1,0,?,?,'',?,?,?,'FACE','HIKVISION_CLOUD',0,?,2,1,?,0)`,
+					tenantID, deviceSn, recordEmpNo, personName,
+					punchTime.Format("2006-01-02 15:04:05"),
+					rawPunchTime.Format("2006-01-02 15:04:05"),
+					offsetSec,
 					string(rawBytes), targetFactoryName)
 				if insErr == nil {
 					totalSaved++
@@ -862,7 +890,12 @@ func (s *Service) extractOriginRecordItems(raw json.RawMessage, privKey *rsa.Pri
 }
 
 // ReceiveHikPush processes real-time Hikvision Open Platform webhook callbacks.
-func (s *Service) ReceiveHikPush(ctx context.Context, tenantID int64, verificationToken, rawBody string) {
+func (s *Service) ReceiveHikPush(ctx context.Context, tenantID int64, verificationToken, rawBody string, receivedAt time.Time) {
+	if receivedAt.IsZero() {
+		receivedAt = time.Now().In(s.loc)
+	} else {
+		receivedAt = receivedAt.In(s.loc)
+	}
 	if strings.TrimSpace(rawBody) == "" {
 		return
 	}
@@ -877,16 +910,25 @@ func (s *Service) ReceiveHikPush(ctx context.Context, tenantID int64, verificati
 		appKey = getString(eb, "appKey")
 	}
 	cfg, _ := s.getDecryptedConfigByAppKey(ctx, tenantID, appKey)
-	if cfg != nil && strings.TrimSpace(cfg.VerificationToken) != "" && strings.TrimSpace(verificationToken) != "" {
-		if strings.TrimSpace(cfg.VerificationToken) != strings.TrimSpace(verificationToken) {
-			log.Printf("[Hikvision][Webhook] Verification-Token mismatch, rejected")
-			return
-		}
+	if !verifyWebhookToken(cfg, verificationToken) {
+		log.Printf("[Hikvision][Security] Verification-Token missing or mismatch (appKey=%s), rejected", appKey)
+		return
+	}
+	if !validateEventTimestamp(root, receivedAt) {
+		log.Printf("[Hikvision][Security] Event timestamp outside valid replay window (appKey=%s), rejected", appKey)
+		return
 	}
 
 	// Hikvision Open Platform sends eventInfo either as a JSON object or as a JSON-encoded string!
-	if eventInfo := parseJSONMap(root["eventInfo"]); eventInfo != nil {
-		s.processOfficialEvent(ctx, tenantID, root, eventInfo, rawBody, cfg)
+	eventInfo := parseJSONMap(root["eventInfo"])
+	dedupKey := extractWebhookDedupKey(root, eventInfo, rawBody)
+	if s.isReplayEvent(ctx, tenantID, dedupKey) {
+		log.Printf("[Hikvision][Security] Replay/duplicate webhook dropped (key=%s)", dedupKey)
+		return
+	}
+
+	if eventInfo != nil {
+		s.processOfficialEvent(ctx, tenantID, root, eventInfo, rawBody, cfg, receivedAt)
 		return
 	}
 
@@ -902,7 +944,7 @@ func (s *Service) ReceiveHikPush(ctx context.Context, tenantID int64, verificati
 		items = []map[string]interface{}{root}
 	}
 	for _, it := range items {
-		s.processSingleEvent(ctx, tenantID, it, rawBody)
+		s.processSingleEvent(ctx, tenantID, it, rawBody, receivedAt)
 	}
 }
 
@@ -912,6 +954,7 @@ func (s *Service) processOfficialEvent(
 	root, eventInfo map[string]interface{},
 	rawBody string,
 	cfg *ConfigDTO,
+	receivedAt time.Time,
 ) {
 	factoryName := "新和厂区"
 	if cfg != nil && strings.Contains(cfg.FactoryName, "鳌头") {
@@ -946,12 +989,13 @@ func (s *Service) processOfficialEvent(
 		devName = getString(eventInfo, "subTitle")
 	}
 
-	punchTime := s.parseOfficialPunchTime(root, eventInfo)
+	rawPunchTime := s.parseOfficialPunchTime(root, eventInfo)
 
 	if empNo != "" && personName != "" {
-		empNo = s.ensureEmployee(ctx, tenantID, empNo, personName, factoryName, deptName, picURL, personNo, punchTime)
+		empNo = s.ensureEmployee(ctx, tenantID, empNo, personName, factoryName, deptName, picURL, personNo, rawPunchTime)
 	}
-	s.ensureDeviceAndHeartbeat(ctx, tenantID, deviceSn, 1, devName, factoryName, punchTime)
+	s.ensureDeviceAndHeartbeat(ctx, tenantID, deviceSn, 1, devName, factoryName, receivedAt)
+	punchTime, offsetSec := s.resolveWebhookCalibration(ctx, tenantID, deviceSn, 1, rawPunchTime, receivedAt)
 
 	accessType := getInt(eventInfo, "accessType", 2)
 	verifyMode := "FACE"
@@ -967,42 +1011,31 @@ func (s *Service) processOfficialEvent(
 	}
 	secMsgCode := getString(eventInfo, "secMsgCode")
 
-	if s.isDuplicatePunch(ctx, tenantID, empNo, cardNo, deviceSn, factoryName, punchTime) {
+	if s.isDuplicatePunch(ctx, tenantID, empNo, cardNo, deviceSn, factoryName, punchTime, rawPunchTime) {
 		return
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.store.ExecWrite(ctx, `
 		INSERT INTO attendance_raw_record
 		(tenant_id, device_sn, channel_no, direction, employee_no, employee_name, card_number,
-		 punch_time, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, sec_msg_code, factory_name, deleted)
-		VALUES ($1,$2,1,0,$3,$4,$5,$6,$7,'HIKVISION_OPEN',0,$8,$9,$10,$11,$12,false)`,
+		 punch_time, raw_punch_time, calibration_offset_seconds, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, sec_msg_code, factory_name, deleted)
+		VALUES (?,?,1,0,?,?,?,?,?,?,?,'HIKVISION_OPEN',0,?,?,?,?,?,0)`,
 		tenantID, deviceSn, empNo, personName, cardNo,
-		punchTime.Format("2006-01-02 15:04:05"), verifyMode, rawBody, accessType, authResult, secMsgCode, factoryName)
+		punchTime.Format("2006-01-02 15:04:05"),
+		rawPunchTime.Format("2006-01-02 15:04:05"),
+		offsetSec,
+		verifyMode, rawBody, accessType, authResult, secMsgCode, factoryName)
 	if err != nil {
 		log.Printf("[Hikvision][Webhook] Insert raw punch failed: %v", err)
 		return
 	}
 
 	if empNo != "" && s.useCase != nil {
-		d := time.Date(punchTime.Year(), punchTime.Month(), punchTime.Day(), 0, 0, 0, 0, s.loc)
-		startD := d
-		// Morning punches before 11:00 may close previous day's night shift.
-		if punchTime.Hour() < 11 {
-			startD = d.AddDate(0, 0, -1)
-		}
-		if _, err := s.useCase.Recalculate(ctx, attendance.RecalculateRequest{
-			TenantID:    tenantID,
-			StartDate:   startD,
-			EndDate:     d,
-			EmployeeNo:  empNo,
-			FactoryName: factoryName,
-		}); err == nil {
-			s.markRawProcessed(ctx, tenantID, startD, d.AddDate(0, 0, 1))
-		}
+		s.scheduleEmployeeRecalc(tenantID, factoryName, empNo, punchTime)
 	}
 }
 
-func (s *Service) processSingleEvent(ctx context.Context, tenantID int64, item map[string]interface{}, rawBody string) {
+func (s *Service) processSingleEvent(ctx context.Context, tenantID int64, item map[string]interface{}, rawBody string, receivedAt time.Time) {
 	data, _ := item["data"].(map[string]interface{})
 	pick := func(keys ...string) string {
 		for _, k := range keys {
@@ -1029,17 +1062,17 @@ func (s *Service) processSingleEvent(ctx context.Context, tenantID int64, item m
 		verifyMode = "FACE"
 	}
 	timeStr := pick("punchTime", "eventTime", "extEventTime")
-	punchTime := time.Now().In(s.loc)
+	rawPunchTime := receivedAt
 	if len(timeStr) >= 19 {
 		normalized := strings.ReplaceAll(timeStr[:19], "T", " ")
 		if t, err := time.ParseInLocation("2006-01-02 15:04:05", normalized, s.loc); err == nil {
-			punchTime = t
+			rawPunchTime = t
 		}
 	}
 
 	factoryName := "新和厂区"
 	var empName string
-	_ = s.db.QueryRowContext(ctx, `SELECT factory_name FROM attendance_device WHERE tenant_id = $1 AND device_sn = $2 AND deleted = false LIMIT 1`,
+	_ = s.store.ReadDB.QueryRowContext(ctx, `SELECT factory_name FROM attendance_device WHERE tenant_id = ? AND device_sn = ? AND deleted = 0 LIMIT 1`,
 		tenantID, deviceSn).Scan(&factoryName)
 	if !strings.Contains(factoryName, "鳌头") {
 		factoryName = "新和厂区"
@@ -1048,34 +1081,28 @@ func (s *Service) processSingleEvent(ctx context.Context, tenantID int64, item m
 	}
 	empNo = attendance.FormatFactoryEmployeeNo(empNo, factoryName)
 	if empNo != "" {
-		_ = s.db.QueryRowContext(ctx, `SELECT name FROM attendance_employee WHERE tenant_id = $1 AND employee_no = $2 AND factory_name = $3 AND deleted = false LIMIT 1`,
+		_ = s.store.ReadDB.QueryRowContext(ctx, `SELECT name FROM attendance_employee WHERE tenant_id = ? AND employee_no = ? AND factory_name = ? AND deleted = 0 LIMIT 1`,
 			tenantID, empNo, factoryName).Scan(&empName)
 	}
 
-	if s.isDuplicatePunch(ctx, tenantID, empNo, cardNo, deviceSn, factoryName, punchTime) {
+	s.ensureDeviceAndHeartbeat(ctx, tenantID, deviceSn, 1, deviceSn, factoryName, receivedAt)
+	punchTime, offsetSec := s.resolveWebhookCalibration(ctx, tenantID, deviceSn, 1, rawPunchTime, receivedAt)
+
+	if s.isDuplicatePunch(ctx, tenantID, empNo, cardNo, deviceSn, factoryName, punchTime, rawPunchTime) {
 		return
 	}
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.store.ExecWrite(ctx, `
 		INSERT INTO attendance_raw_record
 		(tenant_id, device_sn, channel_no, direction, employee_no, employee_name, card_number,
-		 punch_time, verify_mode, source_type, process_status, raw_payload, auth_result, factory_name, deleted)
-		VALUES ($1,$2,1,0,$3,$4,$5,$6,$7,'HIKVISION',0,$8,1,$9,false)`,
-		tenantID, deviceSn, empNo, empName, cardNo, punchTime.Format("2006-01-02 15:04:05"), verifyMode, rawBody, factoryName)
-
-	s.ensureDeviceAndHeartbeat(ctx, tenantID, deviceSn, 1, deviceSn, factoryName, punchTime)
+		 punch_time, raw_punch_time, calibration_offset_seconds, verify_mode, source_type, process_status, raw_payload, auth_result, factory_name, deleted)
+		VALUES (?,?,1,0,?,?,?,?,?,?,?,'HIKVISION',0,?,1,?,0)`,
+		tenantID, deviceSn, empNo, empName, cardNo,
+		punchTime.Format("2006-01-02 15:04:05"),
+		rawPunchTime.Format("2006-01-02 15:04:05"),
+		offsetSec,
+		verifyMode, rawBody, factoryName)
 	if empNo != "" && s.useCase != nil {
-		d := time.Date(punchTime.Year(), punchTime.Month(), punchTime.Day(), 0, 0, 0, 0, s.loc)
-		startD := d
-		if punchTime.Hour() < 11 {
-			startD = d.AddDate(0, 0, -1)
-		}
-		_, _ = s.useCase.Recalculate(ctx, attendance.RecalculateRequest{
-			TenantID:    tenantID,
-			StartDate:   startD,
-			EndDate:     d,
-			EmployeeNo:  empNo,
-			FactoryName: factoryName,
-		})
+		s.scheduleEmployeeRecalc(tenantID, factoryName, empNo, punchTime)
 	}
 }
 
@@ -1124,26 +1151,26 @@ func (s *Service) ensureEmployee(
 	prefixedNo := attendance.FormatFactoryEmployeeNo(empNo, factoryName)
 	var existingNo string
 	if strings.TrimSpace(personNo) != "" {
-		err := s.db.QueryRowContext(ctx, `
+		err := s.store.ReadDB.QueryRowContext(ctx, `
 			SELECT employee_no FROM attendance_employee
-			WHERE tenant_id = $1 AND deleted = false AND hik_person_no = $2 AND factory_name = $3
+			WHERE tenant_id = ? AND deleted = 0 AND hik_person_no = ? AND factory_name = ?
 			LIMIT 1`, tenantID, strings.TrimSpace(personNo), factoryName).Scan(&existingNo)
 		if err == nil && existingNo != "" {
 			return existingNo
 		}
 	}
 
-	err := s.db.QueryRowContext(ctx, `
+	err := s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT employee_no FROM attendance_employee
-		WHERE tenant_id = $1 AND deleted = false AND employee_no = $2 AND factory_name = $3
+		WHERE tenant_id = ? AND deleted = 0 AND employee_no = ? AND factory_name = ?
 		LIMIT 1`, tenantID, prefixedNo, factoryName).Scan(&existingNo)
 	if err == nil && existingNo != "" {
 		return existingNo
 	}
 
-	err = s.db.QueryRowContext(ctx, `
+	err = s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT employee_no FROM attendance_employee
-		WHERE tenant_id = $1 AND deleted = false AND name = $2 AND factory_name = $3
+		WHERE tenant_id = ? AND deleted = 0 AND name = ? AND factory_name = ?
 		LIMIT 1`, tenantID, name, factoryName).Scan(&existingNo)
 	if err == nil && existingNo != "" {
 		return existingNo
@@ -1152,10 +1179,10 @@ func (s *Service) ensureEmployee(
 	if strings.TrimSpace(deptName) == "" {
 		deptName = "耀威车间"
 	}
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.store.ExecWrite(ctx, `
 		INSERT INTO attendance_employee
 		(tenant_id, employee_no, name, factory_name, dept_name, face_url, hik_person_no, sync_status, gender, status, entry_date, deleted)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,1,1,0,$8::date,false)`,
+		VALUES (?,?,?,?,?,?,?,1,1,0,?,0)`,
 		tenantID, prefixedNo, name, factoryName, deptName, faceURL, personNo, curDate.In(s.loc).Format("2006-01-02"))
 	return prefixedNo
 }
@@ -1165,9 +1192,9 @@ func (s *Service) ensureDeviceAndHeartbeat(ctx context.Context, tenantID int64, 
 		return
 	}
 	ts := punchTime.In(s.loc).Format("2006-01-02 15:04:05")
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE attendance_device SET last_heartbeat_time = $1::timestamp, update_time = NOW()
-		WHERE tenant_id = $2 AND device_sn = $3 AND channel_no = $4 AND deleted = false`,
+	res, err := s.store.ExecWrite(ctx, `
+		UPDATE attendance_device SET last_heartbeat_time = ?, update_time = datetime('now', '+8 hours')
+		WHERE tenant_id = ? AND device_sn = ? AND channel_no = ? AND deleted = 0`,
 		ts, tenantID, deviceSn, channelNo)
 	if err == nil {
 		if affected, _ := res.RowsAffected(); affected > 0 {
@@ -1182,32 +1209,39 @@ func (s *Service) ensureDeviceAndHeartbeat(ctx context.Context, tenantID int64, 
 	if fCode == "AOTOU" {
 		fShort = "鳌头"
 	}
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.store.ExecWrite(ctx, `
 		INSERT INTO attendance_device
 		(tenant_id, device_sn, name, channel_no, direction, location, status, last_heartbeat_time, factory_code, factory_name, deleted)
-		VALUES ($1,$2,$3,$4,0,$5,0,$6::timestamp,$7,$8,false)
-		ON CONFLICT (tenant_id, device_sn, channel_no, deleted) DO UPDATE SET last_heartbeat_time = EXCLUDED.last_heartbeat_time`,
+		VALUES (?,?,?, ?,0,?,0,?,?,?,0)
+		ON CONFLICT (tenant_id, device_sn, channel_no, deleted) DO UPDATE SET last_heartbeat_time = excluded.last_heartbeat_time`,
 		tenantID, deviceSn, name, channelNo, name, ts, fCode, fShort)
 }
 
-func (s *Service) isDuplicatePunch(ctx context.Context, tenantID int64, empNo, cardNo, deviceSn, factoryName string, punchTime time.Time) bool {
+func (s *Service) isDuplicatePunch(ctx context.Context, tenantID int64, empNo, cardNo, deviceSn, factoryName string, punchTime, rawPunchTime time.Time) bool {
 	var cnt int
 	if strings.TrimSpace(empNo) != "" {
 		wStart := punchTime.Add(-50 * time.Second).In(s.loc).Format("2006-01-02 15:04:05")
 		wEnd := punchTime.Add(50 * time.Second).In(s.loc).Format("2006-01-02 15:04:05")
-		_ = s.db.QueryRowContext(ctx, `
+		rawStart := rawPunchTime.Add(-50 * time.Second).In(s.loc).Format("2006-01-02 15:04:05")
+		rawEnd := rawPunchTime.Add(50 * time.Second).In(s.loc).Format("2006-01-02 15:04:05")
+		_ = s.store.ReadDB.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM attendance_raw_record
-			WHERE tenant_id = $1 AND deleted = false AND employee_no = $2 AND factory_name = $3
-			  AND punch_time >= $4::timestamp AND punch_time <= $5::timestamp`,
-			tenantID, empNo, factoryName, wStart, wEnd).Scan(&cnt)
+			WHERE tenant_id = ? AND deleted = 0 AND employee_no = ? AND factory_name = ?
+			  AND (
+			    (punch_time >= ? AND punch_time <= ?)
+			    OR (COALESCE(raw_punch_time, punch_time) >= ? AND COALESCE(raw_punch_time, punch_time) <= ?)
+			  )`,
+			tenantID, empNo, factoryName, wStart, wEnd, rawStart, rawEnd).Scan(&cnt)
 		return cnt > 0
 	}
 	if strings.TrimSpace(cardNo) != "" {
-		_ = s.db.QueryRowContext(ctx, `
+		_ = s.store.ReadDB.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM attendance_raw_record
-			WHERE tenant_id = $1 AND deleted = false AND device_sn = $2 AND card_number = $3
-			  AND punch_time = $4::timestamp`,
-			tenantID, deviceSn, cardNo, punchTime.In(s.loc).Format("2006-01-02 15:04:05")).Scan(&cnt)
+			WHERE tenant_id = ? AND deleted = 0 AND device_sn = ? AND card_number = ?
+			  AND (punch_time = ? OR COALESCE(raw_punch_time, punch_time) = ?)`,
+			tenantID, deviceSn, cardNo,
+			punchTime.In(s.loc).Format("2006-01-02 15:04:05"),
+			rawPunchTime.In(s.loc).Format("2006-01-02 15:04:05")).Scan(&cnt)
 		return cnt > 0
 	}
 	return false
@@ -1216,17 +1250,20 @@ func (s *Service) isDuplicatePunch(ctx context.Context, tenantID int64, empNo, c
 func (s *Service) markRawProcessed(ctx context.Context, tenantID int64, startDate, endDate time.Time) {
 	startStr := startDate.In(s.loc).Format("2006-01-02 00:00:00")
 	endStr := endDate.In(s.loc).Format("2006-01-02 23:59:59")
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.store.ExecWrite(ctx, `
 		UPDATE attendance_raw_record
-		SET process_status = 1, update_time = NOW()
-		WHERE tenant_id = $1 AND deleted = false AND process_status = 0
+		SET process_status = 1, update_time = datetime('now', '+8 hours')
+		WHERE tenant_id = ? AND deleted = 0 AND process_status = 0
 		  AND employee_no IS NOT NULL AND employee_no != ''
-		  AND punch_time >= $2::timestamp AND punch_time <= $3::timestamp`,
+		  AND punch_time >= ? AND punch_time <= ?`,
 		tenantID, startStr, endStr)
 }
 
 // StartBackgroundScheduler periodically pulls Hikvision cloud punch records and recalculates attendance summaries.
 func (s *Service) StartBackgroundScheduler(ctx context.Context) {
+	// Start async Redis webhook workers and 3s recalculation debouncer immediately.
+	s.startWebhookWorkers(ctx)
+
 	// Initial catch-up 5s after startup (pulls last 3 days through today)
 	select {
 	case <-time.After(5 * time.Second):

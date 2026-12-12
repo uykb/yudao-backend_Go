@@ -12,6 +12,7 @@ type Service struct {
 	punchRepo PunchRepository
 	sumRepo   SummaryRepository
 	ruleRepo  ShiftRuleRepository
+	leaveRepo LeaveRepository
 }
 
 // NewService 创建考勤应用服务
@@ -27,6 +28,11 @@ func NewService(
 		sumRepo:   sumRepo,
 		ruleRepo:  ruleRepo,
 	}
+}
+
+// SetLeaveRepo 注入已审批请假记录仓储（用于无打卡请假日自动消旷工）
+func (s *Service) SetLeaveRepo(repo LeaveRepository) {
+	s.leaveRepo = repo
 }
 
 // Recalculate 批量执行考勤重算用例
@@ -81,6 +87,17 @@ func (s *Service) Recalculate(ctx context.Context, req RecalculateRequest) (*Rec
 		punchMap[key] = append(punchMap[key], p)
 	}
 
+	// 可选加载已审批请假记录，用于无打卡请假日自动标记为请假（StatusLeave）而非旷工
+	leaveMap := make(map[string][]LeaveRecord)
+	if s.leaveRepo != nil {
+		if leaves, lErr := s.leaveRepo.BatchGetApprovedLeavesByRange(ctx, req.TenantID, req.StartDate, req.EndDate.Add(24*time.Hour)); lErr == nil {
+			for _, lv := range leaves {
+				key := fmt.Sprintf("%s:%s", lv.FactoryName, lv.EmployeeNo)
+				leaveMap[key] = append(leaveMap[key], lv)
+			}
+		}
+	}
+
 	// 4. 执行状态机跑批计算
 	var calculatedSummaries []DailySummary
 	summaryMap := make(map[string]*DailySummary, len(employees))
@@ -105,6 +122,18 @@ func (s *Service) Recalculate(ctx context.Context, req RecalculateRequest) (*Rec
 
 			// 执行领域状态机运算 (纯内存，微秒级)
 			summary := calc.CalculateEmployeeDay(emp, cur, empPunches, prevSummary)
+			if summary.Status == StatusAbsent {
+				if empLeaves := leaveMap[key]; len(empLeaves) > 0 {
+					dayStart := time.Date(cur.Year(), cur.Month(), cur.Day(), 0, 0, 0, 0, cur.Location())
+					dayEnd := time.Date(cur.Year(), cur.Month(), cur.Day(), 23, 59, 59, 0, cur.Location())
+					for _, lv := range empLeaves {
+						if !lv.EndTime.Before(dayStart) && !lv.StartTime.After(dayEnd) {
+							summary.Status = StatusLeave
+							break
+						}
+					}
+				}
+			}
 			summaryCopy := summary
 			summaryMap[fmt.Sprintf("%s:%s", key, curDateStr)] = &summaryCopy
 			calculatedSummaries = append(calculatedSummaries, summary)

@@ -1,0 +1,19 @@
+access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+
+snapshot:
+  interval: 24h
+  retention: 168h
+
+dbs:
+  - path: /opt/yw-attendance-engine/data/yudao.db
+    meta-path: /opt/yw-attendance-engine/data/.yudao.db-litestream
+    checkpoint-interval: 1m
+    min-checkpoint-page-count: 1000
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: yw-attendance/yudao.db
+      endpoint: ${LITESTREAM_R2_ENDPOINT}
+      region: auto
+      sync-interval: 10s

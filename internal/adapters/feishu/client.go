@@ -433,3 +433,575 @@ func (c *Client) FetchOrgSnapshot(ctx context.Context) ([]DeptRecord, []UserReco
 	}
 	return depts, users, nil
 }
+
+// ApprovalInstanceDetail 飞书审批实例详情（只读查询，用于解析领班/经理代申请表单）
+type ApprovalInstanceDetail struct {
+	ApprovalCode string `json:"approval_code"`
+	ApprovalName string `json:"approval_name"`
+	InstanceCode string `json:"instance_code"`
+	Status       string `json:"status"`
+	UserID       string `json:"user_id"`
+	OpenID       string `json:"open_id"`
+	Form         string `json:"form"` // JSON 数组字符串
+}
+
+// GetApprovalInstance 查询飞书审批实例详情 (GET /open-apis/approval/v4/instances/{instanceCode})
+func (c *Client) GetApprovalInstance(ctx context.Context, instanceCode string) (*ApprovalInstanceDetail, error) {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("https://open.feishu.cn/open-apis/approval/v4/instances/%s", strings.TrimSpace(instanceCode)), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var parsed struct {
+		Code int                    `json:"code"`
+		Msg  string                 `json:"msg"`
+		Data ApprovalInstanceDetail `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode feishu approval instance failed: %w", err)
+	}
+	if parsed.Code != 0 {
+		return nil, fmt.Errorf("feishu approval instance api error [%d]: %s", parsed.Code, parsed.Msg)
+	}
+	return &parsed.Data, nil
+}
+
+// SendGroupWebhookCard 通过飞书群自定义机器人 Webhook 发送交互式 Markdown 卡片
+func SendGroupWebhookCard(ctx context.Context, webhookURL, title, markdown string) error {
+	target := strings.TrimSpace(webhookURL)
+	if target == "" {
+		return fmt.Errorf("feishu group webhook url is empty")
+	}
+	payload := map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"config": map[string]interface{}{
+				"wide_screen_mode": true,
+			},
+			"header": map[string]interface{}{
+				"title": map[string]interface{}{
+					"tag":     "plain_text",
+					"content": title,
+				},
+				"template": "orange",
+			},
+			"elements": []map[string]interface{}{
+				{
+					"tag":     "markdown",
+					"content": markdown,
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	cli := &http.Client{Timeout: 10 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var res struct {
+		Code          int    `json:"code"`
+		StatusCode    int    `json:"StatusCode"`
+		Msg           string `json:"msg"`
+		StatusMessage string `json:"StatusMessage"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if resp.StatusCode >= 300 || res.Code != 0 || res.StatusCode != 0 {
+		msg := res.Msg
+		if msg == "" {
+			msg = res.StatusMessage
+		}
+		return fmt.Errorf("feishu group webhook failed (http=%d, code=%d/%d): %s", resp.StatusCode, res.Code, res.StatusCode, msg)
+	}
+	return nil
+}
+
+// GetFunctionalRoleMembers 分页获取飞书功能角色成员 user_id 列表
+func (c *Client) GetFunctionalRoleMembers(ctx context.Context, roleID string) ([]string, error) {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var allUserIDs []string
+	pageToken := ""
+
+	for {
+		endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/contact/v3/functional_roles/%s/members?user_id_type=user_id&page_size=50", strings.TrimSpace(roleID))
+		if pageToken != "" {
+			endpoint += "&page_token=" + pageToken
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var parsed struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				Members []struct {
+					UserID string `json:"user_id"`
+				} `json:"members"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("decode role members failed: %w", err)
+		}
+		if parsed.Code != 0 {
+			return nil, fmt.Errorf("feishu role members api error [%d]: %s", parsed.Code, parsed.Msg)
+		}
+		for _, m := range parsed.Data.Members {
+			if strings.TrimSpace(m.UserID) != "" {
+				allUserIDs = append(allUserIDs, strings.TrimSpace(m.UserID))
+			}
+		}
+		if !parsed.Data.HasMore || parsed.Data.PageToken == "" {
+			break
+		}
+		pageToken = parsed.Data.PageToken
+	}
+	return allUserIDs, nil
+}
+
+// AttendanceUserStatField 飞书考勤统计单字段
+type AttendanceUserStatField struct {
+	Code  string `json:"code"`
+	Title string `json:"title"`
+	Value string `json:"value"`
+}
+
+// AttendanceUserStatData 飞书考勤统计单人数据
+type AttendanceUserStatData struct {
+	Name   string                    `json:"name"`
+	UserID string                    `json:"user_id"`
+	Datas  []AttendanceUserStatField `json:"datas"`
+}
+
+// QueryAttendanceUserStats 调用飞书 /attendance/v1/user_stats_datas/query 查询区间考勤统计
+func (c *Client) QueryAttendanceUserStats(
+	ctx context.Context,
+	userIDs []string,
+	startDate, endDate, operatorUserID string,
+) ([]AttendanceUserStatData, error) {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]interface{}{
+		"locale":             "zh",
+		"stats_type":         "month",
+		"start_date":         startDate,
+		"end_date":           endDate,
+		"user_ids":           userIDs,
+		"need_histor":        true,
+		"current_group_only": true,
+		"user_id":            strings.TrimSpace(operatorUserID),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://open.feishu.cn/open-apis/attendance/v1/user_stats_datas/query?employee_type=employee_id",
+		bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var parsed struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			UserDatas []AttendanceUserStatData `json:"user_datas"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode attendance stats failed: %w", err)
+	}
+	if parsed.Code != 0 {
+		return nil, fmt.Errorf("feishu attendance stats api error [%d]: %s", parsed.Code, parsed.Msg)
+	}
+	return parsed.Data.UserDatas, nil
+}
+
+// SendInteractiveCardToChat 通过飞书应用机器人向指定群聊发送交互式卡片 (/im/v1/messages)
+func (c *Client) SendInteractiveCardToChat(ctx context.Context, chatID, cardJSON string) error {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	payload := map[string]interface{}{
+		"receive_id": strings.TrimSpace(chatID),
+		"msg_type":   "interactive",
+		"content":    cardJSON,
+		"uuid":       fmt.Sprintf("rank-%d", time.Now().UnixNano()),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+		bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var parsed struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return fmt.Errorf("decode send message resp failed: %w", err)
+	}
+	if parsed.Code != 0 {
+		return fmt.Errorf("feishu send interactive card failed [%d]: %s", parsed.Code, parsed.Msg)
+	}
+	return nil
+}
+
+// SendRawInteractiveCardToWebhook 通过飞书群自定义机器人 Webhook URL 发送原始交互式卡片 JSON
+func SendRawInteractiveCardToWebhook(ctx context.Context, webhookURL, cardJSON string) error {
+	target := strings.TrimSpace(webhookURL)
+	if target == "" {
+		return fmt.Errorf("feishu bot webhook url is empty")
+	}
+	payload := struct {
+		MsgType string          `json:"msg_type"`
+		Card    json.RawMessage `json:"card"`
+	}{
+		MsgType: "interactive",
+		Card:    json.RawMessage(cardJSON),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	cli := &http.Client{Timeout: 10 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var res struct {
+		Code          int    `json:"code"`
+		StatusCode    int    `json:"StatusCode"`
+		Msg           string `json:"msg"`
+		StatusMessage string `json:"StatusMessage"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if resp.StatusCode >= 300 || res.Code != 0 || res.StatusCode != 0 {
+		msg := res.Msg
+		if msg == "" {
+			msg = res.StatusMessage
+		}
+		return fmt.Errorf("feishu bot webhook failed (http=%d, code=%d/%d): %s", resp.StatusCode, res.Code, res.StatusCode, msg)
+	}
+	return nil
+}
+
+// ReportRule 飞书汇报规则定义
+type ReportRule struct {
+	RuleID            string   `json:"rule_id"`
+	Name              string   `json:"name"`
+	FromUserIDs       []string `json:"from_user_ids"`
+	FromDepartmentIDs []string `json:"from_department_ids"`
+	ToChatIDs         []string `json:"to_chat_ids"`
+	IsDeleted         int      `json:"is_deleted"`
+}
+
+// QueryReportRules 查询飞书汇报规则 (GET /open-apis/report/v1/rules/query)
+func (c *Client) QueryReportRules(ctx context.Context, ruleName string) ([]ReportRule, error) {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := "https://open.feishu.cn/open-apis/report/v1/rules/query?include_deleted=0&user_id_type=user_id"
+	if rn := strings.TrimSpace(ruleName); rn != "" {
+		endpoint += "&rule_name=" + urlQueryEscape(rn)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var parsed struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Rules []ReportRule `json:"rules"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode report rules failed: %w", err)
+	}
+	if parsed.Code != 0 {
+		return nil, fmt.Errorf("feishu report rules api error [%d]: %s", parsed.Code, parsed.Msg)
+	}
+	return parsed.Data.Rules, nil
+}
+
+// ReportTaskContent 汇报表单单字段内容
+type ReportTaskContent struct {
+	FieldID    string `json:"field_id"`
+	FieldName  string `json:"field_name"`
+	FieldValue string `json:"field_value"`
+}
+
+// ReportTask 飞书汇报已提交任务明细
+type ReportTask struct {
+	TaskID         string              `json:"task_id"`
+	RuleID         string              `json:"rule_id"`
+	RuleName       string              `json:"rule_name"`
+	FromUserID     string              `json:"from_user_id"`
+	FromUserName   string              `json:"from_user_name"`
+	DepartmentName string              `json:"department_name"`
+	CommitTime     int64               `json:"commit_time"`
+	Contents       []ReportTaskContent `json:"contents"`
+}
+
+// QueryReportTasks 分页查询飞书汇报已提交任务 (POST /open-apis/report/v1/tasks/query)
+func (c *Client) QueryReportTasks(ctx context.Context, ruleID string, commitStartUnix, commitEndUnix int64) ([]ReportTask, error) {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var allTasks []ReportTask
+	pageToken := ""
+
+	for page := 0; page < 50; page++ {
+		payload := map[string]interface{}{
+			"commit_start_time": commitStartUnix,
+			"commit_end_time":   commitEndUnix,
+			"page_token":        pageToken,
+			"page_size":         20,
+		}
+		if rid := strings.TrimSpace(ruleID); rid != "" {
+			payload["rule_id"] = rid
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			"https://open.feishu.cn/open-apis/report/v1/tasks/query?user_id_type=user_id",
+			bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var parsed struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				Items     []ReportTask `json:"items"`
+				HasMore   bool         `json:"has_more"`
+				PageToken string       `json:"page_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("decode report tasks failed: %w", err)
+		}
+		if parsed.Code != 0 {
+			return nil, fmt.Errorf("feishu report tasks api error [%d]: %s", parsed.Code, parsed.Msg)
+		}
+		allTasks = append(allTasks, parsed.Data.Items...)
+		if !parsed.Data.HasMore || parsed.Data.PageToken == "" {
+			break
+		}
+		pageToken = parsed.Data.PageToken
+	}
+	return allTasks, nil
+}
+
+// SimpleUser 简化飞书用户（用于汇报应交人员展开）
+type SimpleUser struct {
+	UserID string
+	Name   string
+}
+
+// GetDepartmentUsers 查询指定部门下的成员 (user_id + name)
+func (c *Client) GetDepartmentUsers(ctx context.Context, deptID string) ([]SimpleUser, error) {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deptIDType := "department_id"
+	if strings.HasPrefix(strings.TrimSpace(deptID), "od-") {
+		deptIDType = "open_department_id"
+	}
+	var users []SimpleUser
+	pageToken := ""
+	for {
+		endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/contact/v3/users/find_by_department?department_id=%s&department_id_type=%s&user_id_type=user_id&page_size=50",
+			urlQueryEscape(strings.TrimSpace(deptID)), deptIDType)
+		if pageToken != "" {
+			endpoint += "&page_token=" + pageToken
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var parsed struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				Items []struct {
+					UserID string `json:"user_id"`
+					Name   string `json:"name"`
+				} `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, err
+		}
+		if parsed.Code != 0 {
+			return nil, fmt.Errorf("feishu dept users api error [%d]: %s", parsed.Code, parsed.Msg)
+		}
+		for _, u := range parsed.Data.Items {
+			if u.UserID != "" {
+				users = append(users, SimpleUser{UserID: u.UserID, Name: u.Name})
+			}
+		}
+		if !parsed.Data.HasMore || parsed.Data.PageToken == "" {
+			break
+		}
+		pageToken = parsed.Data.PageToken
+	}
+	return users, nil
+}
+
+// GetUserNameByID 通过 user_id 查询姓名
+func (c *Client) GetUserNameByID(ctx context.Context, userID string) string {
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return userID
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("https://open.feishu.cn/open-apis/contact/v3/users/%s?user_id_type=user_id", urlQueryEscape(strings.TrimSpace(userID))), nil)
+	if err != nil {
+		return userID
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return userID
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var parsed struct {
+		Code int `json:"code"`
+		Data struct {
+			User struct {
+				Name string `json:"name"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &parsed) == nil && parsed.Code == 0 && strings.TrimSpace(parsed.Data.User.Name) != "" {
+		return strings.TrimSpace(parsed.Data.User.Name)
+	}
+	return userID
+}
+
+func urlQueryEscape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}

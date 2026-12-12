@@ -1,0 +1,19 @@
+[Unit]
+Description=Yaowei Unified Attendance Engine (Go + SQLite WAL)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yw-attendance-engine
+EnvironmentFile=-/opt/yw-attendance-engine/.env
+ExecStart=/opt/yw-attendance-engine/yw-attendance-engine
+Restart=always
+RestartSec=3
+TimeoutStopSec=25
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

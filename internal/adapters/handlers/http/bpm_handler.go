@@ -7,15 +7,17 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"yw-attendance-engine/internal/adapters/db"
 )
 
-// BPMHandler 工作流程与审批中心处理器 (基于 PG bpm_task/bpm_process_instance 持久化与 Temporal 编排对接)
+// BPMHandler 工作流程与审批中心处理器 (基于 SQLite bpm_task/bpm_process_instance 持久化)
 type BPMHandler struct {
-	db *sql.DB
+	store *db.Store
 }
 
-func NewBPMHandler(db *sql.DB) *BPMHandler {
-	return &BPMHandler{db: db}
+func NewBPMHandler(store *db.Store) *BPMHandler {
+	return &BPMHandler{store: store}
 }
 
 func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
@@ -132,12 +134,12 @@ func (h *BPMHandler) GetTaskTodoPage(c *gin.Context) {
 		tenantID = 1
 	}
 
-	rows, err := h.db.QueryContext(c.Request.Context(), `
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
 		SELECT id, process_instance_id, process_instance_name, name,
-		       assignee_user_id, assignee_user_name, status, reason,
-		       TO_CHAR(create_time, 'YYYY-MM-DD HH24:MI:SS')
+		       assignee_user_id, COALESCE(assignee_user_name, ''), status, COALESCE(reason, ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', create_time), '')
 		FROM bpm_task
-		WHERE tenant_id = $1 AND status = 0
+		WHERE tenant_id = ? AND status = 0
 		ORDER BY id DESC;
 	`, tenantID)
 
@@ -183,13 +185,13 @@ func (h *BPMHandler) GetTaskDonePage(c *gin.Context) {
 		tenantID = 1
 	}
 
-	rows, err := h.db.QueryContext(c.Request.Context(), `
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
 		SELECT id, process_instance_id, process_instance_name, name,
-		       assignee_user_id, assignee_user_name, status, reason,
-		       TO_CHAR(create_time, 'YYYY-MM-DD HH24:MI:SS'),
-		       TO_CHAR(COALESCE(end_time, create_time), 'YYYY-MM-DD HH24:MI:SS')
+		       assignee_user_id, COALESCE(assignee_user_name, ''), status, COALESCE(reason, ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', create_time), ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', COALESCE(end_time, create_time)), '')
 		FROM bpm_task
-		WHERE tenant_id = $1 AND status IN (2, 3, 4)
+		WHERE tenant_id = ? AND status IN (2, 3, 4)
 		ORDER BY id DESC;
 	`, tenantID)
 
@@ -236,12 +238,12 @@ func (h *BPMHandler) GetTaskManagerPage(c *gin.Context) {
 		tenantID = 1
 	}
 
-	rows, err := h.db.QueryContext(c.Request.Context(), `
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
 		SELECT id, process_instance_id, process_instance_name, name,
-		       assignee_user_id, assignee_user_name, status, reason,
-		       TO_CHAR(create_time, 'YYYY-MM-DD HH24:MI:SS')
+		       assignee_user_id, COALESCE(assignee_user_name, ''), status, COALESCE(reason, ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', create_time), '')
 		FROM bpm_task
-		WHERE tenant_id = $1
+		WHERE tenant_id = ?
 		ORDER BY id DESC;
 	`, tenantID)
 
@@ -291,9 +293,9 @@ func (h *BPMHandler) GetTaskDetail(c *gin.Context) {
 		taskName string
 		status   int
 	)
-	_ = h.db.QueryRowContext(c.Request.Context(), `
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT process_instance_id, process_instance_name, name, status
-		FROM bpm_task WHERE id = $1;
+		FROM bpm_task WHERE id = ?;
 	`, id).Scan(&procID, &procName, &taskName, &status)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -315,14 +317,14 @@ func (h *BPMHandler) GetMyProcessInstancePage(c *gin.Context) {
 		tenantID = 1
 	}
 
-	rows, err := h.db.QueryContext(c.Request.Context(), `
-		SELECT id, name, category, status, result,
-		       start_user_id, start_user_name,
-		       TO_CHAR(start_time, 'YYYY-MM-DD HH24:MI:SS'),
-		       TO_CHAR(COALESCE(end_time, start_time), 'YYYY-MM-DD HH24:MI:SS'),
-		       business_key
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
+		SELECT id, name, COALESCE(category, ''), status, result,
+		       start_user_id, COALESCE(start_user_name, ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', start_time), ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', COALESCE(end_time, start_time)), ''),
+		       COALESCE(business_key, '')
 		FROM bpm_process_instance
-		WHERE tenant_id = $1
+		WHERE tenant_id = ?
 		ORDER BY id DESC;
 	`, tenantID)
 
@@ -375,9 +377,9 @@ func (h *BPMHandler) GetProcessInstanceDetail(c *gin.Context) {
 		startTime   string
 		businessKey string
 	)
-	_ = h.db.QueryRowContext(c.Request.Context(), `
-		SELECT name, status, result, start_user_name, TO_CHAR(start_time, 'YYYY-MM-DD HH24:MI:SS'), business_key
-		FROM bpm_process_instance WHERE id = $1;
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT name, status, result, COALESCE(start_user_name, ''), COALESCE(strftime('%Y-%m-%d %H:%M:%S', start_time), ''), COALESCE(business_key, '')
+		FROM bpm_process_instance WHERE id = ?;
 	`, id).Scan(&name, &status, &result, &startUser, &startTime, &businessKey)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -414,26 +416,34 @@ func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
 	}
 
 	var procID int64
-	err := h.db.QueryRowContext(c.Request.Context(), `
-		INSERT INTO bpm_process_instance (
-			tenant_id, name, process_definition_id, category, status, result,
-			start_user_id, start_user_name, business_key
-		) VALUES ($1, $2, $3, 'crm', 1, 1, 1, '管理员(涂贞强)', $4)
-		RETURNING id;
-	`, tenantID, procName, req.ProcessDefinitionId, "YW-BPM-"+strconv.FormatInt(time.Now().Unix(), 10)).Scan(&procID)
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(c.Request.Context(), `
+			INSERT INTO bpm_process_instance (
+				tenant_id, name, process_definition_id, category, status, result,
+				start_user_id, start_user_name, business_key
+			) VALUES (?, ?, ?, 'production', 1, 1, 1, '管理员(涂贞强)', ?);
+		`, tenantID, procName, req.ProcessDefinitionId, "YW-BPM-"+strconv.FormatInt(db.NowShanghai().Unix(), 10))
+		if err != nil {
+			return err
+		}
+		procID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		// 同步生成第一节点待审批任务
+		_, err = tx.ExecContext(c.Request.Context(), `
+			INSERT INTO bpm_task (
+				tenant_id, process_instance_id, process_instance_name, name,
+				assignee_user_id, assignee_user_name, status
+			) VALUES (?, ?, ?, '部门负责人审批', 1, '管理员(涂贞强)', 0);
+		`, tenantID, procID, procName)
+		return err
+	})
 
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "创建流程实例失败: " + err.Error(), "data": nil})
 		return
 	}
-
-	// 同步生成第一节点待审批任务
-	_, _ = h.db.ExecContext(c.Request.Context(), `
-		INSERT INTO bpm_task (
-			tenant_id, process_instance_id, process_instance_name, name,
-			assignee_user_id, assignee_user_name, status
-		) VALUES ($1, $2, $3, '部门负责人审批', 1, '管理员(涂贞强)', 0);
-	`, tenantID, procID, procName)
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": strconv.FormatInt(procID, 10), "msg": "success"})
 }
@@ -450,23 +460,26 @@ func (h *BPMHandler) ApproveTask(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&req)
 
-	var procID int64
-	_ = h.db.QueryRowContext(c.Request.Context(), `
-		UPDATE bpm_task
-		SET status = 2, reason = $2, end_time = CURRENT_TIMESTAMP
-		WHERE id = $1 AND tenant_id = $3
-		RETURNING process_instance_id;
-	`, req.ID, req.Reason, tenantID).Scan(&procID)
+	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		var procID int64
+		_ = tx.QueryRowContext(c.Request.Context(), `
+			UPDATE bpm_task
+			SET status = 2, reason = ?, end_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ?
+			RETURNING process_instance_id;
+		`, req.Reason, req.ID, tenantID).Scan(&procID)
 
-	if procID > 0 {
-		_, _ = h.db.ExecContext(c.Request.Context(), `
-			UPDATE bpm_process_instance
-			SET status = 2, result = 2, end_time = CURRENT_TIMESTAMP
-			WHERE id = $1 AND tenant_id = $2;
-		`, procID, tenantID)
-	}
+		if procID > 0 {
+			_, _ = tx.ExecContext(c.Request.Context(), `
+				UPDATE bpm_process_instance
+				SET status = 2, result = 2, end_time = datetime('now', '+8 hours')
+				WHERE id = ? AND tenant_id = ?;
+			`, procID, tenantID)
+		}
+		return nil
+	})
 
-	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已通过 (已同步通知 Temporal 状态机)"})
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已通过"})
 }
 
 func (h *BPMHandler) RejectTask(c *gin.Context) {
@@ -481,21 +494,24 @@ func (h *BPMHandler) RejectTask(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&req)
 
-	var procID int64
-	_ = h.db.QueryRowContext(c.Request.Context(), `
-		UPDATE bpm_task
-		SET status = 3, reason = $2, end_time = CURRENT_TIMESTAMP
-		WHERE id = $1 AND tenant_id = $3
-		RETURNING process_instance_id;
-	`, req.ID, req.Reason, tenantID).Scan(&procID)
+	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		var procID int64
+		_ = tx.QueryRowContext(c.Request.Context(), `
+			UPDATE bpm_task
+			SET status = 3, reason = ?, end_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ?
+			RETURNING process_instance_id;
+		`, req.Reason, req.ID, tenantID).Scan(&procID)
 
-	if procID > 0 {
-		_, _ = h.db.ExecContext(c.Request.Context(), `
-			UPDATE bpm_process_instance
-			SET status = 3, result = 3, end_time = CURRENT_TIMESTAMP
-			WHERE id = $1 AND tenant_id = $2;
-		`, procID, tenantID)
-	}
+		if procID > 0 {
+			_, _ = tx.ExecContext(c.Request.Context(), `
+				UPDATE bpm_process_instance
+				SET status = 3, result = 3, end_time = datetime('now', '+8 hours')
+				WHERE id = ? AND tenant_id = ?;
+			`, procID, tenantID)
+		}
+		return nil
+	})
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已退回"})
 }

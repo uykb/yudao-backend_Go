@@ -6,17 +6,19 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/domain/attendance"
 )
 
 // Handler HTTP 路由处理器
 type Handler struct {
 	useCase attendance.UseCase
+	store   *db.Store
 }
 
 // NewHandler 创建 HTTP 处理器
-func NewHandler(useCase attendance.UseCase) *Handler {
-	return &Handler{useCase: useCase}
+func NewHandler(useCase attendance.UseCase, store *db.Store) *Handler {
+	return &Handler{useCase: useCase, store: store}
 }
 
 // RegisterRoutes 注册路由组
@@ -37,10 +39,10 @@ func (h *Handler) HealthCheck(c *gin.Context) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"code":    200,
-		"msg":     "Yaowei Attendance Engine (Go DDD Hexagonal) is healthy",
-		"version": "1.0.0-phase1",
+		"msg":     "Yaowei Attendance Engine (Go + SQLite WAL) is healthy",
+		"version": "2.0.0-sqlite-wal",
 		"memory_stats": gin.H{
 			"alloc_mb":       float64(m.Alloc) / 1024 / 1024,
 			"total_alloc_mb": float64(m.TotalAlloc) / 1024 / 1024,
@@ -49,7 +51,15 @@ func (h *Handler) HealthCheck(c *gin.Context) {
 			"goroutines":     runtime.NumGoroutine(),
 		},
 		"timestamp": time.Now().Format(time.RFC3339),
-	})
+	}
+	if h.store != nil {
+		resp["db_stats"] = h.store.Stats()
+		if pragmas, err := h.store.Pragmas(c.Request.Context()); err == nil {
+			resp["pragmas"] = pragmas
+		}
+	}
+
+	c.JSON(http.StatusOK, resp)
 }
 
 // RecalculateRequestVO 考勤重算请求模型

@@ -3,7 +3,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"database/sql"
+	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -13,19 +14,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/acme/autocert"
-	gormPG "gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	gormLogger "gorm.io/gorm/logger"
 
 	"yw-attendance-engine/configs"
+	"yw-attendance-engine/internal/adapters/db"
 	httpAdapter "yw-attendance-engine/internal/adapters/handlers/http"
 	"yw-attendance-engine/internal/adapters/hikvision"
 	"yw-attendance-engine/internal/adapters/repositories"
 	"yw-attendance-engine/internal/domain/attendance"
-	crmDomain "yw-attendance-engine/internal/domain/crm"
 )
 
 func main() {
@@ -33,77 +29,82 @@ func main() {
 
 	log.Printf("[INFO] Initializing Yaowei Unified Core Engine (Go DDD Hexagonal) [DB=%s]...", cfg.DBDriver)
 
-	// 1. 初始化数据库连接池 (低内存调优: 严格控制最大连接数与空闲连接)
-	if cfg.DBDriver != "postgres" {
-		log.Fatalf("[FATAL] Unsupported DB_DRIVER %q: production build only bundles PostgreSQL driver", cfg.DBDriver)
+	// 1. 初始化嵌入式 SQLite (WAL 双连接池 + 异步 Litestream 托管检查点)
+	if cfg.DBDriver != "" && cfg.DBDriver != "sqlite" {
+		log.Fatalf("[FATAL] Unsupported DB_DRIVER %q: production build only bundles SQLite (WAL) driver", cfg.DBDriver)
 	}
 
-	db, err := sql.Open("pgx", cfg.DBDSN)
+	store, err := db.OpenSQLite(cfg.DBDSN, cfg.DBReadMaxConns, cfg.SQLiteMmapSize, cfg.SQLiteCacheSize)
 	if err != nil {
-		log.Fatalf("[FATAL] Failed to open database (%s): %v", cfg.DBDriver, err)
-	}
-	defer db.Close()
-
-	db.SetMaxOpenConns(5)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxIdleTime(2 * time.Minute)
-	db.SetConnMaxLifetime(10 * time.Minute)
-
-	if err := db.Ping(); err != nil {
-		log.Printf("[WARN] Initial database ping failed: %v", err)
-	} else {
-		log.Printf("[INFO] Successfully connected to %s database pool.", cfg.DBDriver)
+		log.Fatalf("[FATAL] Failed to open SQLite database (%s): %v", cfg.DBDSN, err)
 	}
 
-	// 2. 初始化 Redis 会话缓存连接
-	redisAddr := os.Getenv("REDIS_ADDR")
-	if redisAddr == "" {
-		redisAddr = "127.0.0.1:6379"
+	initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := store.ApplyMigrations(initCtx); err != nil {
+		initCancel()
+		_ = store.Close()
+		log.Fatalf("[FATAL] Failed to apply embedded SQLite migrations: %v", err)
 	}
-	rdb := redis.NewClient(&redis.Options{
-		Addr:            redisAddr,
-		PoolTimeout:     4 * time.Second,
-		ConnMaxIdleTime: 3 * time.Minute,
-		ReadTimeout:     3 * time.Second,
-		WriteTimeout:    3 * time.Second,
-	})
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		log.Printf("[WARN] Redis connection check failed (%s): %v", redisAddr, err)
-	} else {
-		log.Printf("[INFO] Successfully connected to Redis (%s).", redisAddr)
-	}
+	initCancel()
+	log.Printf("[INFO] SQLite (WAL) dual-pool opened cleanly (db=%s, readConns=%d).", store.DBPath, cfg.DBReadMaxConns)
+
+	// 2. 初始化进程内 HotCache (L1 并发内存 + L2 SQLite kv_cache 持久化, 彻底告别 Redis)
+	hotCache := db.NewHotCache(store)
 
 	// 3. 组装六边形依赖关系 (DDD 依赖倒置：Adapter -> Port -> Domain)
-	pgRepo := repositories.NewPGAttendanceRepo(db)
-	service := attendance.NewService(pgRepo, pgRepo, pgRepo, pgRepo)
-	gormDB, err := gorm.Open(gormPG.New(gormPG.Config{Conn: db}), &gorm.Config{
-		Logger: gormLogger.Default.LogMode(gormLogger.Silent),
-	})
-	if err != nil {
-		log.Fatalf("[FATAL] Failed to initialize GORM (%s): %v", cfg.DBDriver, err)
-	}
+	attRepo := repositories.NewSQLiteAttendanceRepo(store)
+	service := attendance.NewService(attRepo, attRepo, attRepo, attRepo)
+	service.SetLeaveRepo(attRepo)
 
 	// 考勤核心 & 海康云端对接服务 + UI + Excel 导出处理器
-	hikService := hikvision.NewService(db, rdb, service)
-	handler := httpAdapter.NewHandler(service)
-	attUIHandler := httpAdapter.NewAttendanceUIHandler(db, service, hikService)
+	hikService := hikvision.NewService(store, hotCache, service)
+	handler := httpAdapter.NewHandler(service, store)
+	attUIHandler := httpAdapter.NewAttendanceUIHandler(store, service, hikService)
 
-	// CRM 客户 & 合同处理器
-	customerRepo := repositories.NewGORMCustomerRepo(gormDB)
-	contractRepo := repositories.NewGORMContractRepo(gormDB)
-	crmService := crmDomain.NewService(customerRepo, contractRepo)
-	wfManager := httpAdapter.NewWorkflowManager(nil)
-	feishuHandler := httpAdapter.NewFeishuWebhookHandler(wfManager)
-	crmHandler := httpAdapter.NewCRMHandler(crmService, wfManager, db)
+	// 飞书开放平台审批事件 Webhook 处理器
+	feishuHandler := httpAdapter.NewFeishuWebhookHandler()
+	feishuHandler.SetAttendanceApprovalHook(attUIHandler.HandleAttendanceFeishuApproval)
 
 	// 系统鉴权、菜单树、字典处理器
-	sysRepo := repositories.NewPGSystemRepo(db)
-	sysHandler := httpAdapter.NewSystemHandler(sysRepo, rdb)
+	sysRepo := repositories.NewSQLiteSystemRepo(store)
+	sysHandler := httpAdapter.NewSystemHandler(sysRepo, hotCache)
 
 	// WebSocket 握手保活、BPM 流程网关、基础设施配置处理器
 	wsHandler := httpAdapter.NewWebSocketHandler()
-	bpmHandler := httpAdapter.NewBPMHandler(db)
-	infraHandler := httpAdapter.NewInfraHandler(rdb, db)
+	bpmHandler := httpAdapter.NewBPMHandler(store)
+	infraHandler := httpAdapter.NewInfraHandler(hotCache, store)
+
+	// 注册框架原生定时任务处理器（可在「基础设施 -> 定时任务」中可视化管理、启停、修改 Cron 及一键执行）
+	infraHandler.RegisterJobHandler("feishuWeeklyRankJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		return attUIHandler.RunWeeklyRankingPushWithParam(ctx, tenantID, param)
+	})
+	infraHandler.RegisterJobHandler("feishuSalesReportDailySummaryJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		return attUIHandler.RunSalesReportDailySummary(ctx, tenantID, param)
+	})
+	infraHandler.RegisterJobHandler("feishuSalesReportMissingJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		return attUIHandler.RunSalesReportMissingNotify(ctx, tenantID, param)
+	})
+	infraHandler.RegisterJobHandler("attendanceDailyAnomalyNotifyJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		var p struct {
+			FactoryName string `json:"factoryName"`
+			WebhookURL  string `json:"webhookUrl"`
+		}
+		_ = json.Unmarshal([]byte(param), &p)
+		factory := strings.TrimSpace(p.FactoryName)
+		if factory == "" {
+			factory = "新和厂区"
+		}
+		loc, _ := time.LoadLocation("Asia/Shanghai")
+		if loc == nil {
+			loc = time.FixedZone("CST", 8*3600)
+		}
+		yesterday := time.Now().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
+		cnt, err := attUIHandler.SendAnomalySummaryWithWebhook(ctx, tenantID, factory, yesterday, p.WebhookURL)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已推送[%s %s]异常汇总（异常 %d 人）", factory, yesterday, cnt), nil
+	})
 
 	// 4. 配置 Gin 路由引擎
 	gin.SetMode(gin.ReleaseMode)
@@ -116,32 +117,12 @@ func main() {
 	handler.RegisterRoutes(router)
 	attUIHandler.RegisterRoutes(router)
 	feishuHandler.RegisterRoutes(router)
-	crmHandler.RegisterRoutes(router)
 	sysHandler.RegisterRoutes(router)
 	wsHandler.RegisterRoutes(router)
 	bpmHandler.RegisterRoutes(router)
 	infraHandler.RegisterRoutes(router)
 
-	// 4.1 原生接管 CAD 静态模型缓存目录与移动端 /m 301 重定向 (替代 Caddy)
-	cadCacheDir := os.Getenv("CAD_CACHE_DIR")
-	if cadCacheDir == "" {
-		cadCacheDir = "/opt/yudao/script/cad_cache"
-	}
-	cadFileServer := http.StripPrefix("/cad-models", http.FileServer(http.Dir(cadCacheDir)))
-	cadHandler := func(c *gin.Context) {
-		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
-			c.AbortWithStatus(http.StatusMethodNotAllowed)
-			return
-		}
-		c.Writer.Header().Del("Access-Control-Allow-Credentials")
-		c.Header("Access-Control-Allow-Origin", "*")
-		c.Header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-		c.Header("Cache-Control", "public, max-age=86400")
-		cadFileServer.ServeHTTP(c.Writer, c.Request)
-	}
-	router.GET("/cad-models/*filepath", cadHandler)
-	router.HEAD("/cad-models/*filepath", cadHandler)
-
+	// 4.1 移动端 /m 301 重定向 (替代 Caddy)
 	redirectMobile := func(c *gin.Context) {
 		c.Redirect(http.StatusMovedPermanently, "https://m.uykb.eu.org/")
 	}
@@ -159,7 +140,11 @@ func main() {
 	// 5. 启动后台海康云端补偿拉取与定时考勤核算任务 + HTTP/HTTPS 服务
 	schedulerCtx, schedulerCancel := context.WithCancel(context.Background())
 	defer schedulerCancel()
+	go hotCache.StartSweeper(schedulerCtx)
 	go hikService.StartBackgroundScheduler(schedulerCtx)
+	go attUIHandler.StartFeishuDailyNotifier(schedulerCtx, hotCache)
+	go attUIHandler.StartWeeklyRankScheduler(schedulerCtx, hotCache)
+	go infraHandler.StartInfraJobScheduler(schedulerCtx)
 
 	go func() {
 		log.Printf("[INFO] Yaowei Unified Core Engine listening on HTTP port %s (DB: %s)", cfg.Port, cfg.DBDriver)
@@ -235,7 +220,7 @@ func main() {
 		}()
 	}
 
-	// 6. 优雅退出 (Graceful Shutdown)
+	// 6. 优雅退出 (Graceful Shutdown: HTTP 停止接收 -> Drain 排空 8192 Webhook 队列与防抖器 -> 关闭双连接池)
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
@@ -248,6 +233,14 @@ func main() {
 		if err := s.Shutdown(ctx); err != nil {
 			log.Printf("[ERROR] Server (%s) forced to shutdown: %v", s.Addr, err)
 		}
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	hikService.Shutdown(drainCtx)
+	drainCancel()
+
+	if err := store.Close(); err != nil {
+		log.Printf("[WARN] SQLite store close warning: %v", err)
 	}
 	log.Println("[INFO] Unified Core Engine stopped cleanly.")
 }

@@ -65,14 +65,16 @@ type ShiftRule struct {
 
 // RawPunch 海康原始打卡记录 (严格匹配 attendance_raw_record 表结构)
 type RawPunch struct {
-	ID           int64     `json:"id"`
-	TenantID     int64     `json:"tenant_id"`
-	EmployeeNo   string    `json:"employee_no"`
-	EmployeeName string    `json:"employee_name"`
-	FactoryName  string    `json:"factory_name"`
-	CardNumber   string    `json:"card_number"`
-	PunchTime    time.Time `json:"punch_time"`
-	DeviceSN     string    `json:"device_sn"`
+	ID                       int64      `json:"id"`
+	TenantID                 int64      `json:"tenant_id"`
+	EmployeeNo               string     `json:"employee_no"`
+	EmployeeName             string     `json:"employee_name"`
+	FactoryName              string     `json:"factory_name"`
+	CardNumber               string     `json:"card_number"`
+	PunchTime                time.Time  `json:"punch_time"`
+	RawPunchTime             *time.Time `json:"raw_punch_time,omitempty"`
+	CalibrationOffsetSeconds int        `json:"calibration_offset_seconds"`
+	DeviceSN                 string     `json:"device_sn"`
 }
 
 // DailySummary 日考勤核算结果 (严格匹配 attendance_daily_summary 表结构)
@@ -95,4 +97,13 @@ type DailySummary struct {
 	LateMinutes      int        `json:"late_minutes"`
 	EarlyMinutes     int        `json:"early_minutes"`
 	IsManualModified bool       `json:"is_manual_modified"`
+}
+
+// LeaveRecord 已审批通过的考勤请假记录
+type LeaveRecord struct {
+	EmployeeNo  string    `json:"employee_no"`
+	FactoryName string    `json:"factory_name"`
+	StartTime   time.Time `json:"start_time"`
+	EndTime     time.Time `json:"end_time"`
+	LeaveHours  float64   `json:"leave_hours"`
 }

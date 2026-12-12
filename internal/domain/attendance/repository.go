@@ -50,3 +50,8 @@ type SummaryRepository interface {
 type ShiftRuleRepository interface {
 	GetRules(ctx context.Context, tenantID int64) (dayRule ShiftRule, nightRule ShiftRule, err error)
 }
+
+// LeaveRepository 已审批请假记录仓储端口
+type LeaveRepository interface {
+	BatchGetApprovedLeavesByRange(ctx context.Context, tenantID int64, start, end time.Time) ([]LeaveRecord, error)
+}

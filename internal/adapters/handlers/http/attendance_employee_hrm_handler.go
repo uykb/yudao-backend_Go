@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/domain/attendance"
 )
 
@@ -32,48 +32,42 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	card := strings.TrimSpace(c.Query("cardNumber"))
 	statusStr := strings.TrimSpace(c.Query("status"))
 
-	where := "WHERE tenant_id = $1 AND deleted = false"
+	where := "WHERE tenant_id = ? AND deleted = 0"
 	args := []interface{}{tenantID}
-	argIdx := 2
 
 	if empNo != "" {
-		where += fmt.Sprintf(" AND (employee_no = $%d OR employee_no = 'a' || $%d OR employee_no = 'x' || $%d)", argIdx, argIdx, argIdx)
-		args = append(args, empNo)
-		argIdx++
+		where += " AND (employee_no = ? OR employee_no = 'a' || ? OR employee_no = 'x' || ?)"
+		args = append(args, empNo, empNo, empNo)
 	}
 	if name != "" {
-		where += fmt.Sprintf(" AND name LIKE $%d", argIdx)
+		where += " AND name LIKE ?"
 		args = append(args, "%"+name+"%")
-		argIdx++
 	}
 	if factory != "" {
 		if strings.Contains(factory, "鳌头") {
-			where += fmt.Sprintf(" AND factory_name LIKE $%d", argIdx)
+			where += " AND factory_name LIKE ?"
 			args = append(args, "%鳌头%")
 		} else if strings.Contains(factory, "新和") {
-			where += fmt.Sprintf(" AND factory_name LIKE $%d", argIdx)
+			where += " AND factory_name LIKE ?"
 			args = append(args, "%新和%")
 		} else {
-			where += fmt.Sprintf(" AND factory_name = $%d", argIdx)
+			where += " AND factory_name = ?"
 			args = append(args, factory)
 		}
-		argIdx++
 	}
 	if card != "" {
-		where += fmt.Sprintf(" AND card_number LIKE $%d", argIdx)
+		where += " AND card_number LIKE ?"
 		args = append(args, "%"+card+"%")
-		argIdx++
 	}
 	if statusStr != "" {
 		if st, err := strconv.Atoi(statusStr); err == nil {
-			where += fmt.Sprintf(" AND status = $%d", argIdx)
+			where += " AND status = ?"
 			args = append(args, st)
-			argIdx++
 		}
 	}
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_employee "+where, args...).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_employee "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
 		SELECT id, employee_no, name, factory_name, COALESCE(dept_id,0), COALESCE(dept_name,''),
@@ -82,10 +76,10 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 		       COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
 		FROM attendance_employee %s
 		ORDER BY id DESC
-		LIMIT $%d OFFSET $%d`, where, argIdx, argIdx+1)
+		LIMIT ? OFFSET ?`, where)
 	args = append(args, pageSize, offset)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, args...)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -97,7 +91,7 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 		var id, deptID int64
 		var eNo, empName, fName, dName, cardNo, faceID, faceURL, personNo, syncErr, mobile, idCard, remark string
 		var syncStatus, gender, status int
-		var entry sql.NullTime
+		var entry db.NullLocalTime
 		if err := rows.Scan(&id, &eNo, &empName, &fName, &deptID, &dName, &cardNo, &faceID, &faceURL,
 			&personNo, &syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark); err == nil {
 			item := gin.H{
@@ -133,9 +127,9 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 
 func (h *AttendanceUIHandler) ListActiveEmployees(c *gin.Context) {
 	tenantID := getTenantID(c)
-	rows, err := h.db.QueryContext(c.Request.Context(), `
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
 		SELECT id, employee_no, name, factory_name, COALESCE(dept_name,'') FROM attendance_employee
-		WHERE tenant_id = $1 AND deleted = false AND status = 0 ORDER BY employee_no ASC`, tenantID)
+		WHERE tenant_id = ? AND deleted = 0 AND status = 0 ORDER BY employee_no ASC`, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -161,13 +155,13 @@ func (h *AttendanceUIHandler) GetEmployee(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
 	var eNo, name, fName, dName, card, faceID, faceURL, personNo, syncErr, mobile, idCard, remark string
 	var syncStatus, gender, status int
-	var entry sql.NullTime
-	err := h.db.QueryRowContext(c.Request.Context(), `
+	var entry db.NullLocalTime
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT employee_no, name, factory_name, COALESCE(dept_name,''), COALESCE(card_number,''),
 		       COALESCE(face_id,''), COALESCE(face_url,''), COALESCE(hik_person_no,''),
 		       COALESCE(sync_status,0), COALESCE(sync_error,''), COALESCE(gender,1),
 		       COALESCE(mobile,''), COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
-		FROM attendance_employee WHERE id = $1 AND deleted = false`, id).Scan(
+		FROM attendance_employee WHERE id = ? AND deleted = 0`, id).Scan(
 		&eNo, &name, &fName, &dName, &card, &faceID, &faceURL, &personNo,
 		&syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark)
 	if err != nil {
@@ -213,9 +207,9 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 	formattedEmpNo := attendance.FormatFactoryEmployeeNo(req.EmployeeNo, req.FactoryName)
 	if formattedEmpNo != "" {
 		var dupCnt int
-		_ = h.db.QueryRowContext(c.Request.Context(), `
+		_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 			SELECT COUNT(*) FROM attendance_employee
-			WHERE tenant_id = $1 AND deleted = false AND employee_no = $2`,
+			WHERE tenant_id = ? AND deleted = 0 AND employee_no = ?`,
 			tenantID, formattedEmpNo).Scan(&dupCnt)
 		if dupCnt > 0 {
 			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": fmt.Sprintf("工号 %s 已存在，请勿重复创建", formattedEmpNo), "data": nil})
@@ -231,16 +225,15 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 		entryVal = strings.TrimSpace(req.EntryDate)
 	}
 
-	var newID int64
-	err := h.db.QueryRowContext(c.Request.Context(), `
+	newID, err := h.store.WriteQueryRowInt64(c.Request.Context(), `
 		INSERT INTO attendance_employee
 		(tenant_id, employee_no, name, factory_name, dept_name, card_number, face_id, face_url,
 		 gender, mobile, id_card, status, entry_date, remark, deleted)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::date,$14,false)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
 		RETURNING id`,
 		tenantID, formattedEmpNo, strings.TrimSpace(req.Name), req.FactoryName,
 		req.DeptName, req.CardNumber, req.FaceID, req.FaceURL, req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, req.Remark,
-	).Scan(&newID)
+	)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -276,8 +269,8 @@ func (h *AttendanceUIHandler) UpdateEmployee(c *gin.Context) {
 		req.FactoryName = "新和厂区"
 	}
 	var currentEmpNo string
-	_ = h.db.QueryRowContext(c.Request.Context(), `
-		SELECT employee_no FROM attendance_employee WHERE id = $1 AND tenant_id = $2 AND deleted = false`,
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT employee_no FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`,
 		req.ID, tenantID).Scan(&currentEmpNo)
 	rawNo := strings.TrimSpace(req.EmployeeNo)
 	if rawNo == "" {
@@ -288,11 +281,11 @@ func (h *AttendanceUIHandler) UpdateEmployee(c *gin.Context) {
 	if strings.TrimSpace(req.EntryDate) != "" {
 		entryVal = strings.TrimSpace(req.EntryDate)
 	}
-	_, err := h.db.ExecContext(c.Request.Context(), `
+	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_employee
-		SET employee_no=$1, name=$2, factory_name=$3, dept_name=$4, card_number=$5, face_id=$6, face_url=$7,
-		    gender=$8, mobile=$9, id_card=$10, status=$11, entry_date=$12::date, remark=$13, update_time=NOW()
-		WHERE id=$14 AND tenant_id=$15 AND deleted=false`,
+		SET employee_no=?, name=?, factory_name=?, dept_name=?, card_number=?, face_id=?, face_url=?,
+		    gender=?, mobile=?, id_card=?, status=?, entry_date=?, remark=?, update_time=datetime('now', '+8 hours')
+		WHERE id=? AND tenant_id=? AND deleted=0`,
 		formattedEmpNo, req.Name, req.FactoryName, req.DeptName, req.CardNumber, req.FaceID, req.FaceURL,
 		req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, req.Remark, req.ID, tenantID)
 	if err != nil {
@@ -311,8 +304,8 @@ func (h *AttendanceUIHandler) DeleteEmployee(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "缺少 id", "data": false})
 		return
 	}
-	_, err := h.db.ExecContext(c.Request.Context(), `
-		UPDATE attendance_employee SET deleted = true, update_time = NOW() WHERE id = $1 AND tenant_id = $2`, id, tenantID)
+	_, err := h.store.ExecWrite(c.Request.Context(), `
+		UPDATE attendance_employee SET deleted = 1, update_time = datetime('now', '+8 hours') WHERE id = ? AND tenant_id = ?`, id, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
@@ -361,9 +354,9 @@ func (h *AttendanceUIHandler) SyncAllToHRM(c *gin.Context) {
 	tenantID := getTenantID(c)
 	ctx := c.Request.Context()
 
-	rows, err := h.db.QueryContext(ctx, `
+	rows, err := h.store.ReadDB.QueryContext(ctx, `
 		SELECT id FROM attendance_employee
-		WHERE tenant_id = $1 AND deleted = false
+		WHERE tenant_id = ? AND deleted = 0
 		ORDER BY id ASC`, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "读取车间员工清单失败: " + err.Error(), "data": 0})
@@ -376,7 +369,7 @@ func (h *AttendanceUIHandler) SyncAllToHRM(c *gin.Context) {
 			ids = append(ids, id)
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	synced := 0
 	for _, id := range ids {
@@ -396,12 +389,12 @@ func (h *AttendanceUIHandler) syncSingleEmployeeToHrm(ctx context.Context, tenan
 	var empNo, name, fName, dName, mobile, idCard, remark string
 	var deptID sql.NullInt64
 	var gender, status int
-	var entryDate sql.NullTime
+	var entryDate db.NullLocalTime
 
-	err := h.db.QueryRowContext(ctx, `
+	err := h.store.ReadDB.QueryRowContext(ctx, `
 		SELECT employee_no, name, factory_name, dept_id, COALESCE(dept_name,''), COALESCE(mobile,''),
 		       COALESCE(id_card,''), COALESCE(gender,1), COALESCE(status,0), entry_date, COALESCE(remark,'')
-		FROM attendance_employee WHERE id = $1 AND tenant_id = $2 AND deleted = false`, attEmpID, tenantID).Scan(
+		FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`, attEmpID, tenantID).Scan(
 		&empNo, &name, &fName, &deptID, &dName, &mobile, &idCard, &gender, &status, &entryDate, &remark)
 	if err != nil {
 		return 0, err
@@ -433,101 +426,122 @@ func (h *AttendanceUIHandler) syncSingleEmployeeToHrm(ctx context.Context, tenan
 	// 按工号+厂区，或姓名+厂区查找已有 HRM 员工
 	var existingID int64
 	if strings.TrimSpace(empNo) != "" {
-		err = h.db.QueryRowContext(ctx, `
+		err = h.store.ReadDB.QueryRowContext(ctx, `
 			SELECT id FROM hrm_employee
-			WHERE tenant_id = $1 AND deleted = false AND job_number = $2
-			  AND ($3 = '' OR work_address = $3)
-			ORDER BY id ASC LIMIT 1`, tenantID, strings.TrimSpace(empNo), fName).Scan(&existingID)
+			WHERE tenant_id = ? AND deleted = 0 AND job_number = ?
+			  AND (? = '' OR work_address = ?)
+			ORDER BY id ASC LIMIT 1`, tenantID, strings.TrimSpace(empNo), fName, fName).Scan(&existingID)
 		if err != nil {
 			existingID = 0
 		}
 	}
 	if existingID == 0 {
-		err = h.db.QueryRowContext(ctx, `
+		err = h.store.ReadDB.QueryRowContext(ctx, `
 			SELECT id FROM hrm_employee
-			WHERE tenant_id = $1 AND deleted = false AND name = $2
-			  AND ($3 = '' OR work_address = $3)
-			ORDER BY id ASC LIMIT 1`, tenantID, strings.TrimSpace(name), fName).Scan(&existingID)
+			WHERE tenant_id = ? AND deleted = 0 AND name = ?
+			  AND (? = '' OR work_address = ?)
+			ORDER BY id ASC LIMIT 1`, tenantID, strings.TrimSpace(name), fName, fName).Scan(&existingID)
 		if err != nil {
 			existingID = 0
 		}
 	}
 
 	if existingID == 0 {
-		err = h.db.QueryRowContext(ctx, `
+		return h.store.WriteQueryRowInt64(ctx, `
 			INSERT INTO hrm_employee
 			(name, job_number, mobile, id_type, id_number, sex, dept_id, post_name,
 			 work_city, work_address, entry_status, status, type, entry_time, remark, tenant_id, deleted)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'广州',$9,$10,1,1,$11::timestamp,$12,$13,false)
+			VALUES (?,?,?,?,?,?,?,?,'广州',?,?,1,1,?,?,?,0)
 			RETURNING id`,
 			strings.TrimSpace(name), nullIfBlank(empNo), nullIfBlank(mobile), idType, idNumber,
 			gender, resolvedDeptID, postName, fName, entryStatus, entryTimeVal, remark, tenantID,
-		).Scan(&existingID)
-		return existingID, err
+		)
 	}
 
-	_, err = h.db.ExecContext(ctx, `
+	_, err = h.store.ExecWrite(ctx, `
 		UPDATE hrm_employee
-		SET name=$1, job_number=$2, mobile=$3, id_type=$4, id_number=$5, sex=$6, dept_id=$7, post_name=$8,
-		    work_city='广州', work_address=$9, entry_status=$10, status=1, type=1,
-		    entry_time=$11::timestamp, remark=$12, update_time=NOW()
-		WHERE id=$13`,
+		SET name=?, job_number=?, mobile=?, id_type=?, id_number=?, sex=?, dept_id=?, post_name=?,
+		    work_city='广州', work_address=?, entry_status=?, status=1, type=1,
+		    entry_time=?, remark=?, update_time=datetime('now', '+8 hours')
+		WHERE id=?`,
 		strings.TrimSpace(name), nullIfBlank(empNo), nullIfBlank(mobile), idType, idNumber,
 		gender, resolvedDeptID, postName, fName, entryStatus, entryTimeVal, remark, existingID)
 	return existingID, err
 }
 
 func (h *AttendanceUIHandler) syncAllLeavesToHrm(ctx context.Context, tenantID int64) error {
-	rows, err := h.db.QueryContext(ctx, `
+	rows, err := h.store.ReadDB.QueryContext(ctx, `
 		SELECT id, factory_name, COALESCE(employee_no,''), employee_name, COALESCE(leave_type,'请假'),
 		       start_time, end_time, COALESCE(leave_hours,0), approval_status, COALESCE(feishu_instance_code,''), COALESCE(reason,'')
 		FROM attendance_leave_record
-		WHERE tenant_id = $1 AND deleted = false ORDER BY id ASC`, tenantID)
+		WHERE tenant_id = ? AND deleted = 0 ORDER BY id ASC`, tenantID)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 
-	for rows.Next() {
-		var id int64
-		var fName, empNo, empName, lType, instCode, reason string
-		var st, et time.Time
-		var hrs float64
-		var appSt int
-		if err := rows.Scan(&id, &fName, &empNo, &empName, &lType, &st, &et, &hrs, &appSt, &instCode, &reason); err != nil {
-			continue
-		}
-		var hrmEmpID int64
-		if empNo != "" {
-			_ = h.db.QueryRowContext(ctx, `SELECT id FROM hrm_employee WHERE tenant_id=$1 AND deleted=false AND job_number=$2 AND work_address=$3 ORDER BY id ASC LIMIT 1`,
-				tenantID, empNo, fName).Scan(&hrmEmpID)
-		}
-		if hrmEmpID == 0 && empName != "" {
-			_ = h.db.QueryRowContext(ctx, `SELECT id FROM hrm_employee WHERE tenant_id=$1 AND deleted=false AND name=$2 AND work_address=$3 ORDER BY id ASC LIMIT 1`,
-				tenantID, empName, fName).Scan(&hrmEmpID)
-		}
-		if hrmEmpID == 0 {
-			continue
-		}
-		procID := instCode
-		if procID == "" {
-			procID = fmt.Sprintf("ATT-%d", id)
-		}
-		days := hrs / 8.0
-		if days <= 0 {
-			days = 1.0
-		}
-		_, _ = h.db.ExecContext(ctx, `
-			INSERT INTO hrm_attendance_leave
-			(employee_id, type, start_time, end_time, day, reason, remark, approval_status, process_instance_id, tenant_id, deleted)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,false)
-			ON CONFLICT (process_instance_id) DO UPDATE SET
-			employee_id=EXCLUDED.employee_id, type=EXCLUDED.type, start_time=EXCLUDED.start_time,
-			end_time=EXCLUDED.end_time, day=EXCLUDED.day, reason=EXCLUDED.reason,
-			approval_status=EXCLUDED.approval_status, update_time=NOW()`,
-			hrmEmpID, lType, st, et, days, reason, "车间考勤联动["+fName+"]", appSt, procID, tenantID)
+	type leaveRow struct {
+		id       int64
+		fName    string
+		empNo    string
+		empName  string
+		lType    string
+		st       string
+		et       string
+		hrs      float64
+		appSt    int
+		instCode string
+		reason   string
 	}
-	return nil
+	var items []leaveRow
+	for rows.Next() {
+		var it leaveRow
+		var st, et db.LocalTime
+		if err := rows.Scan(&it.id, &it.fName, &it.empNo, &it.empName, &it.lType, &st, &et, &it.hrs, &it.appSt, &it.instCode, &it.reason); err == nil {
+			it.st = db.FormatDateTime(st.Time)
+			it.et = db.FormatDateTime(et.Time)
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+
+	if len(items) == 0 {
+		return nil
+	}
+
+	return h.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for _, it := range items {
+			var hrmEmpID int64
+			if it.empNo != "" {
+				_ = tx.QueryRowContext(ctx, `SELECT id FROM hrm_employee WHERE tenant_id=? AND deleted=0 AND job_number=? AND work_address=? ORDER BY id ASC LIMIT 1`,
+					tenantID, it.empNo, it.fName).Scan(&hrmEmpID)
+			}
+			if hrmEmpID == 0 && it.empName != "" {
+				_ = tx.QueryRowContext(ctx, `SELECT id FROM hrm_employee WHERE tenant_id=? AND deleted=0 AND name=? AND work_address=? ORDER BY id ASC LIMIT 1`,
+					tenantID, it.empName, it.fName).Scan(&hrmEmpID)
+			}
+			if hrmEmpID == 0 {
+				continue
+			}
+			procID := it.instCode
+			if procID == "" {
+				procID = fmt.Sprintf("ATT-%d", it.id)
+			}
+			days := it.hrs / 8.0
+			if days <= 0 {
+				days = 1.0
+			}
+			_, _ = tx.ExecContext(ctx, `
+				INSERT INTO hrm_attendance_leave
+				(employee_id, type, start_time, end_time, day, reason, remark, approval_status, process_instance_id, tenant_id, deleted)
+				VALUES (?,?,?,?,?,?,?,?,?,?,0)
+				ON CONFLICT (process_instance_id) DO UPDATE SET
+				employee_id=excluded.employee_id, type=excluded.type, start_time=excluded.start_time,
+				end_time=excluded.end_time, day=excluded.day, reason=excluded.reason,
+				approval_status=excluded.approval_status, update_time=datetime('now', '+8 hours')`,
+				hrmEmpID, it.lType, it.st, it.et, days, it.reason, "车间考勤联动["+it.fName+"]", it.appSt, procID, tenantID)
+		}
+		return nil
+	})
 }
 
 // PageHrmEmployee GET /admin-api/hrm/employee/page
@@ -554,36 +568,32 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 		factory = strings.TrimSpace(c.Query("workAddress"))
 	}
 
-	where := "WHERE h.tenant_id = $1 AND h.deleted = false"
+	where := "WHERE h.tenant_id = ? AND h.deleted = 0"
 	args := []interface{}{tenantID}
-	argIdx := 2
 
 	if name != "" {
-		where += fmt.Sprintf(" AND h.name LIKE $%d", argIdx)
+		where += " AND h.name LIKE ?"
 		args = append(args, "%"+name+"%")
-		argIdx++
 	}
 	if empNo != "" {
-		where += fmt.Sprintf(" AND (h.job_number = $%d OR h.job_number = 'a' || $%d OR h.job_number = 'x' || $%d)", argIdx, argIdx, argIdx)
-		args = append(args, empNo)
-		argIdx++
+		where += " AND (h.job_number = ? OR h.job_number = 'a' || ? OR h.job_number = 'x' || ?)"
+		args = append(args, empNo, empNo, empNo)
 	}
 	if factory != "" {
 		if strings.Contains(factory, "鳌头") {
-			where += fmt.Sprintf(" AND h.work_address LIKE $%d", argIdx)
+			where += " AND h.work_address LIKE ?"
 			args = append(args, "%鳌头%")
 		} else if strings.Contains(factory, "新和") {
-			where += fmt.Sprintf(" AND h.work_address LIKE $%d", argIdx)
+			where += " AND h.work_address LIKE ?"
 			args = append(args, "%新和%")
 		} else {
-			where += fmt.Sprintf(" AND h.work_address = $%d", argIdx)
+			where += " AND h.work_address = ?"
 			args = append(args, factory)
 		}
-		argIdx++
 	}
 
 	var total int64
-	_ = h.db.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM hrm_employee h "+where, args...).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM hrm_employee h "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
 		SELECT h.id, h.name, COALESCE(h.job_number,''), COALESCE(h.dept_id,0),
@@ -594,10 +604,10 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 		LEFT JOIN system_dept d ON h.dept_id = d.id
 		%s
 		ORDER BY h.id DESC
-		LIMIT $%d OFFSET $%d`, where, argIdx, argIdx+1)
+		LIMIT ? OFFSET ?`, where)
 	args = append(args, pageSize, offset)
 
-	rows, err := h.db.QueryContext(c.Request.Context(), query, args...)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -609,7 +619,7 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 		var id, deptID int64
 		var empName, jobNo, deptName, postName, mobile, workCity, workAddr, remark string
 		var sex, entryStatus int
-		var entryTime sql.NullTime
+		var entryTime db.NullLocalTime
 		if err := rows.Scan(&id, &empName, &jobNo, &deptID, &deptName, &postName, &mobile, &sex, &entryStatus,
 			&workCity, &workAddr, &entryTime, &remark); err == nil {
 			uiStatus := 0 // 0=在职

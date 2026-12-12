@@ -11,21 +11,21 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/adapters/repositories"
 	"yw-attendance-engine/internal/domain/system"
 )
 
 // SystemHandler 系统鉴权、菜单树、字典、用户、角色、部门、岗位等接口处理器
 type SystemHandler struct {
-	sysRepo *repositories.PGSystemRepo
-	rdb     *redis.Client
+	sysRepo *repositories.SQLiteSystemRepo
+	cache   *db.HotCache
 }
 
-func NewSystemHandler(sysRepo *repositories.PGSystemRepo, rdb *redis.Client) *SystemHandler {
-	return &SystemHandler{sysRepo: sysRepo, rdb: rdb}
+func NewSystemHandler(sysRepo *repositories.SQLiteSystemRepo, cache *db.HotCache) *SystemHandler {
+	return &SystemHandler{sysRepo: sysRepo, cache: cache}
 }
 
 func (h *SystemHandler) RegisterRoutes(r *gin.Engine) {
@@ -251,11 +251,11 @@ func (h *SystemHandler) extractToken(c *gin.Context) string {
 }
 
 func (h *SystemHandler) getSession(ctx context.Context, token string) *system.SessionToken {
-	if token == "" || h.rdb == nil {
+	if token == "" || h.cache == nil {
 		return nil
 	}
-	val, err := h.rdb.Get(ctx, "yw_go_token:"+token).Result()
-	if err != nil {
+	val, ok := h.cache.Get(ctx, "yw_go_token:"+token)
+	if !ok {
 		return nil
 	}
 	var s system.SessionToken
@@ -311,10 +311,10 @@ func (h *SystemHandler) Login(c *gin.Context) {
 		CreatedAt:    time.Now(),
 	}
 
-	if h.rdb != nil {
+	if h.cache != nil {
 		data, _ := json.Marshal(session)
-		_ = h.rdb.Set(context.Background(), "yw_go_token:"+accessToken, string(data), 24*time.Hour).Err()
-		_ = h.rdb.Set(context.Background(), "yw_go_refresh:"+refreshToken, string(data), 7*24*time.Hour).Err()
+		_ = h.cache.Set(context.Background(), "yw_go_token:"+accessToken, string(data), 24*time.Hour)
+		_ = h.cache.Set(context.Background(), "yw_go_refresh:"+refreshToken, string(data), 7*24*time.Hour)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -331,20 +331,20 @@ func (h *SystemHandler) Login(c *gin.Context) {
 
 func (h *SystemHandler) Logout(c *gin.Context) {
 	token := h.extractToken(c)
-	if token != "" && h.rdb != nil {
-		_ = h.rdb.Del(context.Background(), "yw_go_token:"+token).Err()
+	if token != "" && h.cache != nil {
+		h.cache.Del(context.Background(), "yw_go_token:"+token)
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
 func (h *SystemHandler) RefreshToken(c *gin.Context) {
 	rt := c.Query("refreshToken")
-	if rt == "" || h.rdb == nil {
+	if rt == "" || h.cache == nil {
 		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "刷新令牌无效", "data": nil})
 		return
 	}
-	val, err := h.rdb.Get(c.Request.Context(), "yw_go_refresh:"+rt).Result()
-	if err != nil {
+	val, ok := h.cache.Get(c.Request.Context(), "yw_go_refresh:"+rt)
+	if !ok {
 		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "刷新令牌已过期", "data": nil})
 		return
 	}
@@ -357,7 +357,7 @@ func (h *SystemHandler) RefreshToken(c *gin.Context) {
 	old.ExpiresTime = expiresAt.UnixMilli()
 
 	data, _ := json.Marshal(old)
-	_ = h.rdb.Set(context.Background(), "yw_go_token:"+newAccess, string(data), 24*time.Hour).Err()
+	_ = h.cache.Set(context.Background(), "yw_go_token:"+newAccess, string(data), 24*time.Hour)
 
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
@@ -398,6 +398,7 @@ func (h *SystemHandler) GetPermissionInfo(c *gin.Context) {
 	}
 
 	menus, _ := h.sysRepo.GetMenusByRoleIDs(c.Request.Context(), roleIDs, isSuperAdmin)
+	menus = filterOutCRMMenus(menus)
 
 	var permissions []string
 	var navMenus []system.Menu
@@ -430,6 +431,45 @@ func (h *SystemHandler) GetPermissionInfo(c *gin.Context) {
 			"menus":       menuTree,
 		},
 	})
+}
+
+func isCRMMenu(m system.Menu) bool {
+	name := strings.ToLower(m.Name)
+	path := strings.ToLower(m.Path)
+	comp := strings.ToLower(m.Component)
+	perm := strings.ToLower(m.Permission)
+	return strings.Contains(name, "crm") ||
+		strings.Trim(path, "/") == "crm" ||
+		strings.HasPrefix(strings.TrimLeft(path, "/"), "crm/") ||
+		strings.Contains(comp, "crm/") ||
+		strings.HasPrefix(perm, "crm:")
+}
+
+// filterOutCRMMenus 过滤掉所有 CRM 系统菜单及其所有子孙菜单
+func filterOutCRMMenus(menus []system.Menu) []system.Menu {
+	excluded := make(map[int64]bool)
+	for _, m := range menus {
+		if isCRMMenu(m) {
+			excluded[m.ID] = true
+		}
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, m := range menus {
+			if !excluded[m.ID] && m.ParentID != 0 && excluded[m.ParentID] {
+				excluded[m.ID] = true
+				changed = true
+			}
+		}
+	}
+	out := make([]system.Menu, 0, len(menus))
+	for _, m := range menus {
+		if !excluded[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func buildMenuTree(menus []system.Menu, parentID int64) []*system.MenuTreeNode {

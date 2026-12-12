@@ -52,7 +52,6 @@ func TenantMiddleware() gin.HandlerFunc {
 			strings.HasPrefix(path, "/admin-api/system/captcha/") ||
 			strings.HasPrefix(path, "/admin-api/system/auth/") ||
 			strings.HasPrefix(path, "/.well-known/acme-challenge/") ||
-			strings.HasPrefix(path, "/cad-models/") ||
 			path == "/m" || strings.HasPrefix(path, "/m/") {
 			c.Set("tenant_id", int64(1))
 			c.Next()
