@@ -55,3 +55,8 @@ type ShiftRuleRepository interface {
 type LeaveRepository interface {
 	BatchGetApprovedLeavesByRange(ctx context.Context, tenantID int64, start, end time.Time) ([]LeaveRecord, error)
 }
+
+// MonthCloseRepository 已封档月结记录仓储端口（用于领域层硬阻断已月结月份的重算覆写）
+type MonthCloseRepository interface {
+	ListClosedMonths(ctx context.Context, tenantID int64, startYM, endYM string) (map[string]bool, error)
+}

@@ -23,6 +23,8 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -152,6 +154,7 @@ func (h *AttendanceUIHandler) ListActiveEmployees(c *gin.Context) {
 }
 
 func (h *AttendanceUIHandler) GetEmployee(c *gin.Context) {
+	tenantID := getTenantID(c)
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
 	var eNo, name, fName, dName, card, faceID, faceURL, personNo, syncErr, mobile, idCard, remark string
 	var syncStatus, gender, status int
@@ -161,7 +164,7 @@ func (h *AttendanceUIHandler) GetEmployee(c *gin.Context) {
 		       COALESCE(face_id,''), COALESCE(face_url,''), COALESCE(hik_person_no,''),
 		       COALESCE(sync_status,0), COALESCE(sync_error,''), COALESCE(gender,1),
 		       COALESCE(mobile,''), COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
-		FROM attendance_employee WHERE id = ? AND deleted = 0`, id).Scan(
+		FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(
 		&eNo, &name, &fName, &dName, &card, &faceID, &faceURL, &personNo,
 		&syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark)
 	if err != nil {
@@ -201,10 +204,14 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
 		return
 	}
+	if strings.TrimSpace(req.EmployeeNo) == "" || strings.TrimSpace(req.Name) == "" {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "工号和姓名不能为空", "data": nil})
+		return
+	}
 	if strings.TrimSpace(req.FactoryName) == "" {
 		req.FactoryName = "新和厂区"
 	}
-	formattedEmpNo := attendance.FormatFactoryEmployeeNo(req.EmployeeNo, req.FactoryName)
+	formattedEmpNo := attendance.FormatFactoryEmployeeNo(attendance.StripFactoryPrefix(req.EmployeeNo), req.FactoryName)
 	if formattedEmpNo != "" {
 		var dupCnt int
 		_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
@@ -612,7 +619,7 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 		       COALESCE(h.mobile,''), COALESCE(h.sex,1), COALESCE(h.entry_status,1),
 		       COALESCE(h.work_city,'广州'), COALESCE(h.work_address,''), h.entry_time, COALESCE(h.remark,'')
 		FROM hrm_employee h
-		LEFT JOIN system_dept d ON h.dept_id = d.id
+		LEFT JOIN system_dept d ON h.dept_id = d.id AND d.deleted = 0
 		%s
 		ORDER BY h.id DESC
 		LIMIT ? OFFSET ?`, where)

@@ -146,7 +146,7 @@ func TestSQLiteSystemRepo_UsersRolesMenusDepts(t *testing.T) {
 		KeepAlive:  true,
 	})
 	require.NoError(t, err)
-	require.NoError(t, sysRepo.AssignRoleMenus(ctx, roleID, []int64{menuID}))
+	require.NoError(t, sysRepo.AssignRoleMenus(ctx, 1, roleID, []int64{menuID}))
 
 	uid, err := sysRepo.CreateUser(ctx, 1, &system.UserVO{
 		Username: "hr_test",

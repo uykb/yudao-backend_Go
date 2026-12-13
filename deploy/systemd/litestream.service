@@ -1,6 +1,7 @@
 [Unit]
 Description=Litestream SQLite WAL Replication to Cloudflare R2
-After=network-online.target yw-attendance.service
+After=network-online.target
+Before=yw-attendance.service
 Requires=network-online.target
 
 [Service]

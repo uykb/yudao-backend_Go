@@ -561,7 +561,8 @@ func (h *FeishuApprovalCenterHandler) upsertDefinition(
 	rec *FeishuApprovalDefRecord,
 	syncStatus string,
 ) (int64, error) {
-	if strings.TrimSpace(rec.ModuleCode) == "" {
+	rec.ModuleCode = strings.ToLower(strings.TrimSpace(rec.ModuleCode))
+	if rec.ModuleCode == "" {
 		rec.ModuleCode = ApprovalModuleCustom
 	}
 	if rec.TargetConfig == nil {
@@ -585,9 +586,9 @@ func (h *FeishuApprovalCenterHandler) upsertDefinition(
 	if rec.Subscribed {
 		subInt = 1
 	}
-	enInt := 1
-	if !rec.Enabled && rec.ID > 0 {
-		enInt = 0
+	enInt := 0
+	if rec.Enabled {
+		enInt = 1
 	}
 
 	if syncStatus != "" {
@@ -627,10 +628,19 @@ func (h *FeishuApprovalCenterHandler) upsertDefinition(
 // SaveDefinition POST /admin-api/bpm/feishu-approval/save
 func (h *FeishuApprovalCenterHandler) SaveDefinition(c *gin.Context) {
 	tenantID := getTenantID(c)
-	var rec FeishuApprovalDefRecord
-	if err := c.ShouldBindJSON(&rec); err != nil {
+	var req struct {
+		FeishuApprovalDefRecord
+		EnabledPtr *bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
 		return
+	}
+	rec := req.FeishuApprovalDefRecord
+	if req.EnabledPtr != nil {
+		rec.Enabled = *req.EnabledPtr
+	} else if rec.ID == 0 {
+		rec.Enabled = true
 	}
 	if strings.TrimSpace(rec.ApprovalCode) == "" {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空", "data": nil})
@@ -679,6 +689,10 @@ func (h *FeishuApprovalCenterHandler) ImportFromFeishu(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空", "data": nil})
 		return
 	}
+	if h.attUI == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "attendance handler unavailable", "data": nil})
+		return
+	}
 	appID, appSecret, err := h.attUI.loadFeishuAppCredentials(c.Request.Context(), tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
@@ -718,6 +732,11 @@ func (h *FeishuApprovalCenterHandler) ImportFromFeishu(c *gin.Context) {
 
 	var nodes []feishu.OverwriteApprovalNode
 	for _, n := range detail.Nodes {
+		cidUp := strings.ToUpper(strings.TrimSpace(n.CustomNodeID))
+		nidUp := strings.ToUpper(strings.TrimSpace(n.NodeID))
+		if cidUp == "START" || cidUp == "END" || nidUp == "START" || nidUp == "END" {
+			continue
+		}
 		if strings.TrimSpace(n.Name) == "" && !n.NeedApprover {
 			continue
 		}
@@ -806,6 +825,10 @@ func (h *FeishuApprovalCenterHandler) PublishDefinition(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空：严禁无目标 Code 创建新飞书审批定义", "data": nil})
 		return
 	}
+	if h.attUI == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "attendance handler unavailable", "data": nil})
+		return
+	}
 	appID, appSecret, err := h.attUI.loadFeishuAppCredentials(c.Request.Context(), tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
@@ -823,7 +846,6 @@ func (h *FeishuApprovalCenterHandler) PublishDefinition(c *gin.Context) {
 		Nodes:         req.Nodes,
 	})
 	if err != nil {
-		_, _ = h.upsertDefinition(c.Request.Context(), tenantID, &req.FeishuApprovalDefRecord, "FAILED: "+err.Error())
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
@@ -845,7 +867,7 @@ func (h *FeishuApprovalCenterHandler) PublishDefinition(c *gin.Context) {
 
 	// 考勤模块发布时同步绑定至 attendance_feishu_config
 	var boundFactories []string
-	if req.ModuleCode == ApprovalModuleAttendanceProxy && req.TargetConfig != nil {
+	if strings.EqualFold(strings.TrimSpace(req.ModuleCode), ApprovalModuleAttendanceProxy) && req.TargetConfig != nil {
 		if rawFacs, ok := req.TargetConfig["bindFactories"].([]interface{}); ok {
 			seen := make(map[string]bool)
 			for _, rf := range rawFacs {
@@ -918,6 +940,10 @@ func (h *FeishuApprovalCenterHandler) SubscribeDefinition(c *gin.Context) {
 	code := strings.TrimSpace(req.ApprovalCode)
 	if code == "" {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空", "data": false})
+		return
+	}
+	if h.attUI == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "attendance handler unavailable", "data": false})
 		return
 	}
 	appID, appSecret, err := h.attUI.loadFeishuAppCredentials(c.Request.Context(), tenantID)
@@ -1020,7 +1046,31 @@ func ExtractMappedFields(formJSON string, mappings []ApprovalFieldMapping) map[s
 			val = m.DefaultValue
 		}
 		if val != nil && strings.TrimSpace(m.TargetField) != "" {
-			result[strings.TrimSpace(m.TargetField)] = val
+			tf := strings.TrimSpace(m.TargetField)
+			if strings.Contains(tf, ",") {
+				keys := strings.Split(tf, ",")
+				if pair, ok := val.([]interface{}); ok && len(pair) > 0 {
+					for i, k := range keys {
+						k = strings.TrimSpace(k)
+						if k != "" && i < len(pair) && pair[i] != nil {
+							result[k] = pair[i]
+						}
+					}
+					continue
+				}
+				if vm, ok := val.(map[string]interface{}); ok {
+					k0 := strings.TrimSpace(keys[0])
+					k1 := strings.TrimSpace(keys[1])
+					if k0 != "" && vm["start"] != nil {
+						result[k0] = vm["start"]
+					}
+					if k1 != "" && vm["end"] != nil {
+						result[k1] = vm["end"]
+					}
+					continue
+				}
+			}
+			result[tf] = val
 		}
 	}
 
@@ -1111,14 +1161,14 @@ func (h *FeishuApprovalCenterHandler) DispatchFeishuApproval(ctx context.Context
 		WHERE tenant_id = ? AND approval_code = ? AND deleted = 0 LIMIT 1`,
 		tenantID, code).Scan)
 
-	if def == nil || strings.EqualFold(def.ModuleCode, ApprovalModuleAttendanceProxy) {
+	if def != nil && !def.Enabled {
+		log.Printf("[FeishuApprovalCenter] Approval definition %s (module=%s) is disabled, ignoring instance %s", code, def.ModuleCode, instanceCode)
+		return
+	}
+	if def == nil || strings.EqualFold(strings.TrimSpace(def.ModuleCode), ApprovalModuleAttendanceProxy) {
 		if h.attUI != nil {
 			h.attUI.HandleAttendanceFeishuApproval(ctx, approvalCode, instanceCode, status, operator)
 		}
-		return
-	}
-	if !def.Enabled {
-		log.Printf("[FeishuApprovalCenter] Approval definition %s (module=%s) is disabled, ignoring instance %s", code, def.ModuleCode, instanceCode)
 		return
 	}
 

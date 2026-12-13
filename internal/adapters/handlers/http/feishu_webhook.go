@@ -5,7 +5,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,18 +15,27 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"yw-attendance-engine/internal/adapters/db"
 )
 
 // FeishuWebhookHandler 飞书回调 Webhook 处理器（用于 URL 挑战验证与考勤代申请审批回调）
 type FeishuWebhookHandler struct {
+	cache                *db.HotCache
 	onAttendanceApproval func(ctx context.Context, approvalCode, instanceCode, status, operator string)
 }
 
 // NewFeishuWebhookHandler 创建飞书回调处理器
 func NewFeishuWebhookHandler() *FeishuWebhookHandler {
 	return &FeishuWebhookHandler{}
+}
+
+// SetCache 注入进程内缓存，用于飞书事件 event_id 幂等去重
+func (h *FeishuWebhookHandler) SetCache(cache *db.HotCache) {
+	h.cache = cache
 }
 
 // SetAttendanceApprovalHook 注册考勤代申请审批回调钩子
@@ -131,32 +142,66 @@ func (h *FeishuWebhookHandler) HandleFeishuCallback(c *gin.Context) {
 		return
 	}
 
-	if strings.TrimSpace(payload.Encrypt) != "" {
-		encryptKey := strings.TrimSpace(os.Getenv("FEISHU_ENCRYPT_KEY"))
-		if encryptKey == "" {
-			log.Printf("[WARN] Received encrypted Feishu callback but FEISHU_ENCRYPT_KEY is not configured")
-			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ignored"})
+	encryptKey := strings.TrimSpace(os.Getenv("FEISHU_ENCRYPT_KEY"))
+	if encryptKey != "" {
+		if strings.TrimSpace(payload.Encrypt) == "" {
+			log.Printf("[WARN] Rejected unencrypted Feishu callback while FEISHU_ENCRYPT_KEY is configured")
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "msg": "encrypted payload required"})
 			return
+		}
+		if sig := strings.TrimSpace(c.GetHeader("X-Lark-Signature")); sig != "" {
+			ts := c.GetHeader("X-Lark-Request-Timestamp")
+			nonce := c.GetHeader("X-Lark-Request-Nonce")
+			sum := sha256.Sum256([]byte(ts + nonce + encryptKey + string(body)))
+			expectedSig := hex.EncodeToString(sum[:])
+			if subtle.ConstantTimeCompare([]byte(strings.ToLower(sig)), []byte(expectedSig)) != 1 {
+				log.Printf("[WARN] Rejected Feishu callback due to X-Lark-Signature mismatch")
+				c.JSON(http.StatusForbidden, gin.H{"code": 403, "msg": "invalid signature"})
+				return
+			}
 		}
 		decrypted, dErr := decryptFeishuEventBody(payload.Encrypt, encryptKey)
 		if dErr != nil {
 			log.Printf("[WARN] Failed to decrypt Feishu callback: %v", dErr)
-			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ignored"})
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "msg": "decrypt failed"})
 			return
 		}
 		payload = FeishuCallbackPayload{}
 		if err := json.Unmarshal(decrypted, &payload); err != nil {
 			log.Printf("[WARN] Failed to unmarshal decrypted Feishu callback: %v", err)
-			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ignored"})
+			c.JSON(http.StatusBadRequest, gin.H{"code": 400, "msg": "invalid decrypted payload"})
+			return
+		}
+	} else if strings.TrimSpace(payload.Encrypt) != "" {
+		log.Printf("[WARN] Received encrypted Feishu callback but FEISHU_ENCRYPT_KEY is not configured")
+		c.JSON(http.StatusForbidden, gin.H{"code": 403, "msg": "encrypt key not configured"})
+		return
+	}
+
+	if expectedToken := strings.TrimSpace(os.Getenv("FEISHU_VERIFICATION_TOKEN")); expectedToken != "" {
+		actualToken := strings.TrimSpace(payload.Header.Token)
+		if actualToken == "" {
+			actualToken = strings.TrimSpace(payload.Token)
+		}
+		if subtle.ConstantTimeCompare([]byte(expectedToken), []byte(actualToken)) != 1 {
+			log.Printf("[WARN] Rejected Feishu callback due to verification token mismatch")
+			c.JSON(http.StatusForbidden, gin.H{"code": 403, "msg": "invalid verification token"})
 			return
 		}
 	}
 
 	// 1. 处理飞书 URL 验证握手 (Challenge)
 	if payload.Type == "url_verification" {
-		log.Printf("[INFO] Answering Feishu URL verification challenge: %s", payload.Challenge)
+		log.Printf("[INFO] Answering Feishu URL verification challenge")
 		c.JSON(http.StatusOK, gin.H{"challenge": payload.Challenge})
 		return
+	}
+
+	if evtID := strings.TrimSpace(payload.Header.EventID); evtID != "" && h.cache != nil {
+		if !h.cache.SetNXMemory("feishu:webhook:evt:"+evtID, "1", 24*time.Hour) {
+			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "duplicate event ignored"})
+			return
+		}
 	}
 
 	// 2. 解析审批实例状态变更事件 (2.0 header.event_type 或 1.0 event.type / instance_code)
@@ -165,15 +210,25 @@ func (h *FeishuWebhookHandler) HandleFeishuCallback(c *gin.Context) {
 		eventType = payload.Event.Type
 	}
 	if eventType == "approval_instance" || payload.Event.InstanceCode != "" {
+		approvalCode := payload.Event.ApprovalCode
 		instanceCode := payload.Event.InstanceCode
 		status := payload.Event.Status
 		operator := payload.Event.Operator
 
 		log.Printf("[INFO] Received Feishu Approval Event: code=%s instance=%s, status=%s, operator=%s",
-			payload.Event.ApprovalCode, instanceCode, status, operator)
+			approvalCode, instanceCode, status, operator)
 
 		if h.onAttendanceApproval != nil {
-			go h.onAttendanceApproval(context.Background(), payload.Event.ApprovalCode, instanceCode, status, operator)
+			go func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[FeishuWebhook] Panic recovered in approval hook: %v", r)
+					}
+				}()
+				hookCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				h.onAttendanceApproval(hookCtx, approvalCode, instanceCode, status, operator)
+			}()
 		}
 	}
 

@@ -92,6 +92,11 @@ func (d *recalcDebouncer) Drain() []recalcJob {
 }
 
 func (d *recalcDebouncer) Run(ctx context.Context, handler func(context.Context, recalcJob)) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[Hikvision][Debouncer] Panic recovered: %v", r)
+		}
+	}()
 	ticker := time.NewTicker(d.interval)
 	defer ticker.Stop()
 
@@ -191,28 +196,30 @@ func (s *Service) EnqueueHikPush(_ context.Context, tenantID int64, verification
 	}
 
 	s.queueMu.RLock()
-	if !s.queueClosed && s.queueCh != nil {
-		select {
-		case s.queueCh <- item:
-			s.queueMu.RUnlock()
-			return
-		default:
-			s.queueMu.RUnlock()
-			log.Printf("[Hikvision][Queue] Channel saturated (%d), falling back to direct goroutine", cap(s.queueCh))
-			go s.ReceiveHikPush(context.Background(), tenantID, verificationToken, rawBody, receivedAt)
-			return
-		}
+	defer s.queueMu.RUnlock()
+	if s.queueClosed || s.queueCh == nil {
+		log.Printf("[Hikvision][Queue] Queue is closed, dropping incoming webhook payload")
+		return
 	}
-	s.queueMu.RUnlock()
-	go s.ReceiveHikPush(context.Background(), tenantID, verificationToken, rawBody, receivedAt)
+	select {
+	case s.queueCh <- item:
+		return
+	default:
+		log.Printf("[Hikvision][Queue] Channel saturated (%d), dropping overflow webhook payload (cloud pull will compensate)", cap(s.queueCh))
+		return
+	}
 }
 
-func (s *Service) startWebhookWorkers(ctx context.Context) {
+func (s *Service) startWebhookWorkers(_ context.Context) {
 	if s.debouncer != nil {
-		s.workerWG.Add(1)
+		debCtx, debCancel := context.WithCancel(context.Background())
+		s.queueMu.Lock()
+		s.debouncerCancel = debCancel
+		s.queueMu.Unlock()
+		s.debouncerWG.Add(1)
 		go func() {
-			defer s.workerWG.Done()
-			s.debouncer.Run(ctx, s.executeRecalcJob)
+			defer s.debouncerWG.Done()
+			s.debouncer.Run(debCtx, s.executeRecalcJob)
 		}()
 	}
 	for i := 0; i < webhookWorkerCount; i++ {
@@ -226,6 +233,11 @@ func (s *Service) startWebhookWorkers(ctx context.Context) {
 
 func (s *Service) runWebhookWorker(workerID int) {
 	defer s.workerWG.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[Hikvision][Queue][W%d] Panic recovered: %v", workerID, r)
+		}
+	}()
 	for item := range s.queueCh {
 		receivedAt := time.UnixMilli(item.ReceivedAtMs).In(s.loc)
 		procCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -235,23 +247,42 @@ func (s *Service) runWebhookWorker(workerID int) {
 	log.Printf("[Hikvision][Queue][W%d] Drained and stopped cleanly", workerID)
 }
 
-// Shutdown closes the 8192 webhook channel and waits for workers and debouncer to drain pending jobs.
+// Shutdown closes the 8192 webhook channel, drains workers first, then flushes the debouncer cleanly.
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.queueMu.Lock()
 	if !s.queueClosed {
 		s.queueClosed = true
 		close(s.queueCh)
 	}
+	debCancel := s.debouncerCancel
 	s.queueMu.Unlock()
 
-	done := make(chan struct{})
+	workersDone := make(chan struct{})
 	go func() {
 		s.workerWG.Wait()
-		close(done)
+		close(workersDone)
 	}()
 
 	select {
-	case <-done:
+	case <-workersDone:
+	case <-ctx.Done():
+		if debCancel != nil {
+			debCancel()
+		}
+		return ctx.Err()
+	}
+
+	if debCancel != nil {
+		debCancel()
+	}
+	debDone := make(chan struct{})
+	go func() {
+		s.debouncerWG.Wait()
+		close(debDone)
+	}()
+
+	select {
+	case <-debDone:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -293,6 +324,6 @@ func (s *Service) executeRecalcJob(ctx context.Context, job recalcJob) {
 		EmployeeNo:  job.EmployeeNo,
 		FactoryName: job.FactoryName,
 	}); err == nil {
-		s.markRawProcessed(ctx, job.TenantID, job.StartDate, job.EndDate.AddDate(0, 0, 1))
+		s.markRawProcessed(ctx, job.TenantID, job.StartDate, job.EndDate.AddDate(0, 0, 1), job.EmployeeNo, job.FactoryName)
 	}
 }

@@ -671,9 +671,9 @@ func renderEmployeeSection(
 		}
 		_ = f.SetCellStyle(sheet, entryCell, entryCell, styles.DataNormalStyle)
 
-		// 缺上班卡
+		// 缺卡汇总（含缺上班卡与缺下班卡）
 		missInCell, _ := excelize.CoordinatesToCellName(13+dayCount, rNum)
-		_ = f.SetCellFormula(sheet, missInCell, fmt.Sprintf("COUNTIF(%s%d:%s%d,\"缺上班卡\")", dayStartCol, rNum, dayEndCol, rNum))
+		_ = f.SetCellFormula(sheet, missInCell, fmt.Sprintf("COUNTIF(%s%d:%s%d,\"缺上班卡\")+COUNTIF(%s%d:%s%d,\"缺下班卡\")", dayStartCol, rNum, dayEndCol, rNum, dayStartCol, rNum, dayEndCol, rNum))
 		_ = f.SetCellStyle(sheet, missInCell, missInCell, styles.DataSummaryCountStyle)
 	}
 
@@ -1049,7 +1049,7 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	if tenantID <= 0 {
 		tenantID = 1
 	}
-	loc, _ := time.LoadLocation("Asia/Shanghai")
+	loc := db.ShanghaiLoc()
 	now := time.Now().In(loc)
 
 	// 1. 确定统计起止日期
@@ -1095,12 +1095,26 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	}
 
 	if startDate.IsZero() {
+		if yStr, mStr := strings.TrimSpace(c.Query("year")), strings.TrimSpace(c.Query("month")); yStr != "" && mStr != "" {
+			if yVal, errY := strconv.Atoi(yStr); errY == nil && yVal >= 2000 && yVal <= 2100 {
+				if mVal, errM := strconv.Atoi(mStr); errM == nil && mVal >= 1 && mVal <= 12 {
+					startDate = time.Date(yVal, time.Month(mVal), 1, 0, 0, 0, 0, loc)
+					endDate = startDate.AddDate(0, 1, -1)
+				}
+			}
+		}
+	}
+
+	if startDate.IsZero() {
 		startDate = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 		endDate = startDate.AddDate(0, 1, -1)
 	}
 
 	if startDate.After(endDate) {
 		startDate, endDate = endDate, startDate
+	}
+	if endDate.Sub(startDate) > 93*24*time.Hour {
+		endDate = startDate.AddDate(0, 0, 92)
 	}
 
 	var dateList []time.Time
@@ -1122,11 +1136,22 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	}
 
 	// 2. 查询员工档案（在职人员与离职人员）
-	queryEmps := func(status int) ([]*ExportEmployee, error) {
-		q := `SELECT employee_no, name, factory_name, COALESCE(dept_name,''), status, entry_date
+	queryEmps := func(status int, onlyInRange bool) ([]*ExportEmployee, error) {
+		q := `SELECT employee_no, name, factory_name, COALESCE(dept_name,''), COALESCE(remark,''), status, entry_date
               FROM attendance_employee
               WHERE tenant_id = ? AND deleted = 0 AND status = ?`
 		args := []interface{}{tenantID, status}
+		if onlyInRange {
+			rangeStartStr := startDate.Format("2006-01-02")
+			rangeEndStr := endDate.Format("2006-01-02")
+			q += ` AND (EXISTS (
+				SELECT 1 FROM attendance_daily_summary s
+				WHERE s.tenant_id = attendance_employee.tenant_id AND s.deleted = 0
+				  AND s.employee_no = attendance_employee.employee_no
+				  AND s.attendance_date >= ? AND s.attendance_date <= ?
+			) OR (update_time >= ? AND update_time <= ?))`
+			args = append(args, rangeStartStr, rangeEndStr, rangeStartStr+" 00:00:00", rangeEndStr+" 23:59:59")
+		}
 
 		if factoryNameParam != "" {
 			facTrim := strings.ReplaceAll(factoryNameParam, "厂区", "")
@@ -1156,7 +1181,7 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 		for rows.Next() {
 			var e ExportEmployee
 			var entryDate db.NullLocalTime
-			if err := rows.Scan(&e.EmployeeNo, &e.Name, &e.FactoryName, &e.DeptName, &e.Status, &entryDate); err == nil {
+			if err := rows.Scan(&e.EmployeeNo, &e.Name, &e.FactoryName, &e.DeptName, &e.Remark, &e.Status, &entryDate); err == nil {
 				if entryDate.Valid {
 					t := entryDate.Time
 					e.EntryDate = &t
@@ -1172,14 +1197,16 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 		return emps, nil
 	}
 
-	allActive, err := queryEmps(0)
+	allActive, err := queryEmps(0, false)
 	if err != nil {
 		c.JSON(500, gin.H{"code": 500, "msg": "查询在职员工失败: " + err.Error()})
 		return
 	}
-	allResigned, _ := queryEmps(1)
+	allResigned, _ := queryEmps(1, true)
 
-	// 3. 查询考勤日核算记录
+	// 3. 查询考勤日核算记录（包含 startDate - 1 以便 Sheet2 识别 1 日凌晨的跨天夜班下班卡）
+	prevAnchorDate := startDate.AddDate(0, 0, -1).Format("2006-01-02")
+	startDateStr := startDate.Format("2006-01-02")
 	sumQ := `SELECT id, attendance_date, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
                     COALESCE(shift_code,''), clock_in_time, clock_out_time, COALESCE(clock_in_device,''),
                     COALESCE(clock_out_device,''), actual_work_hours, status, late_minutes, early_minutes,
@@ -1187,7 +1214,7 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
              FROM attendance_daily_summary
              WHERE tenant_id = ? AND deleted = 0
                AND attendance_date >= ? AND attendance_date <= ?`
-	sumArgs := []interface{}{tenantID, startDate.Format("2006-01-02"), endDate.Format("2006-01-02")}
+	sumArgs := []interface{}{tenantID, prevAnchorDate, endDate.Format("2006-01-02")}
 
 	if factoryNameParam != "" {
 		facTrim := strings.ReplaceAll(factoryNameParam, "厂区", "")
@@ -1295,9 +1322,12 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 		}
 	}
 
-	// 过滤明细中飞书打卡人员（保留所选日期范围内的所有考勤日，包括 1 号等旷工记录）
+	// 过滤明细中飞书打卡人员以及前置锚点日 (startDate - 1)，仅在 summaryList 中保留前日夜班索引给 Sheet2
 	var filteredSummaryList []*ExportDailySummary
 	for _, s := range summaryList {
+		if s.AttendanceDate < startDateStr {
+			continue
+		}
 		if strings.Contains(s.DeptName, "飞书") {
 			continue
 		}

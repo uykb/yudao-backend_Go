@@ -85,7 +85,7 @@ func (h *Handler) Recalculate(c *gin.Context) {
 		_ = c.ShouldBindQuery(&reqVO)
 	}
 
-	loc, _ := time.LoadLocation("Asia/Shanghai")
+	loc := db.ShanghaiLoc()
 	var startDate, endDate time.Time
 	var err error
 

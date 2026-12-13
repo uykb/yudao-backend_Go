@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=admin
+Group=admin
 WorkingDirectory=/opt/yw-attendance-engine
 EnvironmentFile=-/opt/yw-attendance-engine/.env
 ExecStart=/opt/yw-attendance-engine/yw-attendance-engine

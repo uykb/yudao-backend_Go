@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -180,7 +181,10 @@ type ApprovalWidget struct {
 	Name           string                 `json:"name"`
 	Type           string                 `json:"type"`
 	Scope          string                 `json:"scope"`
+	Required       bool                   `json:"required"`
 	ParentWidgetID string                 `json:"parentWidgetId,omitempty"`
+	ParentCustomID string                 `json:"parentCustomId,omitempty"`
+	ParentName     string                 `json:"parentName,omitempty"`
 	Options        []ApprovalWidgetOption `json:"options,omitempty"`
 }
 
@@ -301,12 +305,14 @@ func (c *Client) GetApprovalDetail(ctx context.Context, approvalCode string) (*A
 		CustomID string          `json:"custom_id"`
 		Name     string          `json:"name"`
 		Type     string          `json:"type"`
+		Required bool            `json:"required"`
 		Option   json.RawMessage `json:"option"`
 		Children []struct {
 			ID       string          `json:"id"`
 			CustomID string          `json:"custom_id"`
 			Name     string          `json:"name"`
 			Type     string          `json:"type"`
+			Required bool            `json:"required"`
 			Option   json.RawMessage `json:"option"`
 		} `json:"children"`
 	}
@@ -324,7 +330,10 @@ func (c *Client) GetApprovalDetail(ctx context.Context, approvalCode string) (*A
 					Name:           ch.Name,
 					Type:           ch.Type,
 					Scope:          "detail",
+					Required:       ch.Required,
 					ParentWidgetID: w.ID,
+					ParentCustomID: w.CustomID,
+					ParentName:     w.Name,
 					Options:        parseWidgetOptions(ch.Option),
 				})
 			}
@@ -335,6 +344,7 @@ func (c *Client) GetApprovalDetail(ctx context.Context, approvalCode string) (*A
 				Name:     w.Name,
 				Type:     w.Type,
 				Scope:    "master",
+				Required: w.Required,
 				Options:  parseWidgetOptions(w.Option),
 			})
 		}
@@ -1237,7 +1247,7 @@ func (c *Client) postOverwriteApprovalPayload(ctx context.Context, targetCode st
 		}
 		return "", fmt.Errorf("feishu overwrite approval error [%d]: %s", res.Code, res.Msg)
 	}
-	if res.Data.ApprovalCode != "" && !strings.EqualFold(res.Data.ApprovalCode, targetCode) {
+	if strings.TrimSpace(res.Data.ApprovalCode) == "" || !strings.EqualFold(strings.TrimSpace(res.Data.ApprovalCode), targetCode) {
 		return "", fmt.Errorf("异常警告：飞书返回的 approval_code (%s) 与目标 (%s) 不一致", res.Data.ApprovalCode, targetCode)
 	}
 	return res.Data.ApprovalID, nil
@@ -1287,7 +1297,7 @@ func ConvertDetailToFormFields(widgets []ApprovalWidget) []ApprovalFormFieldSpec
 			CustomID: cid,
 			Name:     strings.TrimSpace(w.Name),
 			Type:     strings.TrimSpace(w.Type),
-			Required: true,
+			Required: w.Required,
 			Options:  w.Options,
 		}
 		if spec.Type == "dateInterval" || spec.Type == "date" {
@@ -1297,12 +1307,20 @@ func ConvertDetailToFormFields(widgets []ApprovalWidget) []ApprovalFormFieldSpec
 			pid := strings.TrimSpace(w.ParentWidgetID)
 			grp, exists := detailGroups[pid]
 			if !exists {
+				grpID := strings.TrimSpace(w.ParentCustomID)
+				if grpID == "" {
+					grpID = "detail_list"
+				}
+				grpName := strings.TrimSpace(w.ParentName)
+				if grpName == "" {
+					grpName = "明细清单"
+				}
 				grp = &ApprovalFormFieldSpec{
-					ID:       "detail_list",
-					CustomID: "detail_list",
-					Name:     "明细清单",
+					ID:       grpID,
+					CustomID: grpID,
+					Name:     grpName,
 					Type:     "fieldList",
-					Required: true,
+					Required: false,
 				}
 				detailGroups[pid] = grp
 				detailOrder = append(detailOrder, pid)
@@ -1314,7 +1332,7 @@ func ConvertDetailToFormFields(widgets []ApprovalWidget) []ApprovalFormFieldSpec
 	}
 	for idx, pid := range detailOrder {
 		grp := detailGroups[pid]
-		if idx > 0 {
+		if idx > 0 && grp.ID == "detail_list" {
 			grp.ID = fmt.Sprintf("detail_list_%d", idx+1)
 			grp.CustomID = grp.ID
 		}
@@ -1622,7 +1640,7 @@ func (c *Client) GetApprovalInstance(ctx context.Context, instanceCode string) (
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("https://open.feishu.cn/open-apis/approval/v4/instances/%s", strings.TrimSpace(instanceCode)), nil)
+		fmt.Sprintf("https://open.feishu.cn/open-apis/approval/v4/instances/%s", url.PathEscape(strings.TrimSpace(instanceCode))), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1730,9 +1748,9 @@ func (c *Client) GetFunctionalRoleMembers(ctx context.Context, roleID string) ([
 	pageToken := ""
 
 	for {
-		endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/contact/v3/functional_roles/%s/members?user_id_type=user_id&page_size=50", strings.TrimSpace(roleID))
+		endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/contact/v3/functional_roles/%s/members?user_id_type=user_id&page_size=50", url.PathEscape(strings.TrimSpace(roleID)))
 		if pageToken != "" {
-			endpoint += "&page_token=" + pageToken
+			endpoint += "&page_token=" + url.QueryEscape(pageToken)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
@@ -1791,60 +1809,81 @@ type AttendanceUserStatData struct {
 	Datas  []AttendanceUserStatField `json:"datas"`
 }
 
-// QueryAttendanceUserStats 调用飞书 /attendance/v1/user_stats_datas/query 查询区间考勤统计
+// QueryAttendanceUserStats 调用飞书 /attendance/v1/user_stats_datas/query 查询区间考勤统计（按 200 人上限分片）
 func (c *Client) QueryAttendanceUserStats(
 	ctx context.Context,
 	userIDs []string,
 	startDate, endDate, operatorUserID string,
 ) ([]AttendanceUserStatData, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
 	token, err := c.getTenantAccessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]interface{}{
-		"locale":             "zh",
-		"stats_type":         "month",
-		"start_date":         startDate,
-		"end_date":           endDate,
-		"user_ids":           userIDs,
-		"need_histor":        true,
-		"current_group_only": true,
-		"user_id":            strings.TrimSpace(operatorUserID),
+	var startDateVal interface{} = startDate
+	if n, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(startDate), "-", "")); err == nil {
+		startDateVal = n
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
+	var endDateVal interface{} = endDate
+	if n, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(endDate), "-", "")); err == nil {
+		endDateVal = n
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"https://open.feishu.cn/open-apis/attendance/v1/user_stats_datas/query?employee_type=employee_id",
-		bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	const batchSize = 200
+	var all []AttendanceUserStatData
+	for i := 0; i < len(userIDs); i += batchSize {
+		end := i + batchSize
+		if end > len(userIDs) {
+			end = len(userIDs)
+		}
+		payload := map[string]interface{}{
+			"locale":             "zh",
+			"stats_type":         "month",
+			"start_date":         startDateVal,
+			"end_date":           endDateVal,
+			"user_ids":           userIDs[i:end],
+			"need_history":       true,
+			"current_group_only": true,
+			"user_id":            strings.TrimSpace(operatorUserID),
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			"https://open.feishu.cn/open-apis/attendance/v1/user_stats_datas/query?employee_type=employee_id",
+			bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
-	body, _ := io.ReadAll(resp.Body)
-	var parsed struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			UserDatas []AttendanceUserStatData `json:"user_datas"`
-		} `json:"data"`
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		var parsed struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				UserDatas []AttendanceUserStatData `json:"user_datas"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, fmt.Errorf("decode attendance stats failed: %w", err)
+		}
+		if parsed.Code != 0 {
+			return nil, fmt.Errorf("feishu attendance stats api error [%d]: %s", parsed.Code, parsed.Msg)
+		}
+		all = append(all, parsed.Data.UserDatas...)
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode attendance stats failed: %w", err)
-	}
-	if parsed.Code != 0 {
-		return nil, fmt.Errorf("feishu attendance stats api error [%d]: %s", parsed.Code, parsed.Msg)
-	}
-	return parsed.Data.UserDatas, nil
+	return all, nil
 }
 
 // SendInteractiveCardToChat 通过飞书应用机器人向指定群聊发送交互式卡片 (/im/v1/messages)
@@ -2093,7 +2132,7 @@ func (c *Client) GetDepartmentUsers(ctx context.Context, deptID string) ([]Simpl
 		endpoint := fmt.Sprintf("https://open.feishu.cn/open-apis/contact/v3/users/find_by_department?department_id=%s&department_id_type=%s&user_id_type=user_id&page_size=50",
 			urlQueryEscape(strings.TrimSpace(deptID)), deptIDType)
 		if pageToken != "" {
-			endpoint += "&page_token=" + pageToken
+			endpoint += "&page_token=" + url.QueryEscape(pageToken)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {

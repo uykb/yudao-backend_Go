@@ -174,6 +174,8 @@ func (h *AttendanceUIHandler) PageDeviceConfig(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 50
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -232,6 +234,7 @@ func (h *AttendanceUIHandler) PageDeviceConfig(c *gin.Context) {
 }
 
 func (h *AttendanceUIHandler) GetDeviceConfig(c *gin.Context) {
+	tenantID := getTenantID(c)
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
 	var sn, name, loc, fCode, fName, remark, calMode string
 	var ch, dir, status, timeOffsetSec, obsOffsetSec int
@@ -240,7 +243,7 @@ func (h *AttendanceUIHandler) GetDeviceConfig(c *gin.Context) {
 		SELECT device_sn, name, COALESCE(channel_no,1), direction, COALESCE(location,''),
 		       status, last_heartbeat_time, COALESCE(factory_code,'XINHE'), COALESCE(factory_name,'新和'), COALESCE(remark,''),
 		       COALESCE(calibration_mode,'AUTO'), COALESCE(time_offset_seconds,0), COALESCE(observed_offset_seconds,0), last_calibrated_at
-		FROM attendance_device WHERE id = ? AND deleted = 0`, id).Scan(
+		FROM attendance_device WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(
 		&sn, &name, &ch, &dir, &loc, &status, &hb, &fCode, &fName, &remark, &calMode, &timeOffsetSec, &obsOffsetSec, &lastCal)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": nil})
@@ -344,6 +347,9 @@ func (h *AttendanceUIHandler) UpdateDeviceConfig(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil || req.ID <= 0 {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数无效", "data": false})
 		return
+	}
+	if req.ChannelNo <= 0 {
+		req.ChannelNo = 1
 	}
 	calMode := normalizeDeviceCalibrationMode(req.CalibrationMode)
 	if calMode == hikvision.CalibrationModeNone {

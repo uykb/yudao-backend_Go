@@ -207,7 +207,9 @@ func (r *SQLiteSystemRepo) CreateUser(ctx context.Context, tenantID int64, u *sy
 	}
 
 	if len(roleIDs) > 0 {
-		_ = r.AssignUserRoles(ctx, tenantID, newID, roleIDs)
+		if err := r.AssignUserRoles(ctx, tenantID, newID, roleIDs); err != nil {
+			return newID, err
+		}
 	}
 	return newID, nil
 }
@@ -226,9 +228,44 @@ func (r *SQLiteSystemRepo) UpdateUser(ctx context.Context, tenantID int64, u *sy
 		return err
 	}
 	if roleIDs != nil {
-		_ = r.AssignUserRoles(ctx, tenantID, u.ID, roleIDs)
+		if err := r.AssignUserRoles(ctx, tenantID, u.ID, roleIDs); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (r *SQLiteSystemRepo) UpdateUserProfile(ctx context.Context, tenantID, userID int64, nickname, email, mobile, avatar *string, sex *int) error {
+	var sets []string
+	var args []interface{}
+	if nickname != nil {
+		sets = append(sets, "nickname = ?")
+		args = append(args, strings.TrimSpace(*nickname))
+	}
+	if email != nil {
+		sets = append(sets, "email = ?")
+		args = append(args, strings.TrimSpace(*email))
+	}
+	if mobile != nil {
+		sets = append(sets, "mobile = ?")
+		args = append(args, strings.TrimSpace(*mobile))
+	}
+	if avatar != nil {
+		sets = append(sets, "avatar = ?")
+		args = append(args, strings.TrimSpace(*avatar))
+	}
+	if sex != nil {
+		sets = append(sets, "sex = ?")
+		args = append(args, *sex)
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	sets = append(sets, "update_time = datetime('now', '+8 hours')")
+	args = append(args, tenantID, userID)
+	query := `UPDATE system_users SET ` + strings.Join(sets, ", ") + ` WHERE tenant_id = ? AND id = ? AND deleted = 0`
+	_, err := r.store.ExecWrite(ctx, query, args...)
+	return err
 }
 
 func (r *SQLiteSystemRepo) DeleteUser(ctx context.Context, tenantID, userID int64) error {
@@ -434,9 +471,9 @@ func (r *SQLiteSystemRepo) UpdateRoleStatus(ctx context.Context, tenantID, id in
 	return err
 }
 
-func (r *SQLiteSystemRepo) GetRoleMenuIDs(ctx context.Context, roleID int64) ([]int64, error) {
-	query := `SELECT menu_id FROM system_role_menu WHERE role_id = ? AND deleted = 0`
-	rows, err := r.store.ReadDB.QueryContext(ctx, query, roleID)
+func (r *SQLiteSystemRepo) GetRoleMenuIDs(ctx context.Context, tenantID, roleID int64) ([]int64, error) {
+	query := `SELECT menu_id FROM system_role_menu WHERE tenant_id = ? AND role_id = ? AND deleted = 0`
+	rows, err := r.store.ReadDB.QueryContext(ctx, query, tenantID, roleID)
 	if err != nil {
 		return nil, err
 	}
@@ -452,13 +489,13 @@ func (r *SQLiteSystemRepo) GetRoleMenuIDs(ctx context.Context, roleID int64) ([]
 	return list, nil
 }
 
-func (r *SQLiteSystemRepo) AssignRoleMenus(ctx context.Context, roleID int64, menuIDs []int64) error {
+func (r *SQLiteSystemRepo) AssignRoleMenus(ctx context.Context, tenantID, roleID int64, menuIDs []int64) error {
 	return r.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM system_role_menu WHERE role_id = ?`, roleID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM system_role_menu WHERE tenant_id = ? AND role_id = ?`, tenantID, roleID); err != nil {
 			return err
 		}
 		for _, mid := range menuIDs {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO system_role_menu (role_id, menu_id, tenant_id, create_time, update_time, deleted) VALUES (?, ?, 1, datetime('now', '+8 hours'), datetime('now', '+8 hours'), 0)`, roleID, mid); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO system_role_menu (role_id, menu_id, tenant_id, create_time, update_time, deleted) VALUES (?, ?, ?, datetime('now', '+8 hours'), datetime('now', '+8 hours'), 0)`, roleID, mid, tenantID); err != nil {
 				return err
 			}
 		}
@@ -466,10 +503,10 @@ func (r *SQLiteSystemRepo) AssignRoleMenus(ctx context.Context, roleID int64, me
 	})
 }
 
-func (r *SQLiteSystemRepo) AssignRoleDataScope(ctx context.Context, roleID int64, dataScope int, deptIDs []int64) error {
+func (r *SQLiteSystemRepo) AssignRoleDataScope(ctx context.Context, tenantID, roleID int64, dataScope int, deptIDs []int64) error {
 	deptIDsStr := joinInt64s(deptIDs)
-	query := `UPDATE system_role SET data_scope = ?, data_scope_dept_ids = ?, update_time = datetime('now', '+8 hours') WHERE id = ? AND deleted = 0`
-	_, err := r.store.ExecWrite(ctx, query, dataScope, deptIDsStr, roleID)
+	query := `UPDATE system_role SET data_scope = ?, data_scope_dept_ids = ?, update_time = datetime('now', '+8 hours') WHERE tenant_id = ? AND id = ? AND deleted = 0`
+	_, err := r.store.ExecWrite(ctx, query, dataScope, deptIDsStr, tenantID, roleID)
 	return err
 }
 

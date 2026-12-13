@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/acme/autocert"
@@ -55,6 +58,7 @@ func main() {
 	attRepo := repositories.NewSQLiteAttendanceRepo(store)
 	service := attendance.NewService(attRepo, attRepo, attRepo, attRepo)
 	service.SetLeaveRepo(attRepo)
+	service.SetMonthCloseRepo(attRepo)
 
 	// 考勤核心 & 海康云端对接服务 + UI + Excel 导出处理器
 	hikService := hikvision.NewService(store, hotCache, service)
@@ -64,6 +68,7 @@ func main() {
 	// 飞书开放平台审批事件 Webhook 处理器 & 通用模块化审批配置中心
 	approvalCenter := httpAdapter.NewFeishuApprovalCenterHandler(store, attUIHandler)
 	feishuHandler := httpAdapter.NewFeishuWebhookHandler()
+	feishuHandler.SetCache(hotCache)
 	feishuHandler.SetAttendanceApprovalHook(approvalCenter.DispatchFeishuApproval)
 
 	// 系统鉴权、菜单树、字典处理器
@@ -71,13 +76,13 @@ func main() {
 	sysHandler := httpAdapter.NewSystemHandler(sysRepo, hotCache)
 
 	// WebSocket 握手保活、BPM 流程网关、基础设施配置处理器
-	wsHandler := httpAdapter.NewWebSocketHandler()
+	wsHandler := httpAdapter.NewWebSocketHandler(hotCache)
 	bpmHandler := httpAdapter.NewBPMHandler(store)
 	infraHandler := httpAdapter.NewInfraHandler(hotCache, store)
 
 	// 注册框架原生定时任务处理器（可在「基础设施 -> 定时任务」中可视化管理、启停、修改 Cron 及一键执行）
 	infraHandler.RegisterJobHandler("feishuWeeklyRankJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
-		return attUIHandler.RunWeeklyRankingPushWithParam(ctx, tenantID, param)
+		return attUIHandler.RunWeeklyRankingPushWithParam(ctx, hotCache, tenantID, param, false)
 	})
 	infraHandler.RegisterJobHandler("feishuSalesReportDailySummaryJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
 		return attUIHandler.RunSalesReportDailySummary(ctx, tenantID, param)
@@ -95,12 +100,9 @@ func main() {
 		if factory == "" {
 			factory = "新和厂区"
 		}
-		loc, _ := time.LoadLocation("Asia/Shanghai")
-		if loc == nil {
-			loc = time.FixedZone("CST", 8*3600)
-		}
+		loc := db.ShanghaiLoc()
 		yesterday := time.Now().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
-		cnt, err := attUIHandler.SendAnomalySummaryWithWebhook(ctx, tenantID, factory, yesterday, p.WebhookURL)
+		cnt, err := attUIHandler.SendAnomalySummaryWithWebhook(ctx, hotCache, tenantID, factory, yesterday, p.WebhookURL, false)
 		if err != nil {
 			return "", err
 		}
@@ -126,8 +128,10 @@ func main() {
 	router := gin.New()
 	router.Use(gin.Recovery())
 	router.Use(httpAdapter.LoggerMiddleware())
+	router.Use(httpAdapter.ErrorLogMiddleware(store))
 	router.Use(httpAdapter.CORSMiddleware())
 	router.Use(httpAdapter.TenantMiddleware())
+	router.Use(httpAdapter.AuthMiddleware(hotCache, sysRepo))
 
 	handler.RegisterRoutes(router)
 	attUIHandler.RegisterRoutes(router)
@@ -156,11 +160,19 @@ func main() {
 	// 5. 启动后台海康云端补偿拉取与定时考勤核算任务 + HTTP/HTTPS 服务
 	schedulerCtx, schedulerCancel := context.WithCancel(context.Background())
 	defer schedulerCancel()
-	go hotCache.StartSweeper(schedulerCtx)
-	go hikService.StartBackgroundScheduler(schedulerCtx)
-	go attUIHandler.StartFeishuDailyNotifier(schedulerCtx, hotCache)
-	go attUIHandler.StartWeeklyRankScheduler(schedulerCtx, hotCache)
-	go infraHandler.StartInfraJobScheduler(schedulerCtx)
+	var bgWG sync.WaitGroup
+	launchBG := func(fn func()) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			fn()
+		}()
+	}
+	launchBG(func() { hotCache.StartSweeper(schedulerCtx) })
+	launchBG(func() { hikService.StartBackgroundScheduler(schedulerCtx) })
+	launchBG(func() { attUIHandler.StartFeishuDailyNotifier(schedulerCtx, hotCache) })
+	launchBG(func() { attUIHandler.StartWeeklyRankScheduler(schedulerCtx, hotCache) })
+	launchBG(func() { infraHandler.StartInfraJobScheduler(schedulerCtx) })
 
 	go func() {
 		log.Printf("[INFO] Yaowei Unified Core Engine listening on HTTP port %s (DB: %s)", cfg.Port, cfg.DBDriver)
@@ -195,14 +207,24 @@ func main() {
 			Cache:      autocert.DirCache(certDir),
 		}
 
+		allowedTLSHosts := make(map[string]bool, len(tlsHosts))
+		for _, h := range tlsHosts {
+			allowedTLSHosts[strings.ToLower(h)] = true
+		}
+
 		httpRedirectSrv := &http.Server{
 			Addr: ":80",
 			Handler: certManager.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Host == "" {
+				reqHost := strings.TrimSpace(r.Host)
+				if h, _, err := net.SplitHostPort(reqHost); err == nil {
+					reqHost = h
+				}
+				reqHost = strings.ToLower(reqHost)
+				if reqHost == "" || !allowedTLSHosts[reqHost] {
 					http.Error(w, "Bad Request", http.StatusBadRequest)
 					return
 				}
-				http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
+				http.Redirect(w, r, "https://"+reqHost+r.URL.RequestURI(), http.StatusMovedPermanently)
 			})),
 			ReadTimeout:  15 * time.Second,
 			WriteTimeout: 15 * time.Second,
@@ -236,24 +258,41 @@ func main() {
 		}()
 	}
 
-	// 6. 优雅退出 (Graceful Shutdown: HTTP 停止接收 -> Drain 排空 8192 Webhook 队列与防抖器 -> 关闭双连接池)
+	// 6. 优雅退出 (Graceful Shutdown: HTTP 停止接收 -> Drain 排空 8192 Webhook 队列与防抖器 -> 停止后台调度器 -> 关闭双连接池)
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	schedulerCancel()
 	log.Println("[INFO] Shutting down Unified Core Engine gracefully...")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	var srvWG sync.WaitGroup
 	for _, s := range servers {
-		if err := s.Shutdown(ctx); err != nil {
-			log.Printf("[ERROR] Server (%s) forced to shutdown: %v", s.Addr, err)
-		}
+		srvWG.Add(1)
+		go func(srvItem *http.Server) {
+			defer srvWG.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := srvItem.Shutdown(ctx); err != nil {
+				log.Printf("[ERROR] Server (%s) forced to shutdown: %v", srvItem.Addr, err)
+			}
+		}(s)
 	}
+	srvWG.Wait()
 
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	hikService.Shutdown(drainCtx)
 	drainCancel()
+
+	schedulerCancel()
+	bgDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-time.After(5 * time.Second):
+		log.Printf("[WARN] Background scheduler wait timed out after 5s")
+	}
 
 	if err := store.Close(); err != nil {
 		log.Printf("[WARN] SQLite store close warning: %v", err)

@@ -285,6 +285,10 @@ func (r *SQLiteAttendanceRepo) BatchSaveSummaries(ctx context.Context, summaries
                  actual_work_hours, status, late_minutes, early_minutes, is_manual_modified, deleted)
                 VALUES %s
                 ON CONFLICT (tenant_id, attendance_date, employee_no, factory_name) DO UPDATE SET
+                 employee_name = excluded.employee_name,
+                 dept_id = excluded.dept_id,
+                 dept_name = excluded.dept_name,
+                 deleted = 0,
                  shift_code = excluded.shift_code,
                  clock_in_time = excluded.clock_in_time,
                  clock_out_time = excluded.clock_out_time,
@@ -378,4 +382,32 @@ func (r *SQLiteAttendanceRepo) BatchGetApprovedLeavesByRange(ctx context.Context
 		}
 	}
 	return result, nil
+}
+
+// ListClosedMonths 查询区间内已月结封档的 (标准化厂区|YYYY-MM) 集合 (ReadDB)
+func (r *SQLiteAttendanceRepo) ListClosedMonths(ctx context.Context, tenantID int64, startYM, endYM string) (map[string]bool, error) {
+	closed := make(map[string]bool)
+	rows, err := r.store.ReadDB.QueryContext(ctx, `
+		SELECT factory_name, year_month
+		FROM attendance_month_close
+		WHERE tenant_id = ? AND deleted = 0 AND status = 1
+		  AND year_month >= ? AND year_month <= ?`,
+		tenantID, startYM, endYM)
+	if err != nil {
+		return closed, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fac, ym string
+		if err := rows.Scan(&fac, &ym); err == nil {
+			normFac := fac
+			if strings.Contains(fac, "鳌头") {
+				normFac = "鳌头厂区"
+			} else if strings.Contains(fac, "新和") {
+				normFac = "新和厂区"
+			}
+			closed[normFac+"|"+ym] = true
+		}
+	}
+	return closed, rows.Err()
 }

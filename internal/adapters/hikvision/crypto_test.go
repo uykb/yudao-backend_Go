@@ -1,11 +1,14 @@
 package hikvision
 
 import (
+	"crypto/aes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -89,5 +92,65 @@ func TestParseJSONMapStringEventInfo(t *testing.T) {
 	}
 	if got := getString(m, "deviceSerial"); got != "GT7038436-1" {
 		t.Fatalf("deviceSerial = %q, want GT7038436-1", got)
+	}
+}
+
+func TestAESGCMRoundTripAndLegacyECBDecrypt(t *testing.T) {
+	t.Setenv("APP_SECRET_KEY", "test-production-secret-key-2026")
+	orig := "cli_sec_abc123_super_secret"
+	enc, err := EncryptSecretHex(orig)
+	if err != nil {
+		t.Fatalf("EncryptSecretHex error: %v", err)
+	}
+	if !strings.HasPrefix(enc, "gcm:v1:") {
+		t.Fatalf("expected gcm:v1 prefix, got %q", enc)
+	}
+	if dec := DecryptSecretHex(enc); dec != orig {
+		t.Fatalf("GCM DecryptSecretHex = %q, want %q", dec, orig)
+	}
+
+	// Construct legacy AES-128-ECB ciphertext encrypted under defaultAESKey ("YW_HIK_2026_KEY!")
+	block, err := aes.NewCipher(defaultAESKey)
+	if err != nil {
+		t.Fatalf("aes.NewCipher: %v", err)
+	}
+	bs := block.BlockSize()
+	pad := bs - (len(orig) % bs)
+	padded := append([]byte(orig), make([]byte, pad)...)
+	for i := len(orig); i < len(padded); i++ {
+		padded[i] = byte(pad)
+	}
+	ecbCipher := make([]byte, len(padded))
+	for i := 0; i < len(padded); i += bs {
+		block.Encrypt(ecbCipher[i:i+bs], padded[i:i+bs])
+	}
+	legacyHex := hex.EncodeToString(ecbCipher)
+	if dec := DecryptSecretHex(legacyHex); dec != orig {
+		t.Fatalf("Legacy ECB DecryptSecretHex = %q, want %q", dec, orig)
+	}
+}
+
+func TestValidateExternalURL_SSRF(t *testing.T) {
+	badFeishu := []string{
+		"",
+		"http://open.feishu.cn/open-apis/bot/v2/hook/abc",
+		"https://127.0.0.1/open-apis/bot/v2/hook/abc",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://localhost/hook",
+		"https://evil.example.com/hook",
+	}
+	for _, u := range badFeishu {
+		if err := ValidateExternalURL(u, true); err == nil {
+			t.Errorf("ValidateExternalURL(%q, true) expected error, got nil", u)
+		}
+	}
+	if err := ValidateExternalURL("https://open.feishu.cn/open-apis/bot/v2/hook/abc", true); err != nil {
+		t.Fatalf("expected valid Feishu webhook to pass, got %v", err)
+	}
+	if err := ValidateExternalURL("http://10.0.0.5/api", false); err == nil {
+		t.Fatalf("expected private IP to be blocked for general external URL")
+	}
+	if err := ValidateExternalURL("https://api.example.com/v1", false); err != nil {
+		t.Fatalf("expected public HTTPS URL to pass, got %v", err)
 	}
 }

@@ -89,7 +89,9 @@ func (hc *HotCache) Get(ctx context.Context, key string) (string, bool) {
 	if ok {
 		if ent.expireAt > 0 && ent.expireAt <= nowUnix {
 			hc.mu.Lock()
-			delete(hc.items, key)
+			if latest, still := hc.items[key]; still && latest.expireAt > 0 && latest.expireAt <= nowUnix {
+				delete(hc.items, key)
+			}
 			hc.mu.Unlock()
 			return "", false
 		}
@@ -141,15 +143,20 @@ func (hc *HotCache) SetNX(ctx context.Context, key, val string, ttl time.Duratio
 	nowUnix := time.Now().Unix()
 	exp := calcExpireAt(ttl)
 
-	hc.mu.Lock()
+	hc.mu.RLock()
 	if ent, ok := hc.items[key]; ok && (ent.expireAt == 0 || ent.expireAt > nowUnix) {
-		hc.mu.Unlock()
+		hc.mu.RUnlock()
 		return false, nil
 	}
-	hc.items[key] = cacheEntry{value: val, expireAt: exp, persist: true}
-	hc.mu.Unlock()
+	hc.mu.RUnlock()
 
 	if hc.store == nil {
+		hc.mu.Lock()
+		defer hc.mu.Unlock()
+		if ent, ok := hc.items[key]; ok && (ent.expireAt == 0 || ent.expireAt > nowUnix) {
+			return false, nil
+		}
+		hc.items[key] = cacheEntry{value: val, expireAt: exp, persist: true}
 		return true, nil
 	}
 
@@ -180,6 +187,11 @@ func (hc *HotCache) SetNX(ctx context.Context, key, val string, ttl time.Duratio
 	if err != nil {
 		return false, err
 	}
+	if inserted {
+		hc.mu.Lock()
+		hc.items[key] = cacheEntry{value: val, expireAt: exp, persist: true}
+		hc.mu.Unlock()
+	}
 	return inserted, nil
 }
 
@@ -192,6 +204,25 @@ func (hc *HotCache) SetNXMemory(key, val string, ttl time.Duration) bool {
 	defer hc.mu.Unlock()
 	if ent, ok := hc.items[key]; ok && (ent.expireAt == 0 || ent.expireAt > nowUnix) {
 		return false
+	}
+	if len(hc.items) >= 10000 {
+		for k, ent := range hc.items {
+			if ent.expireAt > 0 && ent.expireAt <= nowUnix {
+				delete(hc.items, k)
+			}
+		}
+		if len(hc.items) >= 10000 {
+			evicted := 0
+			for k, ent := range hc.items {
+				if !ent.persist {
+					delete(hc.items, k)
+					evicted++
+					if evicted >= 2000 {
+						break
+					}
+				}
+			}
+		}
 	}
 	hc.items[key] = cacheEntry{value: val, expireAt: exp, persist: false}
 	return true

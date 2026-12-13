@@ -17,6 +17,7 @@ import (
 
 	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/adapters/feishu"
+	"yw-attendance-engine/internal/adapters/hikvision"
 )
 
 const (
@@ -79,6 +80,7 @@ func (h *AttendanceUIHandler) loadWeeklyRankConfig(ctx context.Context, tenantID
 		&lastTime, &cfg.LastPushStatus, &cfg.LastPushMsg)
 	if err == nil {
 		cfg.Enabled = enabledInt != 0
+		cfg.ChatID = hikvision.DecryptSecretHex(cfg.ChatID)
 		if lastTime.Valid {
 			cfg.LastPushTime = lastTime.Time.Format("2006-01-02 15:04:05")
 		}
@@ -89,6 +91,9 @@ func (h *AttendanceUIHandler) loadWeeklyRankConfig(ctx context.Context, tenantID
 // GetWeeklyRankConfig GET /admin-api/attendance/feishu/weekly-rank/get
 func (h *AttendanceUIHandler) GetWeeklyRankConfig(c *gin.Context) {
 	cfg := h.loadWeeklyRankConfig(c.Request.Context(), getTenantID(c))
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.ChatID)), "http") {
+		cfg.ChatID = maskWebhookURL(cfg.ChatID)
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": cfg})
 }
 
@@ -113,8 +118,32 @@ func (h *AttendanceUIHandler) SaveWeeklyRankConfig(c *gin.Context) {
 	if req.PunchHourStart < 0 || req.PunchHourStart > 23 {
 		req.PunchHourStart = 6
 	}
-	if req.PunchHourEnd < req.PunchHourStart || req.PunchHourEnd > 23 {
+	if req.PunchHourEnd < 0 || req.PunchHourEnd > 23 {
 		req.PunchHourEnd = 8
+	}
+	if req.PunchHourEnd < req.PunchHourStart {
+		req.PunchHourEnd = req.PunchHourStart
+	}
+
+	rawChat := strings.TrimSpace(req.ChatID)
+	storedChat := rawChat
+	if strings.Contains(rawChat, "******") {
+		var prevEnc string
+		_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+			SELECT COALESCE(chat_id,'') FROM attendance_weekly_rank_config
+			WHERE tenant_id = ? AND deleted = 0 LIMIT 1`, tenantID).Scan(&prevEnc)
+		storedChat = prevEnc
+	} else if strings.HasPrefix(strings.ToLower(rawChat), "http") {
+		if err := hikvision.ValidateExternalURL(rawChat, true); err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "非法的飞书 Webhook 地址: " + err.Error(), "data": false})
+			return
+		}
+		enc, encErr := hikvision.EncryptSecretHex(rawChat)
+		if encErr != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": encErr.Error(), "data": false})
+			return
+		}
+		storedChat = enc
 	}
 
 	enabledInt := 0
@@ -138,7 +167,7 @@ func (h *AttendanceUIHandler) SaveWeeklyRankConfig(c *gin.Context) {
 			update_time = datetime('now', '+8 hours'),
 			deleted = 0`,
 		tenantID, strings.TrimSpace(req.Name), enabledInt, req.PushWeekday, pt,
-		strings.TrimSpace(req.RoleID), strings.TrimSpace(req.OperatorUserID), strings.TrimSpace(req.ChatID),
+		strings.TrimSpace(req.RoleID), strings.TrimSpace(req.OperatorUserID), storedChat,
 		req.PunchHourStart, req.PunchHourEnd)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
@@ -217,6 +246,7 @@ func computePersonalAndDeptRanking(
 	startHour, endHour int,
 ) ([]personalRankItem, []deptRankItem) {
 	type acc struct {
+		name       string
 		count      int
 		totalSecs  int
 		department string
@@ -229,6 +259,10 @@ func computePersonalAndDeptRanking(
 		if name == "" {
 			name = "未知"
 		}
+		userKey := strings.TrimSpace(entry.UserID)
+		if userKey == "" {
+			userKey = name
+		}
 		dept := "未知部门"
 		for _, field := range entry.Datas {
 			if field.Title == "部门" && strings.TrimSpace(field.Value) != "" {
@@ -236,11 +270,11 @@ func computePersonalAndDeptRanking(
 				break
 			}
 		}
-		st, ok := userStats[name]
+		st, ok := userStats[userKey]
 		if !ok {
-			st = &acc{department: dept}
-			userStats[name] = st
-			order = append(order, name)
+			st = &acc{name: name, department: dept}
+			userStats[userKey] = st
+			order = append(order, userKey)
 		}
 		for _, field := range entry.Datas {
 			if secs, valid := parseFeishuNormalPunchSeconds(field.Value, startHour, endHour); valid {
@@ -254,8 +288,8 @@ func computePersonalAndDeptRanking(
 	deptMembers := make(map[string][]float64)
 	var deptNames []string
 
-	for _, name := range order {
-		st := userStats[name]
+	for _, userKey := range order {
+		st := userStats[userKey]
 		if _, exists := deptMembers[st.department]; !exists {
 			deptMembers[st.department] = nil
 			deptNames = append(deptNames, st.department)
@@ -266,7 +300,7 @@ func computePersonalAndDeptRanking(
 			deptMembers[st.department] = append(deptMembers[st.department], avgSecs)
 		}
 		personal = append(personal, personalRankItem{
-			Name:    name,
+			Name:    st.name,
 			Count:   st.count,
 			AvgTime: formatAvgSecondsHHMM(avgSecs),
 			AvgSecs: avgSecs,
@@ -423,6 +457,16 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 	if !force && !cfg.Enabled {
 		return "", nil
 	}
+	return h.runWeeklyRankingPushWithConfig(ctx, cache, tenantID, cfg, force)
+}
+
+func (h *AttendanceUIHandler) runWeeklyRankingPushWithConfig(
+	ctx context.Context,
+	cache *db.HotCache,
+	tenantID int64,
+	cfg weeklyRankConfig,
+	force bool,
+) (string, error) {
 	if strings.TrimSpace(cfg.RoleID) == "" || strings.TrimSpace(cfg.ChatID) == "" || strings.TrimSpace(cfg.OperatorUserID) == "" {
 		err := fmt.Errorf("每周排名配置不完整（roleId/operatorUserId/chatId 均必填）")
 		h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
@@ -432,16 +476,26 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 	loc := db.ShanghaiLoc()
 	fromDate, toDate := getLastWeekDateRange(time.Now().In(loc))
 
+	dedupKey := fmt.Sprintf("attendance:feishu:weekly_rank:%d:%s", tenantID, fromDate)
+	acquiredDedup := false
 	if !force && cache != nil {
-		dedupKey := fmt.Sprintf("attendance:feishu:weekly_rank:%d:%s", tenantID, fromDate)
 		ok, rErr := cache.SetNX(ctx, dedupKey, "1", 7*24*time.Hour)
 		if rErr == nil && !ok {
 			return "", nil
+		}
+		if rErr == nil && ok {
+			acquiredDedup = true
+		}
+	}
+	releaseDedup := func() {
+		if acquiredDedup && cache != nil {
+			_ = cache.Del(context.Background(), dedupKey)
 		}
 	}
 
 	appID, appSecret, err := h.loadFeishuAppCredentials(ctx, tenantID)
 	if err != nil {
+		releaseDedup()
 		h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
 		return "", err
 	}
@@ -449,6 +503,7 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 
 	userIDs, err := cli.GetFunctionalRoleMembers(ctx, cfg.RoleID)
 	if err != nil {
+		releaseDedup()
 		h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
 		return "", err
 	}
@@ -460,6 +515,7 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 
 	userDatas, err := cli.QueryAttendanceUserStats(ctx, userIDs, fromDate, toDate, cfg.OperatorUserID)
 	if err != nil {
+		releaseDedup()
 		h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
 		return "", err
 	}
@@ -472,10 +528,23 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 	personal, depts := computePersonalAndDeptRanking(userDatas, cfg.PunchHourStart, cfg.PunchHourEnd)
 	cardJSON, err := buildWeeklyRankingCardJSON(personal, depts, fromDate, toDate)
 	if err != nil {
+		releaseDedup()
 		h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
 		return "", err
 	}
-	if err := feishu.SendRawInteractiveCardToWebhook(ctx, cfg.ChatID, cardJSON); err != nil {
+	targetChat := strings.TrimSpace(cfg.ChatID)
+	if strings.HasPrefix(strings.ToLower(targetChat), "http") {
+		if err := hikvision.ValidateExternalURL(targetChat, true); err != nil {
+			releaseDedup()
+			h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
+			return "", err
+		}
+		err = feishu.SendRawInteractiveCardToWebhook(ctx, targetChat, cardJSON)
+	} else {
+		err = cli.SendInteractiveCardToChat(ctx, targetChat, cardJSON)
+	}
+	if err != nil {
+		releaseDedup()
 		h.recordWeeklyRankResult(ctx, tenantID, "FAILED", err.Error())
 		return "", err
 	}
@@ -486,8 +555,13 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 	return summaryMsg, nil
 }
 
-// RunWeeklyRankingPushWithParam runs the weekly ranking push using optional JSON overrides from infra_job.handler_param.
-func (h *AttendanceUIHandler) RunWeeklyRankingPushWithParam(ctx context.Context, tenantID int64, paramJSON string) (string, error) {
+// RunWeeklyRankingPushWithParam runs the weekly ranking push using optional JSON overrides in memory without mutating DB config.
+func (h *AttendanceUIHandler) RunWeeklyRankingPushWithParam(ctx context.Context, cache *db.HotCache, tenantID int64, paramJSON string, force bool) (string, error) {
+	return h.runWeeklyRankingPushInternal(ctx, cache, tenantID, paramJSON, force)
+}
+
+func (h *AttendanceUIHandler) runWeeklyRankingPushInternal(ctx context.Context, cache *db.HotCache, tenantID int64, paramJSON string, force bool) (string, error) {
+	// Fallback wrapper updated in Step 4; apply overrides safely on a copy if provided.
 	if strings.TrimSpace(paramJSON) != "" {
 		var override struct {
 			RoleID         string `json:"roleId"`
@@ -516,23 +590,10 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPushWithParam(ctx context.Context,
 			if override.PunchHourEnd > 0 {
 				cfg.PunchHourEnd = override.PunchHourEnd
 			}
-			enabledInt := 0
-			if cfg.Enabled {
-				enabledInt = 1
-			}
-			_, _ = h.store.ExecWrite(ctx, `
-				INSERT INTO attendance_weekly_rank_config
-				(tenant_id, name, enabled, push_weekday, push_time, role_id, operator_user_id, chat_id, punch_hour_start, punch_hour_end, deleted)
-				VALUES (?,?,?,?,?,?,?,?,?,?,0)
-				ON CONFLICT (tenant_id) DO UPDATE SET
-					role_id = excluded.role_id, operator_user_id = excluded.operator_user_id,
-					chat_id = excluded.chat_id, punch_hour_start = excluded.punch_hour_start,
-					punch_hour_end = excluded.punch_hour_end, update_time = datetime('now', '+8 hours')`,
-				tenantID, cfg.Name, enabledInt, cfg.PushWeekday, cfg.PushTime,
-				cfg.RoleID, cfg.OperatorUserID, cfg.ChatID, cfg.PunchHourStart, cfg.PunchHourEnd)
+			return h.runWeeklyRankingPushWithConfig(ctx, cache, tenantID, cfg, force)
 		}
 	}
-	return h.RunWeeklyRankingPush(ctx, nil, tenantID, true)
+	return h.RunWeeklyRankingPush(ctx, cache, tenantID, force)
 }
 
 // TriggerWeeklyRankPush POST /admin-api/attendance/feishu/weekly-rank/trigger

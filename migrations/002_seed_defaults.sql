@@ -13,6 +13,6 @@ INSERT OR IGNORE INTO infra_job (
 ) VALUES
     ('飞书上周考勤排行榜推送', 2, 'feishuWeeklyRankJob', '{"roleId":"dxd17vadaxy1ro9","operatorUserId":"7b6f547g","webhookUrl":"","punchHourStart":6,"punchHourEnd":8}', '0 0 8 ? * MON', 0, 0, 0, 0),
     ('销售部工作日报-22:30当日汇总', 2, 'feishuSalesReportDailySummaryJob', '{"ruleName":"销售部工作日报","webhookUrl":""}', '0 30 22 ? * MON-FRI', 0, 0, 0, 0),
-    ('销售部工作日报-次日8点未提交提醒', 2, 'feishuSalesReportMissingJob', '{"ruleName":"销售部工作日报","webhookUrl":""}', '0 0 8 ? * MON-SAT', 0, 0, 0, 0),
+    ('销售部工作日报-次日8点未提交提醒', 2, 'feishuSalesReportMissingJob', '{"ruleName":"销售部工作日报","webhookUrl":""}', '0 0 8 ? * TUE-SAT', 0, 0, 0, 0),
     ('车间管理群每日考勤异常汇总', 2, 'attendanceDailyAnomalyNotifyJob', '{"factoryName":"新和厂区","webhookUrl":""}', '0 30 9 * * ?', 0, 0, 0, 0),
     ('飞书代员工请假审批同步兜底', 1, 'feishuProxyApprovalSyncJob', '{"days":3}', '0 */15 * * * ?', 0, 0, 0, 0);

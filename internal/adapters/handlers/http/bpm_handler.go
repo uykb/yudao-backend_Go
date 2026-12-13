@@ -1,7 +1,10 @@
 package http
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +14,54 @@ import (
 
 	"yw-attendance-engine/internal/adapters/db"
 )
+
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		*f = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexInt64(v)
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	*f = flexInt64(v)
+	return nil
+}
+
+func parseBPMPageParams(c *gin.Context) (pageNo, pageSize, offset int) {
+	pageNo, _ = strconv.Atoi(c.DefaultQuery("pageNo", "1"))
+	pageSize, _ = strconv.Atoi(c.DefaultQuery("pageSize", "10"))
+	if pageNo <= 0 {
+		pageNo = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
+	}
+	offset = (pageNo - 1) * pageSize
+	return pageNo, pageSize, offset
+}
 
 // BPMHandler 工作流程与审批中心处理器 (基于 SQLite bpm_task/bpm_process_instance 持久化)
 type BPMHandler struct {
@@ -77,8 +128,9 @@ func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
 		bpm.GET("/process-instance/get-next-approval-nodes", emptyList)
 		bpm.GET("/process-instance/get-form-fields-permission", emptyObj)
 		bpm.POST("/process-instance/create", h.CreateProcessInstance)
-		bpm.DELETE("/process-instance/cancel", successAction)
-		bpm.DELETE("/process-instance/cancel-by-admin", successAction)
+		bpm.DELETE("/process-instance/cancel", h.CancelProcessInstance)
+		bpm.DELETE("/process-instance/cancel-by-start-user", h.CancelProcessInstance)
+		bpm.DELETE("/process-instance/cancel-by-admin", h.CancelProcessInstance)
 
 		// 3. 流程模型与定义
 		bpm.GET("/model/list", emptyList)
@@ -88,16 +140,17 @@ func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
 		bpm.PUT("/model/update", successAction)
 		bpm.DELETE("/model/delete", successAction)
 
-		bpm.GET("/process-definition/page", emptyPage)
-		bpm.GET("/process-definition/list", emptyList)
+		seededDefs := []gin.H{
+			{"id": "workshop-proxy-leave", "name": "车间代员工请假/补卡申请（飞书联动）", "category": "attendance", "formType": 10},
+		}
+		bpm.GET("/process-definition/page", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"list": seededDefs, "total": len(seededDefs)}, "msg": "success"})
+		})
+		bpm.GET("/process-definition/list", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"code": 0, "data": seededDefs, "msg": "success"})
+		})
 		bpm.GET("/process-definition/simple-list", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{
-				"code": 0,
-				"data": []gin.H{
-					{"id": "workshop-proxy-leave", "name": "车间代员工请假/补卡申请（飞书联动）", "category": "attendance"},
-				},
-				"msg": "success",
-			})
+			c.JSON(http.StatusOK, gin.H{"code": 0, "data": seededDefs, "msg": "success"})
 		})
 		bpm.GET("/process-definition/get", emptyObj)
 
@@ -135,43 +188,74 @@ func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
 	}
 }
 
-func (h *BPMHandler) GetTaskTodoPage(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
+func (h *BPMHandler) queryBPMTaskPage(c *gin.Context, statusFilter string) {
+	tenantID := getTenantID(c)
+	_, pageSize, offset := parseBPMPageParams(c)
+
+	where := "WHERE t.tenant_id = ? AND t.deleted = 0"
+	if statusFilter != "" {
+		where += " AND " + statusFilter
+	}
+	args := []interface{}{tenantID}
+	if name := strings.TrimSpace(c.Query("name")); name != "" {
+		where += " AND (t.name LIKE ? OR t.process_instance_name LIKE ?)"
+		args = append(args, "%"+name+"%", "%"+name+"%")
 	}
 
-	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
-		SELECT id, process_instance_id, process_instance_name, name,
-		       assignee_user_id, COALESCE(assignee_user_name, ''), status, COALESCE(reason, ''),
-		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', create_time), '')
-		FROM bpm_task
-		WHERE tenant_id = ? AND status = 0
-		ORDER BY id DESC;
-	`, tenantID)
+	var total int64
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM bpm_task t "+where, args...).Scan(&total)
 
-	type RespItem struct {
-		ID                  int64  `json:"id"`
-		ProcessInstanceId   int64  `json:"processInstanceId"`
-		ProcessInstanceName string `json:"processInstanceName"`
-		Name                string `json:"name"`
-		AssigneeUserId      int64  `json:"assigneeUserId"`
-		AssigneeUserName    string `json:"assigneeUserName"`
-		Status              int    `json:"status"`
-		Reason              string `json:"reason"`
-		CreateTime          string `json:"createTime"`
-	}
+	query := fmt.Sprintf(`
+		SELECT t.id, t.process_instance_id, COALESCE(p.name, t.process_instance_name, ''), t.name,
+		       t.assignee_user_id, COALESCE(t.assignee_user_name, ''), t.status, COALESCE(t.reason, ''),
+		       COALESCE(strftime('%%Y-%%m-%%d %%H:%%M:%%S', t.create_time), ''),
+		       COALESCE(strftime('%%Y-%%m-%%d %%H:%%M:%%S', t.end_time), ''),
+		       COALESCE(p.start_user_id, 1), COALESCE(p.start_user_name, '管理员'),
+		       COALESCE(strftime('%%Y-%%m-%%d %%H:%%M:%%S', p.start_time), '')
+		FROM bpm_task t
+		LEFT JOIN bpm_process_instance p ON p.id = t.process_instance_id AND p.tenant_id = t.tenant_id AND p.deleted = 0
+		%s
+		ORDER BY t.id DESC
+		LIMIT ? OFFSET ?`, where)
+	args = append(args, pageSize, offset)
 
-	list := make([]RespItem, 0)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
+	list := make([]gin.H, 0)
 	if err == nil && rows != nil {
 		defer rows.Close()
 		for rows.Next() {
-			var item RespItem
-			if err := rows.Scan(
-				&item.ID, &item.ProcessInstanceId, &item.ProcessInstanceName, &item.Name,
-				&item.AssigneeUserId, &item.AssigneeUserName, &item.Status, &item.Reason, &item.CreateTime,
-			); err == nil {
-				list = append(list, item)
+			var (
+				id, procID, assigneeID, startUID                               int64
+				procName, taskName, assigneeName, reason, createT, endT        string
+				startUName, procStartT                                         string
+				dbStatus                                                       int
+			)
+			if rows.Scan(
+				&id, &procID, &procName, &taskName,
+				&assigneeID, &assigneeName, &dbStatus, &reason,
+				&createT, &endT, &startUID, &startUName, &procStartT,
+			) == nil {
+				list = append(list, gin.H{
+					"id":                  strconv.FormatInt(id, 10),
+					"processInstanceId":   strconv.FormatInt(procID, 10),
+					"processInstanceName": procName,
+					"name":                taskName,
+					"assigneeUserId":      assigneeID,
+					"assigneeUserName":    assigneeName,
+					"assigneeUser":        gin.H{"id": assigneeID, "nickname": assigneeName},
+					"status":              mapBPMTaskStatus(dbStatus),
+					"reason":              reason,
+					"createTime":          createT,
+					"endTime":             endT,
+					"durationInMillis":    calcDurationMs(createT, endT),
+					"processInstance": gin.H{
+						"id":         strconv.FormatInt(procID, 10),
+						"name":       procName,
+						"createTime": procStartT,
+						"startUser":  gin.H{"id": startUID, "nickname": startUName},
+						"summary":    []gin.H{},
+					},
+				})
 			}
 		}
 	}
@@ -180,119 +264,32 @@ func (h *BPMHandler) GetTaskTodoPage(c *gin.Context) {
 		"code": 0,
 		"data": gin.H{
 			"list":  list,
-			"total": len(list),
+			"total": total,
 		},
 		"msg": "success",
 	})
+}
+
+func (h *BPMHandler) GetTaskTodoPage(c *gin.Context) {
+	h.queryBPMTaskPage(c, "t.status IN (0, 1)")
 }
 
 func (h *BPMHandler) GetTaskDonePage(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
-	}
-
-	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
-		SELECT id, process_instance_id, process_instance_name, name,
-		       assignee_user_id, COALESCE(assignee_user_name, ''), status, COALESCE(reason, ''),
-		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', create_time), ''),
-		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', COALESCE(end_time, create_time)), '')
-		FROM bpm_task
-		WHERE tenant_id = ? AND status IN (2, 3, 4)
-		ORDER BY id DESC;
-	`, tenantID)
-
-	type RespItem struct {
-		ID                  int64  `json:"id"`
-		ProcessInstanceId   int64  `json:"processInstanceId"`
-		ProcessInstanceName string `json:"processInstanceName"`
-		Name                string `json:"name"`
-		AssigneeUserId      int64  `json:"assigneeUserId"`
-		AssigneeUserName    string `json:"assigneeUserName"`
-		Status              int    `json:"status"`
-		Reason              string `json:"reason"`
-		CreateTime          string `json:"createTime"`
-		EndTime             string `json:"endTime"`
-	}
-
-	list := make([]RespItem, 0)
-	if err == nil && rows != nil {
-		defer rows.Close()
-		for rows.Next() {
-			var item RespItem
-			if err := rows.Scan(
-				&item.ID, &item.ProcessInstanceId, &item.ProcessInstanceName, &item.Name,
-				&item.AssigneeUserId, &item.AssigneeUserName, &item.Status, &item.Reason, &item.CreateTime, &item.EndTime,
-			); err == nil {
-				list = append(list, item)
-			}
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
-		"data": gin.H{
-			"list":  list,
-			"total": len(list),
-		},
-		"msg": "success",
-	})
+	h.queryBPMTaskPage(c, "t.status IN (2, 3, 4)")
 }
 
 func (h *BPMHandler) GetTaskManagerPage(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
-	}
-
-	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
-		SELECT id, process_instance_id, process_instance_name, name,
-		       assignee_user_id, COALESCE(assignee_user_name, ''), status, COALESCE(reason, ''),
-		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', create_time), '')
-		FROM bpm_task
-		WHERE tenant_id = ?
-		ORDER BY id DESC;
-	`, tenantID)
-
-	type RespItem struct {
-		ID                  int64  `json:"id"`
-		ProcessInstanceId   int64  `json:"processInstanceId"`
-		ProcessInstanceName string `json:"processInstanceName"`
-		Name                string `json:"name"`
-		AssigneeUserId      int64  `json:"assigneeUserId"`
-		AssigneeUserName    string `json:"assigneeUserName"`
-		Status              int    `json:"status"`
-		Reason              string `json:"reason"`
-		CreateTime          string `json:"createTime"`
-	}
-
-	list := make([]RespItem, 0)
-	if err == nil && rows != nil {
-		defer rows.Close()
-		for rows.Next() {
-			var item RespItem
-			if err := rows.Scan(
-				&item.ID, &item.ProcessInstanceId, &item.ProcessInstanceName, &item.Name,
-				&item.AssigneeUserId, &item.AssigneeUserName, &item.Status, &item.Reason, &item.CreateTime,
-			); err == nil {
-				list = append(list, item)
-			}
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
-		"data": gin.H{
-			"list":  list,
-			"total": len(list),
-		},
-		"msg": "success",
-	})
+	h.queryBPMTaskPage(c, "")
 }
 
 func (h *BPMHandler) GetTaskDetail(c *gin.Context) {
+	tenantID := getTenantID(c)
 	idStr := c.Query("id")
 	id, _ := strconv.ParseInt(idStr, 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "id 无效", "data": nil})
+		return
+	}
 
 	var (
 		procID   int64
@@ -300,64 +297,96 @@ func (h *BPMHandler) GetTaskDetail(c *gin.Context) {
 		taskName string
 		status   int
 	)
-	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT process_instance_id, process_instance_name, name, status
-		FROM bpm_task WHERE id = ?;
-	`, id).Scan(&procID, &procName, &taskName, &status)
+		FROM bpm_task WHERE id = ? AND tenant_id = ? AND deleted = 0;
+	`, id, tenantID).Scan(&procID, &procName, &taskName, &status)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "任务不存在", "data": nil})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"id":                  id,
-			"processInstanceId":   procID,
+			"id":                  strconv.FormatInt(id, 10),
+			"processInstanceId":   strconv.FormatInt(procID, 10),
 			"processInstanceName": procName,
 			"name":                taskName,
-			"status":              status,
+			"status":              mapBPMTaskStatus(status),
 		},
 		"msg": "success",
 	})
 }
 
 func (h *BPMHandler) GetMyProcessInstancePage(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
+	tenantID := getTenantID(c)
+	_, pageSize, offset := parseBPMPageParams(c)
+
+	where := "WHERE tenant_id = ? AND deleted = 0"
+	args := []interface{}{tenantID}
+	if name := strings.TrimSpace(c.Query("name")); name != "" {
+		where += " AND name LIKE ?"
+		args = append(args, "%"+name+"%")
+	}
+	if stStr := strings.TrimSpace(c.Query("status")); stStr != "" {
+		if st, err := strconv.Atoi(stStr); err == nil {
+			where += " AND status = ?"
+			args = append(args, st)
+		}
 	}
 
-	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
+	var total int64
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM bpm_process_instance "+where, args...).Scan(&total)
+
+	query := fmt.Sprintf(`
 		SELECT id, name, COALESCE(category, ''), status, result,
 		       start_user_id, COALESCE(start_user_name, ''),
-		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', start_time), ''),
-		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', COALESCE(end_time, start_time)), ''),
+		       COALESCE(strftime('%%Y-%%m-%%d %%H:%%M:%%S', start_time), ''),
+		       COALESCE(strftime('%%Y-%%m-%%d %%H:%%M:%%S', COALESCE(end_time, start_time)), ''),
 		       COALESCE(business_key, '')
 		FROM bpm_process_instance
-		WHERE tenant_id = ?
-		ORDER BY id DESC;
-	`, tenantID)
+		%s
+		ORDER BY id DESC
+		LIMIT ? OFFSET ?`, where)
+	args = append(args, pageSize, offset)
 
-	type RespItem struct {
-		ID            int64  `json:"id"`
-		Name          string `json:"name"`
-		Category      string `json:"category"`
-		Status        int    `json:"status"`
-		Result        int    `json:"result"`
-		StartUserId   int64  `json:"startUserId"`
-		StartUserName string `json:"startUserName"`
-		StartTime     string `json:"startTime"`
-		EndTime       string `json:"endTime"`
-		BusinessKey   string `json:"businessKey"`
-	}
-
-	list := make([]RespItem, 0)
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), query, args...)
+	list := make([]gin.H, 0)
 	if err == nil && rows != nil {
 		defer rows.Close()
 		for rows.Next() {
-			var item RespItem
-			if err := rows.Scan(
-				&item.ID, &item.Name, &item.Category, &item.Status, &item.Result,
-				&item.StartUserId, &item.StartUserName, &item.StartTime, &item.EndTime, &item.BusinessKey,
-			); err == nil {
-				list = append(list, item)
+			var (
+				id, startUserID                                  int64
+				status, result                                   int
+				name, category, startUserName, startT, endT, bk  string
+			)
+			if rows.Scan(
+				&id, &name, &category, &status, &result,
+				&startUserID, &startUserName, &startT, &endT, &bk,
+			) == nil {
+				catName := category
+				if category == "attendance" {
+					catName = "车间考勤与飞书代申请"
+				}
+				list = append(list, gin.H{
+					"id":               strconv.FormatInt(id, 10),
+					"name":             name,
+					"category":         category,
+					"categoryName":     catName,
+					"status":           status,
+					"result":           result,
+					"startUserId":      startUserID,
+					"startUserName":    startUserName,
+					"startUser":        gin.H{"id": startUserID, "nickname": startUserName},
+					"startTime":        startT,
+					"createTime":       startT,
+					"endTime":          endT,
+					"durationInMillis": calcDurationMs(startT, endT),
+					"businessKey":      bk,
+					"tasks":            []gin.H{},
+					"summary":          []gin.H{},
+				})
 			}
 		}
 	}
@@ -366,15 +395,20 @@ func (h *BPMHandler) GetMyProcessInstancePage(c *gin.Context) {
 		"code": 0,
 		"data": gin.H{
 			"list":  list,
-			"total": len(list),
+			"total": total,
 		},
 		"msg": "success",
 	})
 }
 
 func (h *BPMHandler) GetProcessInstanceDetail(c *gin.Context) {
+	tenantID := getTenantID(c)
 	idStr := c.Query("id")
 	id, _ := strconv.ParseInt(idStr, 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "id 无效", "data": nil})
+		return
+	}
 
 	var (
 		name        string
@@ -384,42 +418,57 @@ func (h *BPMHandler) GetProcessInstanceDetail(c *gin.Context) {
 		startTime   string
 		businessKey string
 	)
-	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT name, status, result, COALESCE(start_user_name, ''), COALESCE(strftime('%Y-%m-%d %H:%M:%S', start_time), ''), COALESCE(business_key, '')
-		FROM bpm_process_instance WHERE id = ?;
-	`, id).Scan(&name, &status, &result, &startUser, &startTime, &businessKey)
+		FROM bpm_process_instance WHERE id = ? AND tenant_id = ? AND deleted = 0;
+	`, id, tenantID).Scan(&name, &status, &result, &startUser, &startTime, &businessKey)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "流程实例不存在", "data": nil})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"id":            id,
+			"id":            strconv.FormatInt(id, 10),
 			"name":          name,
 			"status":        status,
 			"result":        result,
 			"startUserName": startUser,
+			"startUser":     gin.H{"nickname": startUser},
 			"startTime":     startTime,
 			"businessKey":   businessKey,
-			"tasks":         []gin.H{},
+			"tasks":         h.queryBPMTasksByInstance(c, tenantID, id),
 		},
 		"msg": "success",
 	})
 }
 
 func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
-	}
+	tenantID := getTenantID(c)
 
 	var req struct {
 		ProcessDefinitionId string                 `json:"processDefinitionId"`
 		Variables           map[string]interface{} `json:"variables"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
+		return
+	}
 
-	procName := "车间考勤代申请 - " + time.Now().Format("200601021504")
-	if req.ProcessDefinitionId != "" {
-		procName = req.ProcessDefinitionId + " - " + time.Now().Format("200601021504")
+	nowStr := db.NowShanghai().Format("200601021504")
+	procName := "车间考勤代申请 - " + nowStr
+	if strings.TrimSpace(req.ProcessDefinitionId) != "" {
+		procName = strings.TrimSpace(req.ProcessDefinitionId) + " - " + nowStr
+	}
+
+	startUserID := c.GetInt64("user_id")
+	if startUserID <= 0 {
+		startUserID = 1
+	}
+	startUserName := strings.TrimSpace(c.GetString("username"))
+	if startUserName == "" {
+		startUserName = "管理员"
 	}
 
 	var procID int64
@@ -428,8 +477,8 @@ func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
 			INSERT INTO bpm_process_instance (
 				tenant_id, name, process_definition_id, category, status, result,
 				start_user_id, start_user_name, business_key
-			) VALUES (?, ?, ?, 'attendance', 1, 1, 1, '管理员(涂贞强)', ?);
-		`, tenantID, procName, req.ProcessDefinitionId, "YW-BPM-"+strconv.FormatInt(db.NowShanghai().Unix(), 10))
+			) VALUES (?, ?, ?, 'attendance', 1, 1, ?, ?, ?);
+		`, tenantID, procName, req.ProcessDefinitionId, startUserID, startUserName, "YW-BPM-"+strconv.FormatInt(db.NowShanghai().Unix(), 10))
 		if err != nil {
 			return err
 		}
@@ -442,8 +491,8 @@ func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
 			INSERT INTO bpm_task (
 				tenant_id, process_instance_id, process_instance_name, name,
 				assignee_user_id, assignee_user_name, status
-			) VALUES (?, ?, ?, '部门负责人审批', 1, '管理员(涂贞强)', 0);
-		`, tenantID, procID, procName)
+			) VALUES (?, ?, ?, '部门负责人审批', ?, ?, 0);
+		`, tenantID, procID, procName, startUserID, startUserName)
 		return err
 	})
 
@@ -455,70 +504,146 @@ func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": strconv.FormatInt(procID, 10), "msg": "success"})
 }
 
-func (h *BPMHandler) ApproveTask(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
-	}
-
+func (h *BPMHandler) CancelProcessInstance(c *gin.Context) {
+	tenantID := getTenantID(c)
 	var req struct {
-		ID     int64  `json:"id"`
-		Reason string `json:"reason"`
+		ID     flexInt64 `json:"id"`
+		Reason string    `json:"reason"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	procID := int64(req.ID)
+	if procID <= 0 {
+		procID, _ = strconv.ParseInt(strings.TrimSpace(c.Query("id")), 10, 64)
+	}
+	if procID <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "流程实例 id 无效", "data": false})
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "发起人取消"
+	}
 
-	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
-		var procID int64
-		_ = tx.QueryRowContext(c.Request.Context(), `
-			UPDATE bpm_task
-			SET status = 2, reason = ?, end_time = datetime('now', '+8 hours')
-			WHERE id = ? AND tenant_id = ?
-			RETURNING process_instance_id;
-		`, req.Reason, req.ID, tenantID).Scan(&procID)
-
-		if procID > 0 {
-			_, _ = tx.ExecContext(c.Request.Context(), `
-				UPDATE bpm_process_instance
-				SET status = 2, result = 2, end_time = datetime('now', '+8 hours')
-				WHERE id = ? AND tenant_id = ?;
-			`, procID, tenantID)
+	var updatedRows int64
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(c.Request.Context(), `
+			UPDATE bpm_process_instance
+			SET status = 4, result = 4, end_time = datetime('now', '+8 hours'),
+			    update_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ? AND deleted = 0 AND status IN (0, 1);
+		`, procID, tenantID)
+		if err != nil {
+			return err
+		}
+		updatedRows, _ = res.RowsAffected()
+		if updatedRows > 0 {
+			_, err = tx.ExecContext(c.Request.Context(), `
+				UPDATE bpm_task
+				SET status = 4, reason = CASE WHEN COALESCE(reason,'') = '' THEN ? ELSE reason END,
+				    end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+				WHERE process_instance_id = ? AND tenant_id = ? AND deleted = 0 AND status IN (0, 1);
+			`, reason, procID, tenantID)
+			return err
 		}
 		return nil
 	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "取消流程实例失败: " + err.Error(), "data": false})
+		return
+	}
+	if updatedRows == 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "流程实例不存在或已结束", "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "success"})
+}
+
+func (h *BPMHandler) ApproveTask(c *gin.Context) {
+	tenantID := getTenantID(c)
+
+	var req struct {
+		ID     flexInt64 `json:"id"`
+		Reason string    `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || int64(req.ID) <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "data": false, "msg": "任务 id 无效"})
+		return
+	}
+
+	var procID int64
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(c.Request.Context(), `
+			UPDATE bpm_task
+			SET status = 2, reason = ?, end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ? AND deleted = 0 AND status IN (0, 1)
+			RETURNING process_instance_id;
+		`, req.Reason, int64(req.ID), tenantID).Scan(&procID)
+		if err != nil {
+			return err
+		}
+		if procID > 0 {
+			_, err = tx.ExecContext(c.Request.Context(), `
+				UPDATE bpm_process_instance
+				SET status = 2, result = 2, end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+				WHERE id = ? AND tenant_id = ? AND deleted = 0;
+			`, procID, tenantID)
+			return err
+		}
+		return nil
+	})
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "data": false, "msg": "任务不存在或已审批"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "data": false, "msg": "审批失败: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已通过"})
 }
 
 func (h *BPMHandler) RejectTask(c *gin.Context) {
-	tenantID := c.GetInt64("tenant_id")
-	if tenantID <= 0 {
-		tenantID = 1
-	}
+	tenantID := getTenantID(c)
 
 	var req struct {
-		ID     int64  `json:"id"`
-		Reason string `json:"reason"`
+		ID     flexInt64 `json:"id"`
+		Reason string    `json:"reason"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil || int64(req.ID) <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "data": false, "msg": "任务 id 无效"})
+		return
+	}
 
-	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
-		var procID int64
-		_ = tx.QueryRowContext(c.Request.Context(), `
+	var procID int64
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(c.Request.Context(), `
 			UPDATE bpm_task
-			SET status = 3, reason = ?, end_time = datetime('now', '+8 hours')
-			WHERE id = ? AND tenant_id = ?
+			SET status = 3, reason = ?, end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ? AND deleted = 0 AND status IN (0, 1)
 			RETURNING process_instance_id;
-		`, req.Reason, req.ID, tenantID).Scan(&procID)
-
+		`, req.Reason, int64(req.ID), tenantID).Scan(&procID)
+		if err != nil {
+			return err
+		}
 		if procID > 0 {
-			_, _ = tx.ExecContext(c.Request.Context(), `
+			_, err = tx.ExecContext(c.Request.Context(), `
 				UPDATE bpm_process_instance
-				SET status = 3, result = 3, end_time = datetime('now', '+8 hours')
-				WHERE id = ? AND tenant_id = ?;
+				SET status = 3, result = 3, end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+				WHERE id = ? AND tenant_id = ? AND deleted = 0;
 			`, procID, tenantID)
+			return err
 		}
 		return nil
 	})
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "data": false, "msg": "任务不存在或已审批"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "data": false, "msg": "退回失败: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已退回"})
 }
@@ -531,16 +656,16 @@ func mapBPMTaskStatus(dbStatus int) int {
 }
 
 type bpmTaskRecord struct {
-	ID                  int64
-	ProcessInstanceID   int64
-	ProcessInstanceName string
-	Name                string
-	AssigneeUserID      int64
-	AssigneeUserName    string
-	Status              int
-	Reason              string
-	CreateTime          string
-	EndTime             string
+	ID                  int64  `json:"id"`
+	ProcessInstanceID   int64  `json:"processInstanceId"`
+	ProcessInstanceName string `json:"processInstanceName"`
+	Name                string `json:"name"`
+	AssigneeUserID      int64  `json:"assigneeUserId"`
+	AssigneeUserName    string `json:"assigneeUserName"`
+	Status              int    `json:"status"`
+	Reason              string `json:"reason"`
+	CreateTime          string `json:"createTime"`
+	EndTime             string `json:"endTime"`
 }
 
 func (h *BPMHandler) queryBPMTasksByInstance(c *gin.Context, tenantID, procID int64) []bpmTaskRecord {
@@ -647,23 +772,35 @@ func (h *BPMHandler) WithdrawTask(c *gin.Context) {
 		return
 	}
 
-	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
-		var procID int64
-		_ = tx.QueryRowContext(c.Request.Context(), `
+	var procID int64
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(c.Request.Context(), `
 			UPDATE bpm_task
 			SET status = 4, reason = CASE WHEN COALESCE(reason,'') = '' THEN '申请人撤回' ELSE reason END,
 			    end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
-			WHERE id = ? AND tenant_id = ?
+			WHERE id = ? AND tenant_id = ? AND deleted = 0 AND status IN (0, 1)
 			RETURNING process_instance_id`, taskID, tenantID).Scan(&procID)
+		if err != nil {
+			return err
+		}
 		if procID > 0 {
-			_, _ = tx.ExecContext(c.Request.Context(), `
+			_, err = tx.ExecContext(c.Request.Context(), `
 				UPDATE bpm_process_instance
 				SET status = 4, result = 4, end_time = datetime('now', '+8 hours'),
 				    update_time = datetime('now', '+8 hours')
-				WHERE id = ? AND tenant_id = ?`, procID, tenantID)
+				WHERE id = ? AND tenant_id = ? AND deleted = 0`, procID, tenantID)
+			return err
 		}
 		return nil
 	})
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "data": false, "msg": "任务不存在或已完成，无法撤回"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "data": false, "msg": "撤回失败: " + err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "已撤回"})
 }
 
@@ -839,7 +976,7 @@ func (h *BPMHandler) GetBpmnModelView(c *gin.Context) {
 			"assigneeUser":      gin.H{"id": t.AssigneeUserID, "nickname": t.AssigneeUserName},
 		})
 	}
-	if status == 2 {
+	if status == 2 || status == 3 || status == 4 {
 		finishedIDs = append(finishedIDs, "end")
 	}
 

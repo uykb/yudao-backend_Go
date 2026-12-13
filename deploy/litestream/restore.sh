@@ -24,6 +24,12 @@ for ext in "" "-wal" "-shm"; do
   fi
 done
 
+LITESTREAM_META_DIR="$(dirname "${DB_PATH}")/.$(basename "${DB_PATH}")-litestream"
+if [[ -d "${LITESTREAM_META_DIR}" ]]; then
+  mv "${LITESTREAM_META_DIR}" "${LITESTREAM_META_DIR}.bak.${TS}"
+  echo "[restore] Backed up stale Litestream metadata ${LITESTREAM_META_DIR}"
+fi
+
 mkdir -p "$(dirname "${DB_PATH}")"
 echo "[restore] Restoring ${DB_PATH} from Cloudflare R2 via Litestream..."
 litestream restore -config "${CFG_PATH}" -if-replica-exists -o "${DB_PATH}" "${DB_PATH}"
@@ -35,8 +41,15 @@ fi
 
 if command -v sqlite3 >/dev/null 2>&1; then
   echo "[restore] Verifying SQLite integrity..."
-  sqlite3 "${DB_PATH}" "PRAGMA integrity_check;"
+  INTEGRITY_RES="$(sqlite3 "${DB_PATH}" "PRAGMA integrity_check;" | tr -d '\r\n')"
+  echo "[restore] integrity_check = ${INTEGRITY_RES}"
+  if [[ "${INTEGRITY_RES}" != "ok" ]]; then
+    echo "[restore] ERROR: SQLite integrity_check failed: ${INTEGRITY_RES}" >&2
+    exit 1
+  fi
 fi
+
+chown -R admin:admin "$(dirname "${DB_PATH}")"
 
 echo "[restore] Starting services..."
 systemctl start yw-attendance.service

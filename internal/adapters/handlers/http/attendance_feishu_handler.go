@@ -186,6 +186,10 @@ func (h *AttendanceUIHandler) SaveAttendanceFeishuConfig(c *gin.Context) {
 			SELECT COALESCE(notify_webhook_url,'') FROM attendance_feishu_config
 			WHERE tenant_id = ? AND factory_name = ? AND deleted = 0`, tenantID, fName).Scan(&encURL)
 	} else if rawURL != "" {
+		if err := hikvision.ValidateExternalURL(rawURL, true); err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "非法的飞书 Webhook 地址: " + err.Error(), "data": false})
+			return
+		}
 		if encrypted, encErr := hikvision.EncryptSecretHex(rawURL); encErr == nil {
 			encURL = encrypted
 		} else {
@@ -294,7 +298,7 @@ func (h *AttendanceUIHandler) SaveFeishuAppConfig(c *gin.Context) {
 	}
 	var encSecret string
 	rawSec := strings.TrimSpace(req.AppSecret)
-	if strings.Contains(rawSec, "*") {
+	if strings.Contains(rawSec, "******") {
 		_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 			SELECT COALESCE(app_secret,'') FROM system_feishu_app_config
 			WHERE tenant_id = ? AND deleted = 0 LIMIT 1`, tenantID).Scan(&encSecret)
@@ -489,13 +493,26 @@ func (h *AttendanceUIHandler) SendAnomalySummaryToGroup(
 // otherwise falls back to attendance_feishu_config.
 func (h *AttendanceUIHandler) SendAnomalySummaryWithWebhook(
 	ctx context.Context,
+	cache *db.HotCache,
 	tenantID int64,
 	factoryName, dateStr, webhookURL string,
+	force bool,
 ) (int, error) {
-	if strings.TrimSpace(webhookURL) == "" {
-		return h.SendAnomalySummaryToGroup(ctx, nil, tenantID, factoryName, dateStr, true)
+	trimmedWebhook := strings.TrimSpace(webhookURL)
+	if trimmedWebhook == "" {
+		return h.SendAnomalySummaryToGroup(ctx, cache, tenantID, factoryName, dateStr, force)
+	}
+	if err := hikvision.ValidateExternalURL(trimmedWebhook, true); err != nil {
+		return 0, fmt.Errorf("非法的飞书 Webhook 地址: %w", err)
 	}
 	fName := normalizeMonthCloseFactory(factoryName)
+	if !force && cache != nil {
+		dedupKey := fmt.Sprintf("attendance:feishu:notify:%d:%s:%s", tenantID, fName, dateStr)
+		ok, _ := cache.SetNX(ctx, dedupKey, "1", 24*time.Hour)
+		if !ok {
+			return 0, nil
+		}
+	}
 	rows, err := h.store.ReadDB.QueryContext(ctx, `
 		SELECT COALESCE(employee_no,''), COALESCE(employee_name,''), COALESCE(shift_code,'DAY_SHIFT'),
 		       COALESCE(status,0), COALESCE(late_minutes,0), COALESCE(early_minutes,0)
@@ -1209,73 +1226,81 @@ func (h *AttendanceUIHandler) applyProxyApplication(
 	loc := db.ShanghaiLoc()
 	stStr := startTime.In(loc).Format("2006-01-02 15:04:05")
 	etStr := endTime.In(loc).Format("2006-01-02 15:04:05")
+	appliedInt := 1
 
-	switch applyType {
-	case ProxyApplyMakeup:
-		_, err := h.store.ExecWrite(ctx, `
-			INSERT INTO attendance_raw_record
-			(tenant_id, device_sn, channel_no, direction, employee_no, employee_name, card_number,
-			 punch_time, raw_punch_time, calibration_offset_seconds, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, factory_name, deleted)
-			VALUES (?,'FEISHU_PROXY',1,0,?,?,'',?,?,0,'PROXY','FEISHU_PROXY',0,?,1,1,?,0)`,
-			tenantID, resolvedNo, resolvedName, stStr, stStr,
-			fmt.Sprintf(`{"applicant":"%s","instanceCode":"%s","reason":"%s"}`, applicantName, instCode, reason),
-			resolvedFactory)
-		if err != nil {
-			return err
+	var leaveRowID int64
+	if err := h.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		switch applyType {
+		case ProxyApplyMakeup:
+			rawPayloadBytes, _ := json.Marshal(map[string]string{
+				"applicant":    applicantName,
+				"instanceCode": instCode,
+				"reason":       reason,
+			})
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO attendance_raw_record
+				(tenant_id, device_sn, channel_no, direction, employee_no, employee_name, card_number,
+				 punch_time, raw_punch_time, calibration_offset_seconds, verify_mode, source_type, process_status, raw_payload, access_type, auth_result, factory_name, deleted)
+				VALUES (?,'FEISHU_PROXY',1,0,?,?,'',?,?,0,'PROXY','FEISHU_PROXY',0,?,1,1,?,0)`,
+				tenantID, resolvedNo, resolvedName, stStr, stStr,
+				string(rawPayloadBytes),
+				resolvedFactory); err != nil {
+				return err
+			}
+			applied = true
+		case ProxyApplyLeave:
+			res, err := tx.ExecContext(ctx, `
+				INSERT INTO attendance_leave_record
+				(tenant_id, factory_name, employee_no, employee_name, leave_type, start_time, end_time, leave_hours, approval_status, feishu_instance_code, reason, deleted)
+				VALUES (?,?,?,?,?,?,?,?,1,?,?,0)`,
+				tenantID, resolvedFactory, resolvedNo, resolvedName, leaveType,
+				stStr, etStr, hours, instCode, reason)
+			if err != nil {
+				return err
+			}
+			leaveRowID, _ = res.LastInsertId()
+			applied = true
+		default:
+			applied = true
 		}
-		applied = true
-	case ProxyApplyLeave:
-		res, err := h.store.ExecWrite(ctx, `
-			INSERT INTO attendance_leave_record
-			(tenant_id, factory_name, employee_no, employee_name, leave_type, start_time, end_time, leave_hours, approval_status, feishu_instance_code, reason, deleted)
-			VALUES (?,?,?,?,?,?,?,?,1,?,?,0)`,
-			tenantID, resolvedFactory, resolvedNo, resolvedName, leaveType,
-			stStr, etStr, hours, instCode, reason)
-		if err != nil {
-			return err
+
+		updatedExisting := false
+		if instCode != "" {
+			res, err := tx.ExecContext(ctx, `
+				UPDATE attendance_proxy_application
+				SET factory_name = ?, employee_no = ?, employee_name = ?, apply_type = ?, leave_type = ?,
+				    start_time = ?, end_time = ?, hours = ?, reason = ?, applicant_name = ?,
+				    approval_status = 1, applied_to_attendance = ?, update_time = datetime('now', '+8 hours')
+				WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0`,
+				resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
+				stStr, etStr, hours, reason, applicantName, appliedInt, tenantID, instCode)
+			if err == nil {
+				if aff, _ := res.RowsAffected(); aff > 0 {
+					updatedExisting = true
+				}
+			}
 		}
-		leaveRowID, _ := res.LastInsertId()
+		if !updatedExisting {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO attendance_proxy_application
+				(tenant_id, factory_name, employee_no, employee_name, apply_type, leave_type, start_time, end_time, hours, reason, applicant_name, feishu_instance_code, approval_status, applied_to_attendance, deleted)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,0)`,
+				tenantID, resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
+				stStr, etStr, hours, reason, applicantName, instCode, appliedInt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if applyType == ProxyApplyLeave && applied {
 		procID := instCode
 		if procID == "" {
 			procID = fmt.Sprintf("ATT-%d", leaveRowID)
 		}
 		h.syncSingleLeaveToHrm(ctx, tenantID, resolvedFactory, resolvedNo, resolvedName, leaveType, stStr, etStr, hours, reason, procID, 2, 0)
-		applied = true
-	default:
-		applied = true
-	}
-
-	appliedInt := 0
-	if applied {
-		appliedInt = 1
-	}
-
-	updatedExisting := false
-	if instCode != "" {
-		res, err := h.store.ExecWrite(ctx, `
-			UPDATE attendance_proxy_application
-			SET factory_name = ?, employee_no = ?, employee_name = ?, apply_type = ?, leave_type = ?,
-			    start_time = ?, end_time = ?, hours = ?, reason = ?, applicant_name = ?,
-			    approval_status = 1, applied_to_attendance = ?, update_time = datetime('now', '+8 hours')
-			WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0`,
-			resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
-			stStr, etStr, hours, reason, applicantName, appliedInt, tenantID, instCode)
-		if err == nil {
-			if aff, _ := res.RowsAffected(); aff > 0 {
-				updatedExisting = true
-			}
-		}
-	}
-	if !updatedExisting {
-		_, err := h.store.ExecWrite(ctx, `
-			INSERT INTO attendance_proxy_application
-			(tenant_id, factory_name, employee_no, employee_name, apply_type, leave_type, start_time, end_time, hours, reason, applicant_name, feishu_instance_code, approval_status, applied_to_attendance, deleted)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,0)`,
-			tenantID, resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
-			stStr, etStr, hours, reason, applicantName, instCode, appliedInt)
-		if err != nil {
-			return err
-		}
 	}
 
 	if h.useCase != nil && (applyType == ProxyApplyMakeup || applyType == ProxyApplyLeave) {
@@ -1406,7 +1431,11 @@ func (h *AttendanceUIHandler) revokeProxyApplication(
 	}
 
 	if h.useCase != nil && appliedInt != 0 && (aType == ProxyApplyLeave || aType == ProxyApplyMakeup) {
-		startD := time.Date(st.Time.In(loc).Year(), st.Time.In(loc).Month(), st.Time.In(loc).Day(), 0, 0, 0, 0, loc)
+		stLocal := st.Time.In(loc)
+		startD := time.Date(stLocal.Year(), stLocal.Month(), stLocal.Day(), 0, 0, 0, 0, loc)
+		if aType == ProxyApplyMakeup && stLocal.Hour() < 11 {
+			startD = startD.AddDate(0, 0, -1)
+		}
 		endD := time.Date(et.Time.In(loc).Year(), et.Time.In(loc).Month(), et.Time.In(loc).Day(), 0, 0, 0, 0, loc)
 		_, _ = h.useCase.Recalculate(ctx, attendance.RecalculateRequest{
 			TenantID:    tenant,
@@ -1461,6 +1490,23 @@ func (h *AttendanceUIHandler) HandleAttendanceFeishuApproval(ctx context.Context
 	}
 
 	if normStatus == "REJECTED" || normStatus == "CANCELED" || normStatus == "CANCELLED" || normStatus == "DELETED" {
+		// Re-query Feishu instance status to prevent forged revocation webhooks from deleting local records
+		if appID, appSecret, credErr := h.loadFeishuAppCredentials(ctx, tenantID); credErr == nil {
+			liveInst, liveErr := feishu.NewClient(appID, appSecret).GetApprovalInstance(ctx, instCode)
+			if liveErr != nil || liveInst == nil {
+				log.Printf("[Attendance][Feishu][Security] Failed to verify instance %s status from Feishu before revocation: %v", instCode, liveErr)
+				return
+			}
+			liveStatus := strings.ToUpper(strings.TrimSpace(liveInst.Status))
+			if liveStatus != "REJECTED" && liveStatus != "CANCELED" && liveStatus != "CANCELLED" && liveStatus != "DELETED" {
+				log.Printf("[Attendance][Feishu][Security] Live Feishu status (%s) does not match revocation event (%s) for %s, ignored", liveStatus, normStatus, instCode)
+				return
+			}
+			normStatus = liveStatus
+		} else {
+			log.Printf("[Attendance][Feishu][Security] Cannot verify instance %s without Feishu credentials, revocation skipped", instCode)
+			return
+		}
 		newSt := 3
 		if normStatus == "REJECTED" {
 			newSt = 2

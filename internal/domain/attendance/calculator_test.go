@@ -252,3 +252,49 @@ func TestCalculator_HalfHourCeilingAndMealDeductions(t *testing.T) {
 		})
 	}
 }
+
+func TestCalculator_CrossMonthAndCrossYearNightShiftAndDebounce(t *testing.T) {
+	calc := NewCalculator(DefaultDayShiftRule, DefaultNightShiftRule)
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	emp := Employee{ID: 7, TenantID: 1, EmployeeNo: "10099", Name: "跨月测试员", FactoryName: "新和厂区"}
+
+	// 1. Cross-month (2026-03-31 -> 2026-04-01) normal night shift + MissingIn recovery
+	punchesMonth := []RawPunch{
+		{PunchTime: time.Date(2026, 3, 30, 19, 55, 0, 0, loc)},
+		{PunchTime: time.Date(2026, 3, 31, 8, 1, 0, 0, loc)},
+		// 2026-03-31 missed 20:00 clock-in, only midnight/morning punches on 2026-04-01
+		{PunchTime: time.Date(2026, 4, 1, 1, 5, 0, 0, loc)},
+		{PunchTime: time.Date(2026, 4, 1, 8, 2, 0, 0, loc)},
+	}
+	sMar30 := calc.CalculateEmployeeDay(emp, time.Date(2026, 3, 30, 0, 0, 0, 0, loc), punchesMonth, nil)
+	if sMar30.Status != StatusNormal || sMar30.ShiftCode != string(ShiftNight) || sMar30.ActualWorkHours != 11.5 {
+		t.Fatalf("2026-03-30 cross-month night shift got shift=%s status=%d hrs=%.1f", sMar30.ShiftCode, sMar30.Status, sMar30.ActualWorkHours)
+	}
+	sMar31 := calc.CalculateEmployeeDay(emp, time.Date(2026, 3, 31, 0, 0, 0, 0, loc), punchesMonth, &sMar30)
+	if sMar31.ShiftCode != string(ShiftNight) || sMar31.Status != StatusMissingIn || sMar31.ClockOutTime == nil || sMar31.ClockOutTime.Format("2006-01-02 15:04") != "2026-04-01 08:02" {
+		t.Fatalf("2026-03-31 cross-month MissingIn got shift=%s status=%d out=%v", sMar31.ShiftCode, sMar31.Status, sMar31.ClockOutTime)
+	}
+
+	// 2. Cross-year (2026-12-31 -> 2027-01-01) night shift + MissingIn recovery
+	punchesYear := []RawPunch{
+		{PunchTime: time.Date(2026, 12, 30, 19, 50, 0, 0, loc)},
+		{PunchTime: time.Date(2026, 12, 31, 8, 0, 0, 0, loc)},
+		{PunchTime: time.Date(2026, 12, 31, 19, 58, 0, 0, loc)},
+		{PunchTime: time.Date(2027, 1, 1, 8, 3, 0, 0, loc)},
+	}
+	sDec30 := calc.CalculateEmployeeDay(emp, time.Date(2026, 12, 30, 0, 0, 0, 0, loc), punchesYear, nil)
+	sDec31 := calc.CalculateEmployeeDay(emp, time.Date(2026, 12, 31, 0, 0, 0, 0, loc), punchesYear, &sDec30)
+	if sDec31.ShiftCode != string(ShiftNight) || sDec31.Status != StatusNormal || sDec31.ActualWorkHours != 11.5 {
+		t.Fatalf("2026-12-31 cross-year night shift got shift=%s status=%d hrs=%.1f", sDec31.ShiftCode, sDec31.Status, sDec31.ActualWorkHours)
+	}
+
+	// 3. 30-minute debounce on night-shift early leave (duplicate punch within 10m of 20:00 clock-in stays MissingOut, not early leave)
+	punchesDebounce := []RawPunch{
+		{PunchTime: time.Date(2026, 4, 2, 19, 56, 0, 0, loc)},
+		{PunchTime: time.Date(2026, 4, 2, 20, 8, 0, 0, loc)},
+	}
+	sDeb := calc.CalculateEmployeeDay(emp, time.Date(2026, 4, 2, 0, 0, 0, 0, loc), punchesDebounce, nil)
+	if sDeb.ShiftCode != string(ShiftNight) || sDeb.Status != StatusMissingOut {
+		t.Fatalf("expected NIGHT_SHIFT StatusMissingOut due to 30m debounce, got shift=%s status=%d", sDeb.ShiftCode, sDeb.Status)
+	}
+}

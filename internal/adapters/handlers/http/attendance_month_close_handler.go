@@ -196,15 +196,25 @@ func (h *AttendanceUIHandler) CloseMonth(c *gin.Context) {
 	var purgedCount int64
 	nowStr := time.Now().In(loc).Format("2006-01-02 15:04:05")
 
+	factoryLike := "%" + strings.TrimSuffix(factoryName, "厂区") + "%"
+	var existingStatus int
+	if qErr := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT status FROM attendance_month_close
+		WHERE tenant_id = ? AND deleted = 0 AND factory_name = ? AND year_month = ? LIMIT 1`,
+		tenantID, factoryName, req.YearMonth).Scan(&existingStatus); qErr == nil && existingStatus == 1 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": fmt.Sprintf("%s %s 已处于月结封档状态，请勿重复封档", factoryName, req.YearMonth), "data": nil})
+		return
+	}
+
 	err = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
 		// Snapshot summary totals before closing (summaries are permanently preserved).
 		if err := tx.QueryRowContext(c.Request.Context(), `
 			SELECT COUNT(*), COALESCE(SUM(actual_work_hours), 0)
 			FROM attendance_daily_summary
 			WHERE tenant_id = ? AND deleted = 0
-			  AND factory_name = ?
+			  AND factory_name LIKE ?
 			  AND attendance_date >= ? AND attendance_date <= ?`,
-			tenantID, factoryName, monthStart.Format("2006-01-02"), monthEnd.Format("2006-01-02")).Scan(&sumCount, &totalHours); err != nil {
+			tenantID, factoryLike, monthStart.Format("2006-01-02"), monthEnd.Format("2006-01-02")).Scan(&sumCount, &totalHours); err != nil {
 			return err
 		}
 
@@ -212,9 +222,9 @@ func (h *AttendanceUIHandler) CloseMonth(c *gin.Context) {
 		purgeRes, err := tx.ExecContext(c.Request.Context(), `
 			DELETE FROM attendance_raw_record
 			WHERE tenant_id = ?
-			  AND factory_name = ?
+			  AND factory_name LIKE ?
 			  AND punch_time >= ? AND punch_time <= ?`,
-			tenantID, factoryName,
+			tenantID, factoryLike,
 			monthStart.Format("2006-01-02 00:00:00"),
 			monthEnd.Format("2006-01-02 23:59:59"))
 		if err != nil {

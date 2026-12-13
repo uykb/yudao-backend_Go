@@ -114,28 +114,34 @@ func (h *AttendanceUIHandler) resolveSalesReportRuleAndMembers(
 			}
 		}
 		for _, deptID := range matchedRule.FromDepartmentIDs {
-			if users, uErr := cli.GetDepartmentUsers(ctx, deptID); uErr == nil {
-				for _, u := range users {
-					expectedUsers[u.UserID] = u.Name
-				}
+			users, uErr := cli.GetDepartmentUsers(ctx, deptID)
+			if uErr != nil {
+				return "", "", "", nil, fmt.Errorf("查询汇报部门[%s]成员失败: %w", deptID, uErr)
+			}
+			for _, u := range users {
+				expectedUsers[u.UserID] = u.Name
 			}
 		}
 	}
 
 	if strings.TrimSpace(param.RoleID) != "" {
-		if uids, rErr := cli.GetFunctionalRoleMembers(ctx, param.RoleID); rErr == nil {
-			for _, uid := range uids {
-				if _, exists := expectedUsers[uid]; !exists {
-					expectedUsers[uid] = ""
-				}
+		uids, rErr := cli.GetFunctionalRoleMembers(ctx, param.RoleID)
+		if rErr != nil {
+			return "", "", "", nil, fmt.Errorf("查询汇报角色[%s]成员失败: %w", param.RoleID, rErr)
+		}
+		for _, uid := range uids {
+			if _, exists := expectedUsers[uid]; !exists {
+				expectedUsers[uid] = ""
 			}
 		}
 	}
 	for _, deptID := range param.DepartmentIDs {
-		if users, uErr := cli.GetDepartmentUsers(ctx, deptID); uErr == nil {
-			for _, u := range users {
-				expectedUsers[u.UserID] = u.Name
-			}
+		users, uErr := cli.GetDepartmentUsers(ctx, deptID)
+		if uErr != nil {
+			return "", "", "", nil, fmt.Errorf("查询部门[%s]成员失败: %w", deptID, uErr)
+		}
+		for _, u := range users {
+			expectedUsers[u.UserID] = u.Name
 		}
 	}
 	for _, uid := range append(param.ExtraUserIDs, param.UserIDs...) {
@@ -283,7 +289,7 @@ func buildSalesReportSummaryCardJSON(
 	}
 
 	if len(missingNames) > 0 {
-		b.WriteString(fmt.Sprintf("\n**⏳ 截至 21:00 暂未提交（%d 人）**：%s", len(missingNames), strings.Join(missingNames, "、")))
+		b.WriteString(fmt.Sprintf("\n**⏳ 截至 22:30 暂未提交（%d 人）**：%s", len(missingNames), strings.Join(missingNames, "、")))
 	} else if expectedCount > 0 {
 		b.WriteString("\n🎉 全员已完成当日汇报提交！")
 	}
@@ -391,11 +397,14 @@ func (h *AttendanceUIHandler) RunSalesReportMissingNotify(ctx context.Context, t
 		return "", err
 	}
 
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	if loc == nil {
-		loc = time.FixedZone("CST", 8*3600)
+	loc := time.FixedZone("CST", 8*3600)
+	if loaded, lErr := time.LoadLocation("Asia/Shanghai"); lErr == nil && loaded != nil {
+		loc = loaded
 	}
 	yesterday := time.Now().In(loc).AddDate(0, 0, -1)
+	if yesterday.Weekday() == time.Sunday {
+		return "昨日为周日无销售日报任务，跳过未提交提醒", nil
+	}
 	dayStart := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, loc)
 	dayEnd := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 23, 59, 59, 0, loc)
 	dateStr := yesterday.Format("2006-01-02")

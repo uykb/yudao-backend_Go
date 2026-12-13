@@ -92,20 +92,23 @@ func computeAutoOffset(
 	}
 
 	// Subtract typical cloud webhook relay latency (3s) before evaluating the +/-5s deadband.
-	// This prevents accurate devices with occasional 6~7s relay latency from false calibration.
+	// Note: a slightly ahead device (delta in [-5, 0)) stays in the deadband instead of over-correcting via -3s relay baseline.
 	netOffset := delta - calibrationNetworkAllowanceSec
-	if netOffset >= -calibrationDeadbandSec && netOffset <= calibrationDeadbandSec {
+	if (delta >= -calibrationDeadbandSec && netOffset <= calibrationDeadbandSec) ||
+		(netOffset >= -calibrationDeadbandSec && netOffset <= calibrationDeadbandSec) {
 		if currentOffset != 0 && len(pruned) >= 2 {
-			prevNet := pruned[len(pruned)-2].delta - calibrationNetworkAllowanceSec
-			if prevNet >= -calibrationDeadbandSec && prevNet <= calibrationDeadbandSec {
+			prevDelta := pruned[len(pruned)-2].delta
+			prevNet := prevDelta - calibrationNetworkAllowanceSec
+			if (prevDelta >= -calibrationDeadbandSec && prevNet <= calibrationDeadbandSec) ||
+				(prevNet >= -calibrationDeadbandSec && prevNet <= calibrationDeadbandSec) {
 				return pruned, 0, true
 			}
 		}
 		return pruned, currentOffset, false
 	}
 
-	// Device clock ahead of NTP server time: physical punch cannot occur in the future.
-	if netOffset < -calibrationDeadbandSec {
+	// Device clock genuinely ahead of NTP server time (delta < -5s): physical punch cannot occur in the future.
+	if delta < -calibrationDeadbandSec {
 		candidate := netOffset
 		if candidate > 0 {
 			candidate = 0
@@ -240,7 +243,7 @@ func (s *Service) resolveWebhookCalibration(
 		}
 	}
 
-	if s.store != nil {
+	if s.store != nil && delta >= -calibrationMaxValidDeltaSec && delta <= calibrationMaxValidDeltaSec {
 		_, _ = s.store.ExecWrite(ctx, `
 			UPDATE attendance_device
 			SET observed_offset_seconds = ?, update_time = datetime('now', '+8 hours')
@@ -275,7 +278,15 @@ func (s *Service) RecalibrateDeviceRecords(
 		return 0, fmt.Errorf("deviceSn is required")
 	}
 
-	offsetSec := s.resolveStoredDeviceOffset(ctx, tenantID, deviceSN, 1)
+	channelNo := 1
+	_ = s.store.ReadDB.QueryRowContext(ctx, `
+		SELECT COALESCE(channel_no, 1) FROM attendance_device
+		WHERE tenant_id = ? AND device_sn = ? AND deleted = 0
+		ORDER BY id ASC LIMIT 1`, tenantID, deviceSN).Scan(&channelNo)
+	if channelNo <= 0 {
+		channelNo = 1
+	}
+	offsetSec := s.resolveStoredDeviceOffset(ctx, tenantID, deviceSN, channelNo)
 	startStr := startDate.In(s.loc).Format("2006-01-02 00:00:00")
 	endStr := endDate.In(s.loc).Format("2006-01-02 23:59:59")
 

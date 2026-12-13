@@ -85,6 +85,8 @@ func (h *SystemHandler) RegisterRoutes(r *gin.Engine) {
 			user.PUT("/update-status", h.UserUpdateStatus)
 			user.GET("/export-excel", h.UserExportExcel)
 			user.GET("/profile/get", h.UserProfileGet)
+			user.PUT("/profile/update", h.UserProfileUpdate)
+			user.PUT("/profile/update-password", h.UserProfileUpdatePassword)
 		}
 
 		// 5. 权限分配 (角色菜单、用户角色)
@@ -236,18 +238,20 @@ func (h *SystemHandler) getTenantID(c *gin.Context) int64 {
 	return tid
 }
 
-func generateRandomToken() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+func generateRandomToken() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func (h *SystemHandler) extractToken(c *gin.Context) string {
 	authHeader := c.GetHeader("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") {
-		return strings.TrimPrefix(authHeader, "Bearer ")
+	if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+		return strings.TrimSpace(authHeader[7:])
 	}
-	return authHeader
+	return strings.TrimSpace(authHeader)
 }
 
 func (h *SystemHandler) getSession(ctx context.Context, token string) *system.SessionToken {
@@ -276,13 +280,37 @@ func (h *SystemHandler) Login(c *gin.Context) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Username) == "" || req.Password == "" {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请求参数格式错误", "data": nil})
 		return
 	}
 
+	failKey := "auth:login_fail:" + c.ClientIP() + ":" + strings.ToLower(strings.TrimSpace(req.Username))
+	if h.cache != nil {
+		if rawCnt, ok := h.cache.Get(c.Request.Context(), failKey); ok {
+			if cnt, _ := strconv.Atoi(rawCnt); cnt >= 10 {
+				c.JSON(http.StatusOK, gin.H{"code": 429, "msg": "登录失败次数过多，请5分钟后再试", "data": nil})
+				return
+			}
+		}
+	}
+
+	recordLoginFail := func() {
+		if h.cache == nil {
+			return
+		}
+		cnt := 1
+		if rawCnt, ok := h.cache.Get(c.Request.Context(), failKey); ok {
+			if prev, err := strconv.Atoi(rawCnt); err == nil {
+				cnt = prev + 1
+			}
+		}
+		_ = h.cache.Set(context.Background(), failKey, strconv.Itoa(cnt), 5*time.Minute)
+	}
+
 	user, err := h.sysRepo.GetUserByUsername(c.Request.Context(), tenantID, req.Username)
 	if err != nil || user == nil {
+		recordLoginFail()
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "账号或密码不正确", "data": nil})
 		return
 	}
@@ -293,12 +321,24 @@ func (h *SystemHandler) Login(c *gin.Context) {
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
+		recordLoginFail()
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "账号或密码不正确", "data": nil})
 		return
 	}
+	if h.cache != nil {
+		_ = h.cache.Del(context.Background(), failKey)
+	}
 
-	accessToken := generateRandomToken()
-	refreshToken := generateRandomToken()
+	accessToken, err := generateRandomToken()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "生成令牌失败", "data": nil})
+		return
+	}
+	refreshToken, err := generateRandomToken()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "生成刷新令牌失败", "data": nil})
+		return
+	}
 	expiresAt := time.Now().Add(24 * time.Hour)
 
 	session := system.SessionToken{
@@ -332,13 +372,24 @@ func (h *SystemHandler) Login(c *gin.Context) {
 func (h *SystemHandler) Logout(c *gin.Context) {
 	token := h.extractToken(c)
 	if token != "" && h.cache != nil {
-		h.cache.Del(context.Background(), "yw_go_token:"+token)
+		if sess := h.getSession(c.Request.Context(), token); sess != nil && sess.RefreshToken != "" {
+			_ = h.cache.Del(context.Background(), "yw_go_refresh:"+sess.RefreshToken)
+		}
+		_ = h.cache.Del(context.Background(), "yw_go_token:"+token)
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
 func (h *SystemHandler) RefreshToken(c *gin.Context) {
-	rt := c.Query("refreshToken")
+	rt := strings.TrimSpace(c.Query("refreshToken"))
+	if rt == "" {
+		var body struct {
+			RefreshToken string `json:"refreshToken"`
+		}
+		if c.ShouldBindJSON(&body) == nil {
+			rt = strings.TrimSpace(body.RefreshToken)
+		}
+	}
 	if rt == "" || h.cache == nil {
 		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "刷新令牌无效", "data": nil})
 		return
@@ -349,15 +400,44 @@ func (h *SystemHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 	var old system.SessionToken
-	_ = json.Unmarshal([]byte(val), &old)
+	if err := json.Unmarshal([]byte(val), &old); err != nil || old.UserID <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "刷新令牌无效", "data": nil})
+		return
+	}
 
-	newAccess := generateRandomToken()
+	user, err := h.sysRepo.GetUserByID(c.Request.Context(), old.TenantID, old.UserID)
+	if err != nil || user == nil || user.Status != 0 {
+		_ = h.cache.Del(context.Background(), "yw_go_refresh:"+rt)
+		if old.AccessToken != "" {
+			_ = h.cache.Del(context.Background(), "yw_go_token:"+old.AccessToken)
+		}
+		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "账号已被禁用或不存在", "data": nil})
+		return
+	}
+
+	newAccess, err := generateRandomToken()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "生成令牌失败", "data": nil})
+		return
+	}
+	newRefresh, err := generateRandomToken()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "生成刷新令牌失败", "data": nil})
+		return
+	}
 	expiresAt := time.Now().Add(24 * time.Hour)
+	oldAccess := old.AccessToken
 	old.AccessToken = newAccess
+	old.RefreshToken = newRefresh
 	old.ExpiresTime = expiresAt.UnixMilli()
 
 	data, _ := json.Marshal(old)
+	_ = h.cache.Del(context.Background(), "yw_go_refresh:"+rt)
+	if oldAccess != "" {
+		_ = h.cache.Del(context.Background(), "yw_go_token:"+oldAccess)
+	}
 	_ = h.cache.Set(context.Background(), "yw_go_token:"+newAccess, string(data), 24*time.Hour)
+	_ = h.cache.Set(context.Background(), "yw_go_refresh:"+newRefresh, string(data), 7*24*time.Hour)
 
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
@@ -365,7 +445,7 @@ func (h *SystemHandler) RefreshToken(c *gin.Context) {
 		"data": gin.H{
 			"userId":       old.UserID,
 			"accessToken":  newAccess,
-			"refreshToken": rt,
+			"refreshToken": newRefresh,
 			"expiresTime":  expiresAt.UnixMilli(),
 		},
 	})
@@ -380,8 +460,8 @@ func (h *SystemHandler) GetPermissionInfo(c *gin.Context) {
 	}
 
 	user, err := h.sysRepo.GetUserByID(c.Request.Context(), session.TenantID, session.UserID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "用户不存在", "data": nil})
+	if err != nil || user == nil || user.Status != 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "用户不存在或已被禁用", "data": nil})
 		return
 	}
 
@@ -445,11 +525,123 @@ func isCRMMenu(m system.Menu) bool {
 		strings.HasPrefix(perm, "crm:")
 }
 
-// filterOutCRMMenus 过滤掉所有 CRM 系统菜单及其所有子孙菜单
+func isObsoleteMenu(m system.Menu) bool {
+	if isCRMMenu(m) {
+		return true
+	}
+	trimmedPath := strings.Trim(strings.ToLower(strings.TrimSpace(m.Path)), "/")
+	comp := strings.ToLower(strings.TrimSpace(m.Component))
+	perm := strings.ToLower(strings.TrimSpace(m.Permission))
+
+	// 1. 保留核心业务与基础管理菜单（避免误伤）
+	switch m.ID {
+	case 1, 2, 4, 5, 6, 7, 8, 9, 10, 14, 89, 95,
+		148, 149, 163, 164, 166, 167, 753,
+		1476, 1477, 1478, 1509, 1510, 1520, 1521, 1524,
+		13000, 13001, 13002, 13003, 13004, 13050, 13060:
+		return false
+	}
+
+	// 2. 已下线顶层套件模块
+	legacyTopPrefixes := []string{
+		"pay", "report", "member", "mall", "erp", "wms", "mes",
+		"oa", "fms", "pms", "ai", "iot", "im", "mp", "cms",
+	}
+	for _, p := range legacyTopPrefixes {
+		if (m.ParentID == 0 && trimmedPath == p) ||
+			strings.HasPrefix(trimmedPath, p+"/") ||
+			strings.HasPrefix(comp, p+"/") ||
+			strings.HasPrefix(perm, p+":") {
+			return true
+		}
+	}
+
+	// 3. 基础设施下与 Go + SQLite 无关或未实现的菜单（保留定时任务、文件管理、配置管理、异常日志、系统运行状态与根 /infra）
+	if m.ID == 88 || m.ID == 193 || m.ID == 773 {
+		return true
+	}
+	obsoleteInfraComps := []string{
+		"infra/redis", "infra/druid", "infra/server", "infra/skywalking",
+		"infra/codegen", "infra/datasourceconfig", "infra/build", "infra/swagger",
+		"infra/apiaccesslog", "infra/websocket",
+		"infra/fileconfig",
+	}
+	for _, c := range obsoleteInfraComps {
+		if strings.HasPrefix(comp, c) {
+			return true
+		}
+	}
+	obsoleteInfraPaths := map[string]bool{
+		"redis": true, "druid": true, "admin-server": true, "skywalking": true,
+		"codegen": true, "data-source-config": true, "build": true, "swagger": true,
+		"api-access-log": true, "websocket": true,
+		"file-config": true, "monitors": true,
+	}
+	if obsoleteInfraPaths[trimmedPath] {
+		return true
+	}
+	obsoleteInfraPerms := []string{
+		"infra:redis:", "infra:codegen:", "infra:data-source-config:", "infra:build:",
+		"infra:api-access-log:", "infra:file-config:",
+	}
+	for _, p := range obsoleteInfraPerms {
+		if strings.HasPrefix(perm, p) {
+			return true
+		}
+	}
+
+	// 4. 系统管理下未实际启用的菜单（保留 user/role/menu/dept/post/dict）
+	if m.ID == 181 || m.ID == 772 || m.ID == 12 || m.ID == 201 || m.ID == 529 || m.ID == 2800 {
+		return true
+	}
+	obsoleteSysComps := []string{
+		"system/tenant", "system/sms/", "system/mail/", "system/notify/",
+		"system/notice/", "system/operatelog/", "system/loginlog/",
+		"system/oauth2/", "system/social/", "system/area/",
+	}
+	for _, c := range obsoleteSysComps {
+		if strings.HasPrefix(comp, c) {
+			return true
+		}
+	}
+	obsoleteSysPaths := map[string]bool{
+		"tenant": true, "messages": true, "sms": true, "mail": true, "notify": true,
+		"notice": true, "operate-log": true, "login-log": true,
+		"oauth2": true, "oauth2/application": true, "social": true, "area": true,
+		"feishu-kingdee": true,
+	}
+	if obsoleteSysPaths[trimmedPath] {
+		return true
+	}
+	obsoleteSysPerms := []string{
+		"system:tenant:", "system:tenant-package:", "system:sms-", "system:mail-",
+		"system:notify-", "system:notice:", "system:operate-log:", "system:login-log:",
+		"system:oauth2-", "system:social-", "system:area:",
+	}
+	for _, p := range obsoleteSysPerms {
+		if strings.HasPrefix(perm, p) {
+			return true
+		}
+	}
+
+	// 5. 工作流程中未启用的空存根菜单
+	if m.ID == 168 || m.ID == 747 ||
+		strings.HasPrefix(comp, "bpm/group") ||
+		strings.HasPrefix(comp, "bpm/task/copy") ||
+		trimmedPath == "user-group" ||
+		trimmedPath == "copy" ||
+		strings.HasPrefix(perm, "bpm:user-group:") {
+		return true
+	}
+
+	return false
+}
+
+// filterOutCRMMenus 过滤掉所有 CRM 及未实现/已下线的历史冗余菜单及其子孙与空目录菜单
 func filterOutCRMMenus(menus []system.Menu) []system.Menu {
 	excluded := make(map[int64]bool)
 	for _, m := range menus {
-		if isCRMMenu(m) {
+		if isObsoleteMenu(m) {
 			excluded[m.ID] = true
 		}
 	}
@@ -461,6 +653,25 @@ func filterOutCRMMenus(menus []system.Menu) []system.Menu {
 				excluded[m.ID] = true
 				changed = true
 			}
+		}
+	}
+	// 级联裁剪无任何剩余子项的空目录菜单（Type == 1 且 Component 为空）
+	for {
+		hasChild := make(map[int64]bool)
+		for _, m := range menus {
+			if !excluded[m.ID] && m.ParentID != 0 {
+				hasChild[m.ParentID] = true
+			}
+		}
+		pruned := false
+		for _, m := range menus {
+			if !excluded[m.ID] && m.Type == 1 && strings.TrimSpace(m.Component) == "" && !hasChild[m.ID] {
+				excluded[m.ID] = true
+				pruned = true
+			}
+		}
+		if !pruned {
+			break
 		}
 	}
 	out := make([]system.Menu, 0, len(menus))
@@ -620,8 +831,16 @@ func (h *SystemHandler) UserCreate(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请求参数错误", "data": nil})
 		return
 	}
+	if strings.TrimSpace(req.Username) == "" || len(req.Password) == 0 || len(req.Password) > 72 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "用户名不能为空且密码长度需在1-72位之间", "data": nil})
+		return
+	}
 
-	bcryptPwd, _ := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	bcryptPwd, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "密码加密失败: " + err.Error(), "data": nil})
+		return
+	}
 	u := system.UserVO{
 		Username: req.Username,
 		Nickname: req.Nickname,
@@ -697,7 +916,15 @@ func (h *SystemHandler) UserUpdatePassword(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数错误", "data": nil})
 		return
 	}
-	bcryptPwd, _ := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if len(req.Password) == 0 || len(req.Password) > 72 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "密码长度需在1-72位之间", "data": nil})
+		return
+	}
+	bcryptPwd, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "密码加密失败: " + err.Error(), "data": nil})
+		return
+	}
 	if err := h.sysRepo.UpdateUserPassword(c.Request.Context(), tenantID, req.ID, string(bcryptPwd)); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -733,16 +960,107 @@ func (h *SystemHandler) UserProfileGet(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "账号未登录", "data": nil})
 		return
 	}
-	user, roleIDs, postIDs, _ := h.sysRepo.GetUserDetail(c.Request.Context(), session.TenantID, session.UserID)
+	user, roleIDs, postIDs, err := h.sysRepo.GetUserDetail(c.Request.Context(), session.TenantID, session.UserID)
+	if err != nil || user == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "用户不存在", "data": nil})
+		return
+	}
+	roles, _ := h.sysRepo.GetRolesByUserID(c.Request.Context(), session.TenantID, session.UserID)
+	roleItems := make([]gin.H, 0, len(roles))
+	for _, r := range roles {
+		roleItems = append(roleItems, gin.H{"id": r.ID, "name": r.Name})
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"msg":  "success",
 		"data": gin.H{
-			"user":    user,
-			"roles":   roleIDs,
-			"postIds": postIDs,
+			"id":         user.ID,
+			"username":   user.Username,
+			"nickname":   user.Nickname,
+			"email":      user.Email,
+			"mobile":     user.Mobile,
+			"sex":        user.Sex,
+			"avatar":     user.Avatar,
+			"status":     user.Status,
+			"remark":     user.Remark,
+			"loginIp":    user.LoginIP,
+			"loginDate":  user.LoginDate,
+			"createTime": user.CreateTime,
+			"dept":       gin.H{"id": user.DeptID, "name": user.DeptName},
+			"roles":      roleItems,
+			"posts":      []gin.H{},
+			"user":       user,
+			"roleIds":    roleIDs,
+			"postIds":    postIDs,
 		},
 	})
+}
+
+func (h *SystemHandler) UserProfileUpdate(c *gin.Context) {
+	token := h.extractToken(c)
+	session := h.getSession(c.Request.Context(), token)
+	if session == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "账号未登录", "data": nil})
+		return
+	}
+	var req struct {
+		Nickname *string `json:"nickname"`
+		Email    *string `json:"email"`
+		Mobile   *string `json:"mobile"`
+		Avatar   *string `json:"avatar"`
+		Sex      *int    `json:"sex"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数错误", "data": false})
+		return
+	}
+	if err := h.sysRepo.UpdateUserProfile(c.Request.Context(), session.TenantID, session.UserID, req.Nickname, req.Email, req.Mobile, req.Avatar, req.Sex); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+}
+
+func (h *SystemHandler) UserProfileUpdatePassword(c *gin.Context) {
+	token := h.extractToken(c)
+	session := h.getSession(c.Request.Context(), token)
+	if session == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 401, "msg": "账号未登录", "data": false})
+		return
+	}
+	var req struct {
+		OldPassword string `json:"oldPassword"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.OldPassword == "" || len(req.NewPassword) < 6 || len(req.NewPassword) > 72 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "新密码长度需在6-72位之间", "data": false})
+		return
+	}
+	user, err := h.sysRepo.GetUserByID(c.Request.Context(), session.TenantID, session.UserID)
+	if err != nil || user == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "用户不存在", "data": false})
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.OldPassword)); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "原密码不正确", "data": false})
+		return
+	}
+	bcryptPwd, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "密码加密失败", "data": false})
+		return
+	}
+	if err := h.sysRepo.UpdateUserPassword(c.Request.Context(), session.TenantID, session.UserID, string(bcryptPwd)); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
+		return
+	}
+	if h.cache != nil {
+		if session.RefreshToken != "" {
+			_ = h.cache.Del(context.Background(), "yw_go_refresh:"+session.RefreshToken)
+		}
+		_ = h.cache.Del(context.Background(), "yw_go_token:"+token)
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
 // ----------------------------------------------------
@@ -778,8 +1096,9 @@ func (h *SystemHandler) PermissionAssignUserRole(c *gin.Context) {
 }
 
 func (h *SystemHandler) PermissionListRoleMenus(c *gin.Context) {
+	tenantID := h.getTenantID(c)
 	roleID, _ := strconv.ParseInt(c.Query("roleId"), 10, 64)
-	menuIDs, err := h.sysRepo.GetRoleMenuIDs(c.Request.Context(), roleID)
+	menuIDs, err := h.sysRepo.GetRoleMenuIDs(c.Request.Context(), tenantID, roleID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "data": []int64{}, "msg": "success"})
 		return
@@ -788,6 +1107,7 @@ func (h *SystemHandler) PermissionListRoleMenus(c *gin.Context) {
 }
 
 func (h *SystemHandler) PermissionAssignRoleMenu(c *gin.Context) {
+	tenantID := h.getTenantID(c)
 	var req struct {
 		RoleID  int64   `json:"roleId"`
 		MenuIDs []int64 `json:"menuIds"`
@@ -796,7 +1116,7 @@ func (h *SystemHandler) PermissionAssignRoleMenu(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数错误", "data": nil})
 		return
 	}
-	if err := h.sysRepo.AssignRoleMenus(c.Request.Context(), req.RoleID, req.MenuIDs); err != nil {
+	if err := h.sysRepo.AssignRoleMenus(c.Request.Context(), tenantID, req.RoleID, req.MenuIDs); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
@@ -804,16 +1124,17 @@ func (h *SystemHandler) PermissionAssignRoleMenu(c *gin.Context) {
 }
 
 func (h *SystemHandler) PermissionAssignRoleDataScope(c *gin.Context) {
+	tenantID := h.getTenantID(c)
 	var req struct {
-		RoleID          int64   `json:"roleId"`
-		DataScope       int     `json:"dataScope"`
+		RoleID           int64   `json:"roleId"`
+		DataScope        int     `json:"dataScope"`
 		DataScopeDeptIDs []int64 `json:"dataScopeDeptIds"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数错误", "data": nil})
 		return
 	}
-	if err := h.sysRepo.AssignRoleDataScope(c.Request.Context(), req.RoleID, req.DataScope, req.DataScopeDeptIDs); err != nil {
+	if err := h.sysRepo.AssignRoleDataScope(c.Request.Context(), tenantID, req.RoleID, req.DataScope, req.DataScopeDeptIDs); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
@@ -940,6 +1261,7 @@ func (h *SystemHandler) MenuList(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	list = filterOutCRMMenus(list)
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": list})
 }
 

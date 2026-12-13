@@ -150,4 +150,14 @@ func TestHotCache_PersistenceSetNXAndExpiry(t *testing.T) {
 	require.NoError(t, reloaded.Del(ctx, "yw_go_token:abc"))
 	_, ok = reloaded.Get(ctx, "yw_go_token:abc")
 	require.False(t, ok)
+
+	// SetNX must NOT poison in-memory cache when key already exists in SQLite
+	require.NoError(t, reloaded.Set(ctx, "nx:existing:key", "original-val", 5*time.Minute))
+	cacheCold := db.NewHotCache(store)
+	okNX, err := cacheCold.SetNX(ctx, "nx:existing:key", "new-val", 5*time.Minute)
+	require.NoError(t, err)
+	require.False(t, okNX)
+	gotVal, okGet := cacheCold.Get(ctx, "nx:existing:key")
+	require.True(t, okGet)
+	require.Equal(t, "original-val", gotVal)
 }

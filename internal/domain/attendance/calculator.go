@@ -7,6 +7,14 @@ import (
 	"time"
 )
 
+var shanghaiLoc = func() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil || loc == nil {
+		return time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}()
+
 // Calculator 考勤状态机与核算引擎
 type Calculator struct {
 	DayRule   ShiftRule
@@ -28,16 +36,15 @@ func (c *Calculator) CalculateEmployeeDay(
 	punches []RawPunch,
 	prevSummary *DailySummary,
 ) DailySummary {
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	if loc == nil {
-		loc = time.FixedZone("CST", 8*3600)
-	}
+	loc := shanghaiLoc
 
 	year, month, day := targetDate.In(loc).Date()
 	dateStr := fmt.Sprintf("%04d-%02d-%02d", year, month, day)
 
 	dayStart := time.Date(year, month, day, 0, 0, 0, 0, loc)
 	dayEnd := time.Date(year, month, day, 23, 59, 59, 999999999, loc)
+	nextDay := dayStart.AddDate(0, 0, 1)
+	nextYear, nextMonth, nextDayNum := nextDay.Date()
 	nextDayEnd := dayEnd.Add(24 * time.Hour)
 
 	// 1. 规范化所有打卡记录为业务时区 (Asia/Shanghai)
@@ -75,7 +82,7 @@ func (c *Calculator) CalculateEmployeeDay(
 	var targetDatePunches []RawPunch
 	var nextMorningPunches []RawPunch // targetDate+1 00:00 ~ 10:30 (晚班下班打卡)
 
-	nextMorningCutoff := time.Date(year, month, day+1, 10, 30, 0, 0, loc)
+	nextMorningCutoff := time.Date(nextYear, nextMonth, nextDayNum, 10, 30, 0, 0, loc)
 	dayCutoffStart := time.Date(year, month, day, 6, 0, 0, 0, loc)
 	dayCutoffEnd := time.Date(year, month, day, 16, 0, 0, 0, loc)
 	eveCutoffStart := time.Date(year, month, day, 18, 0, 0, 0, loc)
@@ -95,8 +102,8 @@ func (c *Calculator) CalculateEmployeeDay(
 			if pt.After(eveCutoffStart) || pt.Equal(eveCutoffStart) {
 				eveningPunches = append(eveningPunches, p)
 			}
-		} else if pt.Year() == year && pt.Month() == month && pt.Day() == day+1 {
-			// 次日打卡 (用于晚班跨天匹配)
+		} else if pt.Year() == nextYear && pt.Month() == nextMonth && pt.Day() == nextDayNum {
+			// 次日打卡 (用于晚班跨天匹配，跨月/跨年同样准确)
 			if pt.Before(nextMorningCutoff) || pt.Equal(nextMorningCutoff) {
 				nextMorningPunches = append(nextMorningPunches, p)
 			}
@@ -114,7 +121,7 @@ func (c *Calculator) CalculateEmployeeDay(
 		shiftRule = c.NightRule
 	} else if len(daytimePunches) == 0 && len(eveningPunches) == 0 && len(nextMorningPunches) > 0 {
 		hasPredawn := false
-		predawnEnd := time.Date(year, month, day+1, 5, 30, 0, 0, loc)
+		predawnEnd := time.Date(nextYear, nextMonth, nextDayNum, 5, 30, 0, 0, loc)
 		for _, p := range nextMorningPunches {
 			if p.PunchTime.Before(predawnEnd) {
 				hasPredawn = true
@@ -123,9 +130,9 @@ func (c *Calculator) CalculateEmployeeDay(
 		}
 		hasNextDayMidday := false
 		hasNextDayEvening := false
-		nextDayMidStart := time.Date(year, month, day+1, 10, 30, 0, 0, loc)
-		nextDayMidEnd := time.Date(year, month, day+1, 16, 0, 0, 0, loc)
-		nextDayEveStart := time.Date(year, month, day+1, 18, 0, 0, 0, loc)
+		nextDayMidStart := time.Date(nextYear, nextMonth, nextDayNum, 10, 30, 0, 0, loc)
+		nextDayMidEnd := time.Date(nextYear, nextMonth, nextDayNum, 16, 0, 0, 0, loc)
+		nextDayEveStart := time.Date(nextYear, nextMonth, nextDayNum, 18, 0, 0, 0, loc)
 		for _, p := range validPunches {
 			pt := p.PunchTime
 			if (pt.After(nextDayMidStart) || pt.Equal(nextDayMidStart)) && pt.Before(nextDayMidEnd) {
@@ -187,7 +194,7 @@ func (c *Calculator) CalculateEmployeeDay(
 		inWindowStart := time.Date(year, month, day, 18, 0, 0, 0, loc)
 		inWindowEnd := dayEnd
 		// 下班卡：次日 00:00 ~ 10:30 取最晚
-		outWindowStart := time.Date(year, month, day+1, 0, 0, 0, 0, loc)
+		outWindowStart := time.Date(nextYear, nextMonth, nextDayNum, 0, 0, 0, 0, loc)
 		outWindowEnd := nextMorningCutoff
 
 		for _, p := range validPunches {
@@ -205,12 +212,12 @@ func (c *Calculator) CalculateEmployeeDay(
 				}
 			}
 		}
-		// 兼容当日 22:30 后提前离厂且次日凌晨无卡的晚班早退场景 (例如 23:00 / 23:56)
+		// 兼容当日 22:30 后提前离厂且次日凌晨无卡的晚班早退场景 (至少与上班卡间隔 30 分钟以防门禁连刷)
 		if clockOut == nil && clockIn != nil {
 			lateNightOutStart := time.Date(year, month, day, 22, 30, 0, 0, loc)
 			for _, p := range targetDatePunches {
 				pt := p.PunchTime
-				if (pt.After(lateNightOutStart) || pt.Equal(lateNightOutStart)) && pt.After(clockIn.PunchTime) {
+				if (pt.After(lateNightOutStart) || pt.Equal(lateNightOutStart)) && pt.Sub(clockIn.PunchTime) >= 30*time.Minute {
 					if clockOut == nil || pt.After(clockOut.PunchTime) {
 						pCopy := p
 						clockOut = &pCopy
@@ -369,5 +376,6 @@ func parseTimeToDate(date time.Time, timeStr string, loc *time.Location) time.Ti
 	if err != nil {
 		t, _ = time.ParseInLocation("15:04", timeStr, loc)
 	}
-	return time.Date(date.Year(), date.Month(), date.Day(), t.Hour(), t.Minute(), t.Second(), 0, loc)
+	y, m, d := date.In(loc).Date()
+	return time.Date(y, m, d, t.Hour(), t.Minute(), t.Second(), 0, loc)
 }

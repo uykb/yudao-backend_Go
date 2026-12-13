@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -30,8 +31,64 @@ const (
 type InfraJobFunc func(ctx context.Context, tenantID int64, handlerParam string) (string, error)
 
 type infraJobRegistry struct {
-	mu       sync.RWMutex
-	handlers map[string]InfraJobFunc
+	mu          sync.RWMutex
+	handlers    map[string]InfraJobFunc
+	runningJobs sync.Map
+}
+
+func maskJobHandlerParam(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return raw
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return raw
+	}
+	changed := false
+	for _, k := range []string{"webhookUrl", "chatId"} {
+		if v, ok := m[k].(string); ok && strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "http") {
+			m[k] = maskWebhookURL(v)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+func mergePreservedWebhookParam(incoming, existing string) string {
+	trimmed := strings.TrimSpace(incoming)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return incoming
+	}
+	var inMap, oldMap map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &inMap); err != nil {
+		return incoming
+	}
+	_ = json.Unmarshal([]byte(strings.TrimSpace(existing)), &oldMap)
+	changed := false
+	for _, k := range []string{"webhookUrl", "chatId"} {
+		if v, ok := inMap[k].(string); ok && strings.Contains(v, "******") && oldMap != nil {
+			if prev, ok2 := oldMap[k].(string); ok2 && strings.TrimSpace(prev) != "" {
+				inMap[k] = prev
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return incoming
+	}
+	b, err := json.Marshal(inMap)
+	if err != nil {
+		return incoming
+	}
+	return string(b)
 }
 
 func newInfraJobRegistry() *infraJobRegistry {
@@ -85,7 +142,7 @@ func (h *InfraHandler) ensureInfraJobSchema() {
 			name:         "销售部工作日报-次日8点未提交提醒",
 			handlerName:  "feishuSalesReportMissingJob",
 			handlerParam: `{"ruleName":"销售部工作日报","webhookUrl":""}`,
-			cron:         "0 0 8 ? * MON-SAT",
+			cron:         "0 0 8 ? * TUE-SAT",
 		},
 		{
 			name:         "车间管理群每日考勤异常汇总",
@@ -200,13 +257,24 @@ var quartzWeekdayAliases = map[string]int{
 	"SUN": 1, "MON": 2, "TUE": 3, "WED": 4, "THU": 5, "FRI": 6, "SAT": 7,
 }
 
+var unixWeekdayAliases = map[string]int{
+	"SUN": 0, "MON": 1, "TUE": 2, "WED": 3, "THU": 4, "FRI": 5, "SAT": 6,
+}
+
+func isValidCronExpr(expr string) bool {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	return len(fields) == 5 || len(fields) == 6 || len(fields) == 7
+}
+
 // matchQuartzCron checks whether time t matches a 6-field (sec min hour dom month dow) or 5-field cron expression.
 // Matching is evaluated at minute granularity (seconds field ignored for minute-level scheduler ticks).
 func matchQuartzCron(expr string, t time.Time) bool {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	var minF, hourF, domF, monF, dowF string
+	isFiveField := false
 	switch len(fields) {
 	case 5:
+		isFiveField = true
 		minF, hourF, domF, monF, dowF = fields[0], fields[1], fields[2], fields[3], fields[4]
 	case 6, 7:
 		minF, hourF, domF, monF, dowF = fields[1], fields[2], fields[3], fields[4], fields[5]
@@ -224,30 +292,49 @@ func matchQuartzCron(expr string, t time.Time) bool {
 		return false
 	}
 
-	// Quartz day-of-week: 1=SUN, 2=MON, ..., 7=SAT (Go time.Weekday: 0=SUN .. 6=SAT -> +1)
-	quartzDOW := int(t.Weekday()) + 1
+	matchDOW := func(field string) bool {
+		if isFiveField {
+			wd := int(t.Weekday()) // 0=SUN .. 6=SAT
+			if matchQuartzField(field, wd, 0, 7, unixWeekdayAliases) {
+				return true
+			}
+			if wd == 0 {
+				return matchQuartzField(field, 7, 0, 7, unixWeekdayAliases)
+			}
+			return false
+		}
+		// Quartz day-of-week: 1=SUN, 2=MON, ..., 7=SAT
+		quartzDOW := int(t.Weekday()) + 1
+		return matchQuartzField(field, quartzDOW, 1, 7, quartzWeekdayAliases)
+	}
+
 	domWild := domF == "*" || domF == "?"
 	dowWild := dowF == "*" || dowF == "?"
 
 	if !domWild && !dowWild {
-		return matchQuartzField(domF, t.Day(), 1, 31, nil) || matchQuartzField(dowF, quartzDOW, 1, 7, quartzWeekdayAliases)
+		return matchQuartzField(domF, t.Day(), 1, 31, nil) || matchDOW(dowF)
 	}
 	if !domWild && !matchQuartzField(domF, t.Day(), 1, 31, nil) {
 		return false
 	}
-	if !dowWild && !matchQuartzField(dowF, quartzDOW, 1, 7, quartzWeekdayAliases) {
+	if !dowWild && !matchDOW(dowF) {
 		return false
 	}
 	return true
 }
 
-// computeNextCronTimes scans forward minute-by-minute (up to 370 days) to find the next N firing times.
+// computeNextCronTimes scans forward minute-by-minute (capped at 60 days & max 20 items) to find the next N firing times.
 func computeNextCronTimes(expr string, from time.Time, count int) []time.Time {
+	if !isValidCronExpr(expr) {
+		return nil
+	}
 	if count <= 0 {
 		count = 5
+	} else if count > 20 {
+		count = 20
 	}
 	cursor := time.Date(from.Year(), from.Month(), from.Day(), from.Hour(), from.Minute(), 0, 0, from.Location()).Add(time.Minute)
-	limit := cursor.Add(370 * 24 * time.Hour)
+	limit := cursor.Add(60 * 24 * time.Hour)
 	var out []time.Time
 	for !cursor.After(limit) && len(out) < count {
 		if matchQuartzCron(expr, cursor) {
@@ -259,11 +346,17 @@ func computeNextCronTimes(expr string, from time.Time, count int) []time.Time {
 }
 
 func (h *InfraHandler) executeInfraJob(ctx context.Context, jobID int64, handlerName, handlerParam string) {
-	loc, _ := time.LoadLocation("Asia/Shanghai")
-	if loc == nil {
-		loc = time.FixedZone("CST", 8*3600)
+	if h.jobReg != nil {
+		if _, loaded := h.jobReg.runningJobs.LoadOrStore(jobID, true); loaded {
+			log.Printf("[Infra][Job] Job #%d (%s) is already running, skipping overlap", jobID, handlerName)
+			return
+		}
+		defer h.jobReg.runningJobs.Delete(jobID)
 	}
+
+	loc := db.ShanghaiLoc()
 	begin := time.Now().In(loc)
+	maskedParam := maskJobHandlerParam(handlerParam)
 
 	var logID int64
 	if h.store != nil {
@@ -271,16 +364,25 @@ func (h *InfraHandler) executeInfraJob(ctx context.Context, jobID int64, handler
 			INSERT INTO infra_job_log (job_id, handler_name, handler_param, execute_index, begin_time, status, result, deleted)
 			VALUES (?, ?, ?, 1, ?, ?, '', 0)
 			RETURNING id`,
-			jobID, handlerName, handlerParam, begin.Format("2006-01-02 15:04:05"), InfraJobLogStatusRunning)
+			jobID, handlerName, maskedParam, begin.Format("2006-01-02 15:04:05"), InfraJobLogStatusRunning)
 	}
 
-	fn, ok := h.getJobHandler(handlerName)
 	var resultMsg string
 	status := InfraJobLogStatusSuccess
-	if !ok {
-		status = InfraJobLogStatusFailure
-		resultMsg = fmt.Sprintf("未注册的任务处理器: %s", handlerName)
-	} else {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				status = InfraJobLogStatusFailure
+				resultMsg = fmt.Sprintf("panic recovered: %v", r)
+				log.Printf("[Infra][Job] Job #%d (%s) PANIC: %v", jobID, handlerName, r)
+			}
+		}()
+		fn, ok := h.getJobHandler(handlerName)
+		if !ok {
+			status = InfraJobLogStatusFailure
+			resultMsg = fmt.Sprintf("未注册的任务处理器: %s", handlerName)
+			return
+		}
 		runCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		msg, err := fn(runCtx, 1, handlerParam)
 		cancel()
@@ -292,7 +394,7 @@ func (h *InfraHandler) executeInfraJob(ctx context.Context, jobID int64, handler
 			resultMsg = msg
 			log.Printf("[Infra][Job] Job #%d (%s) SUCCESS: %s", jobID, handlerName, msg)
 		}
-	}
+	}()
 
 	end := time.Now().In(loc)
 	durationMs := int(end.Sub(begin).Milliseconds())
@@ -310,6 +412,7 @@ func (h *InfraHandler) StartInfraJobScheduler(ctx context.Context) {
 	loc := db.ShanghaiLoc()
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
+	lastPruneDay := ""
 
 	for {
 		select {
@@ -321,6 +424,11 @@ func (h *InfraHandler) StartInfraJobScheduler(ctx context.Context) {
 			}
 			shNow := now.In(loc)
 			minKey := shNow.Format("200601021504")
+			if todayKey := shNow.Format("2006-01-02"); todayKey != lastPruneDay && shNow.Hour() == 3 {
+				lastPruneDay = todayKey
+				cutoff := shNow.AddDate(0, 0, -30).Format("2006-01-02 15:04:05")
+				_, _ = h.store.ExecWrite(context.Background(), `DELETE FROM infra_job_log WHERE begin_time < ?`, cutoff)
+			}
 
 			rows, err := h.store.ReadDB.QueryContext(ctx, `
 				SELECT id, handler_name, COALESCE(handler_param,''), cron_expression
@@ -368,6 +476,8 @@ func (h *InfraHandler) PageInfraJob(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -418,7 +528,7 @@ func (h *InfraHandler) PageInfraJob(c *gin.Context) {
 				"name":           name,
 				"status":         status,
 				"handlerName":    hName,
-				"handlerParam":   hParam,
+				"handlerParam":   maskJobHandlerParam(hParam),
 				"cronExpression": cronExpr,
 				"retryCount":     rCnt,
 				"retryInterval":  rInt,
@@ -452,7 +562,7 @@ func (h *InfraHandler) GetInfraJob(c *gin.Context) {
 		"name":           name,
 		"status":         status,
 		"handlerName":    hName,
-		"handlerParam":   hParam,
+		"handlerParam":   maskJobHandlerParam(hParam),
 		"cronExpression": cronExpr,
 		"retryCount":     rCnt,
 		"retryInterval":  rInt,
@@ -473,6 +583,10 @@ func (h *InfraHandler) CreateInfraJob(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
+		return
+	}
+	if !isValidCronExpr(req.CronExpression) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "Cron 表达式格式无效（需为 5 位或 6 位）", "data": nil})
 		return
 	}
 	newID, err := h.store.WriteQueryRowInt64(c.Request.Context(), `
@@ -502,11 +616,19 @@ func (h *InfraHandler) UpdateInfraJob(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数无效", "data": false})
 		return
 	}
+	if !isValidCronExpr(req.CronExpression) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "Cron 表达式格式无效（需为 5 位或 6 位）", "data": false})
+		return
+	}
+	var existingParam string
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `SELECT COALESCE(handler_param,'') FROM infra_job WHERE id=? AND deleted=0`, req.ID).Scan(&existingParam)
+	mergedParam := mergePreservedWebhookParam(req.HandlerParam, existingParam)
+
 	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE infra_job
 		SET name=?, handler_param=?, cron_expression=?, retry_count=?, retry_interval=?, monitor_timeout=?, update_time=datetime('now', '+8 hours')
 		WHERE id=? AND deleted=0`,
-		strings.TrimSpace(req.Name), req.HandlerParam, strings.TrimSpace(req.CronExpression),
+		strings.TrimSpace(req.Name), mergedParam, strings.TrimSpace(req.CronExpression),
 		req.RetryCount, req.RetryInterval, req.MonitorTimeout, req.ID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
@@ -533,7 +655,14 @@ func (h *InfraHandler) UpdateInfraJobStatus(c *gin.Context) {
 
 func (h *InfraHandler) DeleteInfraJob(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
-	_, err := h.store.ExecWrite(c.Request.Context(), `UPDATE infra_job SET deleted=1, update_time=datetime('now', '+8 hours') WHERE id=?`, id)
+	if id <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "id 无效", "data": false})
+		return
+	}
+	_, err := h.store.ExecWrite(c.Request.Context(), `
+		UPDATE infra_job
+		SET deleted=1, handler_name=handler_name || ':deleted:' || id, update_time=datetime('now', '+8 hours')
+		WHERE id=? AND deleted=0`, id)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
@@ -546,7 +675,10 @@ func (h *InfraHandler) DeleteInfraJobList(c *gin.Context) {
 	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
 		for _, p := range strings.Split(idsStr, ",") {
 			if id, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64); err == nil && id > 0 {
-				_, _ = tx.ExecContext(c.Request.Context(), `UPDATE infra_job SET deleted=1, update_time=datetime('now', '+8 hours') WHERE id=?`, id)
+				_, _ = tx.ExecContext(c.Request.Context(), `
+					UPDATE infra_job
+					SET deleted=1, handler_name=handler_name || ':deleted:' || id, update_time=datetime('now', '+8 hours')
+					WHERE id=? AND deleted=0`, id)
 			}
 		}
 		return nil
@@ -597,6 +729,8 @@ func (h *InfraHandler) PageInfraJobLog(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -618,6 +752,14 @@ func (h *InfraHandler) PageInfraJobLog(c *gin.Context) {
 			where += " AND status = ?"
 			args = append(args, st)
 		}
+	}
+	if bt := strings.TrimSpace(c.Query("beginTime")); bt != "" {
+		where += " AND begin_time >= ?"
+		args = append(args, bt)
+	}
+	if et := strings.TrimSpace(c.Query("endTime")); et != "" {
+		where += " AND begin_time <= ?"
+		args = append(args, et)
 	}
 
 	var total int64
@@ -649,7 +791,7 @@ func (h *InfraHandler) PageInfraJobLog(c *gin.Context) {
 				"id":           id,
 				"jobId":        jobID,
 				"handlerName":  hName,
-				"handlerParam": hParam,
+				"handlerParam": maskJobHandlerParam(hParam),
 				"executeIndex": execIdx,
 				"beginTime":    bt.Time.UnixMilli(),
 				"duration":     duration,
@@ -689,7 +831,7 @@ func (h *InfraHandler) GetInfraJobLog(c *gin.Context) {
 		"id":           id,
 		"jobId":        jobID,
 		"handlerName":  hName,
-		"handlerParam": hParam,
+		"handlerParam": maskJobHandlerParam(hParam),
 		"executeIndex": execIdx,
 		"beginTime":    bt.Time.UnixMilli(),
 		"duration":     duration,

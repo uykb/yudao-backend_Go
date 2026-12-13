@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -117,6 +118,8 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 	}
 
 	// 兼容不带 /admin-api 前缀的海康回调路径
+	r.GET("/hik-push", h.HikPushVerify)
+	r.POST("/hik-push", h.HikPushReceive)
 	r.GET("/attendance/device/hik-push", h.HikPushVerify)
 	r.POST("/attendance/device/hik-push", h.HikPushReceive)
 	r.GET("/attendance/device/webhook", h.HikPushVerify)
@@ -188,6 +191,8 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -255,7 +260,7 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 	query := fmt.Sprintf(`SELECT id, attendance_date, employee_no, employee_name, factory_name, COALESCE(dept_name,''),
                                  COALESCE(shift_code,''), clock_in_time, clock_out_time, COALESCE(clock_in_device,''),
                                  COALESCE(clock_out_device,''), actual_work_hours, status, late_minutes, early_minutes,
-                                 is_manual_modified, COALESCE(modify_reason,'')
+                                 is_manual_modified, COALESCE(modify_reason,''), COALESCE(modify_user,'')
                           FROM attendance_daily_summary %s
                           ORDER BY attendance_date DESC, id DESC
                           LIMIT ? OFFSET ?`, where)
@@ -271,12 +276,12 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 	var list []gin.H
 	for rows.Next() {
 		var id int64
-		var dateStr, eNo, eName, fName, dName, sCode, inDev, outDev, mReason string
+		var dateStr, eNo, eName, fName, dName, sCode, inDev, outDev, mReason, mUser string
 		var cIn, cOut db.NullLocalTime
 		var hours float64
 		var status, late, early, manualInt int
 
-		if err := rows.Scan(&id, &dateStr, &eNo, &eName, &fName, &dName, &sCode, &cIn, &cOut, &inDev, &outDev, &hours, &status, &late, &early, &manualInt, &mReason); err == nil {
+		if err := rows.Scan(&id, &dateStr, &eNo, &eName, &fName, &dName, &sCode, &cIn, &cOut, &inDev, &outDev, &hours, &status, &late, &early, &manualInt, &mReason, &mUser); err == nil {
 			item := gin.H{
 				"id":               id,
 				"attendanceDate":   dateStr,
@@ -293,6 +298,7 @@ func (h *AttendanceUIHandler) PageDailySummary(c *gin.Context) {
 				"earlyMinutes":     early,
 				"isManualModified": manualInt != 0,
 				"modifyReason":     mReason,
+				"modifyUser":       mUser,
 			}
 			if cIn.Valid {
 				item["clockInTime"] = cIn.Time.Format("2006-01-02 15:04:05")
@@ -345,25 +351,37 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 	endDate := defaultEnd
 
 	if td != "" {
-		if parsed, err := time.ParseInLocation("2006-01-02", td, loc); err == nil {
-			startDate = parsed
-			endDate = parsed
+		parsed, err := time.ParseInLocation("2006-01-02", td, loc)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "targetDate 格式错误，需为 YYYY-MM-DD", "data": false})
+			return
 		}
+		startDate = parsed
+		endDate = parsed
 	} else if month != "" {
-		if parsed, err := time.ParseInLocation("2006-01", month, loc); err == nil {
-			startDate = time.Date(parsed.Year(), parsed.Month(), 1, 0, 0, 0, 0, loc)
-			endDate = startDate.AddDate(0, 1, -1)
+		parsed, err := time.ParseInLocation("2006-01", month, loc)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "month 格式错误，需为 YYYY-MM", "data": false})
+			return
 		}
+		startDate = time.Date(parsed.Year(), parsed.Month(), 1, 0, 0, 0, 0, loc)
+		endDate = startDate.AddDate(0, 1, -1)
 	} else {
 		if sd != "" {
-			if parsed, err := time.ParseInLocation("2006-01-02", sd, loc); err == nil {
-				startDate = parsed
+			parsed, err := time.ParseInLocation("2006-01-02", sd, loc)
+			if err != nil {
+				c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "startDate 格式错误，需为 YYYY-MM-DD", "data": false})
+				return
 			}
+			startDate = parsed
 		}
 		if ed != "" {
-			if parsed, err := time.ParseInLocation("2006-01-02", ed, loc); err == nil {
-				endDate = parsed
+			parsed, err := time.ParseInLocation("2006-01-02", ed, loc)
+			if err != nil {
+				c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "endDate 格式错误，需为 YYYY-MM-DD", "data": false})
+				return
 			}
+			endDate = parsed
 		}
 	}
 
@@ -388,14 +406,31 @@ func (h *AttendanceUIHandler) RecalculateTrigger(c *gin.Context) {
 		return
 	}
 
-	// 同步标记已匹配的原始打卡流水为已匹配 (1)
-	_, _ = h.store.ExecWrite(context.Background(), `
+	// 同步标记已匹配的原始打卡流水为已匹配 (1)，严格按重算范围限定工号/厂区
+	markQ := `
 		UPDATE attendance_raw_record
 		SET process_status = 1, update_time = datetime('now', '+8 hours')
 		WHERE tenant_id = ? AND deleted = 0 AND process_status = 0
 		  AND employee_no IS NOT NULL AND employee_no != ''
-		  AND punch_time >= ? AND punch_time <= ?`,
-		tenantID, startDate.Format("2006-01-02 00:00:00"), endDate.AddDate(0, 0, 1).Format("2006-01-02 23:59:59"))
+		  AND punch_time >= ? AND punch_time <= ?`
+	markArgs := []interface{}{tenantID, startDate.Format("2006-01-02 00:00:00"), endDate.AddDate(0, 0, 1).Format("2006-01-02 23:59:59")}
+	if strings.TrimSpace(empNo) != "" {
+		markQ += " AND employee_no = ?"
+		markArgs = append(markArgs, empNo)
+	}
+	if strings.TrimSpace(factory) != "" {
+		if strings.Contains(factory, "鳌头") {
+			markQ += " AND factory_name LIKE ?"
+			markArgs = append(markArgs, "%鳌头%")
+		} else if strings.Contains(factory, "新和") {
+			markQ += " AND factory_name LIKE ?"
+			markArgs = append(markArgs, "%新和%")
+		} else {
+			markQ += " AND factory_name = ?"
+			markArgs = append(markArgs, factory)
+		}
+	}
+	_, _ = h.store.ExecWrite(context.Background(), markQ, markArgs...)
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": res.Message, "data": res})
 }
@@ -414,6 +449,8 @@ func (h *AttendanceUIHandler) PageRawRecord(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -625,8 +662,16 @@ func (h *AttendanceUIHandler) MonthPayrollSummary(c *gin.Context) {
 	where := "WHERE tenant_id = ? AND deleted = 0 AND attendance_date >= ? AND attendance_date <= ?"
 	args := []interface{}{tenantID, startDate, endDate}
 	if factory != "" {
-		where += " AND factory_name = ?"
-		args = append(args, factory)
+		if strings.Contains(factory, "鳌头") {
+			where += " AND factory_name LIKE ?"
+			args = append(args, "%鳌头%")
+		} else if strings.Contains(factory, "新和") {
+			where += " AND factory_name LIKE ?"
+			args = append(args, "%新和%")
+		} else {
+			where += " AND factory_name = ?"
+			args = append(args, factory)
+		}
 	}
 
 	query := fmt.Sprintf(`
@@ -703,6 +748,8 @@ func (h *AttendanceUIHandler) MonthRecordPage(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 10
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 
@@ -782,6 +829,8 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 20
+	} else if pageSize > 200 {
+		pageSize = 200
 	}
 	offset := (pageNo - 1) * pageSize
 	appStatus := strings.TrimSpace(c.Query("approvalStatus"))
@@ -849,6 +898,7 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 }
 
 func (h *AttendanceUIHandler) ManualModify(c *gin.Context) {
+	tenantID := getTenantID(c)
 	var req struct {
 		ID              int64   `json:"id"`
 		ShiftCode       string  `json:"shiftCode"`
@@ -858,41 +908,66 @@ func (h *AttendanceUIHandler) ManualModify(c *gin.Context) {
 		Status          int     `json:"status"`
 		ModifyReason    string  `json:"modifyReason"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+	if err := c.ShouldBindJSON(&req); err != nil || req.ID <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数无效", "data": false})
 		return
 	}
 	var recFactory string
 	var recDate db.LocalTime
-	if err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
-		SELECT COALESCE(factory_name,''), attendance_date FROM attendance_daily_summary WHERE id = ? AND deleted = 0`,
-		req.ID).Scan(&recFactory, &recDate); err == nil {
-		if closedYM, closedFac := h.findClosedMonthInRange(c.Request.Context(), getTenantID(c), recFactory, recDate.Time, recDate.Time); closedYM != "" {
-			c.JSON(http.StatusOK, gin.H{
-				"code": 400,
-				"msg":  fmt.Sprintf("%s %s 已完成月结封档锁账，禁止修改（如需调整请先反结账）", closedFac, closedYM),
-				"data": false,
-			})
-			return
-		}
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT COALESCE(factory_name,''), attendance_date
+		FROM attendance_daily_summary
+		WHERE id = ? AND tenant_id = ? AND deleted = 0`,
+		req.ID, tenantID).Scan(&recFactory, &recDate)
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "考勤日汇总记录不存在", "data": false})
+		return
 	}
-	_, err := h.store.ExecWrite(c.Request.Context(), `
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "查询考勤记录失败: " + err.Error(), "data": false})
+		return
+	}
+	if closedYM, closedFac := h.findClosedMonthInRange(c.Request.Context(), tenantID, recFactory, recDate.Time, recDate.Time); closedYM != "" {
+		c.JSON(http.StatusOK, gin.H{
+			"code": 400,
+			"msg":  fmt.Sprintf("%s %s 已完成月结封档锁账，禁止修改（如需调整请先反结账）", closedFac, closedYM),
+			"data": false,
+		})
+		return
+	}
+
+	operator := strings.TrimSpace(c.GetString("username"))
+	if operator == "" {
+		operator = "admin"
+	}
+
+	clearLateEarly := 0
+	if req.Status == 0 || req.Status == 7 {
+		clearLateEarly = 1
+	}
+
+	_, err = h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_daily_summary
 		SET actual_work_hours = ?,
 		    status = ?,
+		    late_minutes = CASE WHEN ? = 1 THEN 0 ELSE late_minutes END,
+		    early_minutes = CASE WHEN ? = 1 THEN 0 ELSE early_minutes END,
 		    modify_reason = ?,
+		    modify_user = ?,
 		    shift_code = CASE WHEN ? != '' THEN ? ELSE shift_code END,
 		    clock_in_time = CASE WHEN ? != '' THEN ? ELSE clock_in_time END,
 		    clock_out_time = CASE WHEN ? != '' THEN ? ELSE clock_out_time END,
 		    is_manual_modified = 1,
 		    modify_time = datetime('now', '+8 hours'),
 		    update_time = datetime('now', '+8 hours')
-		WHERE id = ?`,
-		req.ActualWorkHours, req.Status, req.ModifyReason,
+		WHERE id = ? AND tenant_id = ? AND deleted = 0`,
+		req.ActualWorkHours, req.Status,
+		clearLateEarly, clearLateEarly,
+		req.ModifyReason, operator,
 		req.ShiftCode, req.ShiftCode,
 		req.ClockInTime, req.ClockInTime,
 		req.ClockOutTime, req.ClockOutTime,
-		req.ID)
+		req.ID, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
@@ -901,7 +976,7 @@ func (h *AttendanceUIHandler) ManualModify(c *gin.Context) {
 }
 
 func parseYearMonth(c *gin.Context) (int, int) {
-	now := time.Now()
+	now := time.Now().In(db.ShanghaiLoc())
 	year, _ := strconv.Atoi(c.DefaultQuery("year", strconv.Itoa(now.Year())))
 	month, _ := strconv.Atoi(c.DefaultQuery("month", strconv.Itoa(int(now.Month()))))
 	if ym := c.Query("month"); len(ym) >= 7 && strings.Contains(ym, "-") {
@@ -912,6 +987,12 @@ func parseYearMonth(c *gin.Context) (int, int) {
 		if m, err := strconv.Atoi(parts[1]); err == nil && m >= 1 && m <= 12 {
 			month = m
 		}
+	}
+	if year < 2000 || year > 2100 {
+		year = now.Year()
+	}
+	if month < 1 || month > 12 {
+		month = int(now.Month())
 	}
 	return year, month
 }
