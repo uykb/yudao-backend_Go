@@ -36,6 +36,49 @@ func (h *AttendanceUIHandler) ensureAttendanceFeishuSchema() {
 	_ = h.store.EnsureColumn(ctx, "attendance_proxy_application", "leave_type", "TEXT NOT NULL DEFAULT ''")
 	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "feishu_instance_code", "TEXT NOT NULL DEFAULT ''")
 	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "reason", "TEXT NOT NULL DEFAULT ''")
+
+	// 确保工作流程 -> 流程管理 下存在可见的「飞书审批流配置」独立菜单 (id=13050)，并赋权给拥有流程管理(149)权限的角色
+	_, _ = h.store.ExecWrite(ctx, `
+		INSERT INTO system_menu (
+			id, name, permission, type, sort, parent_id, path, icon,
+			component, component_name, status, visible, keep_alive, always_show, deleted
+		)
+		SELECT
+			13050, '飞书审批流配置', 'attendance:feishu:config', 2, 1, 149, 'feishu-approval-flow', 'ep:connection',
+			'attendance/config/feishuFlow', 'FeishuApprovalFlowConfig', 0, 1, 1, 1, 0
+		WHERE EXISTS (SELECT 1 FROM system_menu WHERE id = 149 AND deleted = 0)
+		ON CONFLICT (id) DO UPDATE SET
+			name = excluded.name,
+			permission = excluded.permission,
+			parent_id = excluded.parent_id,
+			path = excluded.path,
+			icon = excluded.icon,
+			component = excluded.component,
+			component_name = excluded.component_name,
+			status = 0,
+			visible = 1,
+			deleted = 0`)
+
+	_, _ = h.store.ExecWrite(ctx, `
+		INSERT INTO system_role_menu (role_id, menu_id, tenant_id, deleted)
+		SELECT rm.role_id, 13050, rm.tenant_id, 0
+		FROM system_role_menu rm
+		WHERE rm.menu_id = 149 AND rm.deleted = 0
+		  AND NOT EXISTS (
+			SELECT 1 FROM system_role_menu x
+			WHERE x.role_id = rm.role_id AND x.menu_id = 13050 AND x.deleted = 0
+		  )`)
+
+	_, _ = h.store.ExecWrite(ctx, `
+		INSERT INTO system_role_menu (role_id, menu_id, tenant_id, deleted)
+		SELECT r.id, 13050, r.tenant_id, 0
+		FROM system_role r
+		WHERE r.id = 165 AND r.deleted = 0
+		  AND EXISTS (SELECT 1 FROM system_menu WHERE id = 13050 AND deleted = 0)
+		  AND NOT EXISTS (
+			SELECT 1 FROM system_role_menu x
+			WHERE x.role_id = r.id AND x.menu_id = 13050 AND x.deleted = 0
+		  )`)
 }
 
 func maskWebhookURL(raw string) string {

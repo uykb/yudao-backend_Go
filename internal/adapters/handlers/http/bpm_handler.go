@@ -94,8 +94,7 @@ func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
 			c.JSON(http.StatusOK, gin.H{
 				"code": 0,
 				"data": []gin.H{
-					{"id": "crm-contract-approval", "name": "CRM合同评审与流转工作流", "category": "crm"},
-					{"id": "mold-verification-approval", "name": "3D注塑模具试模验模审批", "category": "production"},
+					{"id": "workshop-proxy-leave", "name": "车间代员工请假/补卡申请（飞书联动）", "category": "attendance"},
 				},
 				"msg": "success",
 			})
@@ -114,8 +113,7 @@ func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
 			c.JSON(http.StatusOK, gin.H{
 				"code": 0,
 				"data": []gin.H{
-					{"id": 1, "code": "crm", "name": "销售合同与商机"},
-					{"id": 2, "code": "production", "name": "生产制造与模具"},
+					{"id": 1, "code": "attendance", "name": "车间考勤与飞书代申请"},
 				},
 				"msg": "success",
 			})
@@ -419,7 +417,7 @@ func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&req)
 
-	procName := "耀威合同审批流程 - " + time.Now().Format("200601021504")
+	procName := "车间考勤代申请 - " + time.Now().Format("200601021504")
 	if req.ProcessDefinitionId != "" {
 		procName = req.ProcessDefinitionId + " - " + time.Now().Format("200601021504")
 	}
@@ -430,7 +428,7 @@ func (h *BPMHandler) CreateProcessInstance(c *gin.Context) {
 			INSERT INTO bpm_process_instance (
 				tenant_id, name, process_definition_id, category, status, result,
 				start_user_id, start_user_name, business_key
-			) VALUES (?, ?, ?, 'production', 1, 1, 1, '管理员(涂贞强)', ?);
+			) VALUES (?, ?, ?, 'attendance', 1, 1, 1, '管理员(涂贞强)', ?);
 		`, tenantID, procName, req.ProcessDefinitionId, "YW-BPM-"+strconv.FormatInt(db.NowShanghai().Unix(), 10))
 		if err != nil {
 			return err
