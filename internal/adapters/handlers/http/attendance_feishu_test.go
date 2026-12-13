@@ -279,3 +279,30 @@ func TestProxyLeaveSQLiteLifecycle_ApplyAndRevoke(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, activeLeaveCnt)
 }
+
+func TestParseFeishuProxyForms_ASCIIOptionKeysAndCustomID(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	formJSON := `[
+		{"id":"wid_1","custom_id":"factory_name","type":"radioV2","value":"aotou"},
+		{"id":"wid_2","custom_id":"apply_type","type":"radioV2","value":"LEAVE"},
+		{"id":"wid_3","custom_id":"leave_type","type":"radioV2","value":"sick"},
+		{"id":"wid_4","custom_id":"proxy_details","type":"fieldList","value":[
+			[
+				{"id":"c1","custom_id":"employee_name","type":"input","value":"王小明"},
+				{"id":"c2","custom_id":"employee_no","type":"input","value":"20018"},
+				{"id":"c3","custom_id":"date_range","type":"dateInterval","value":{"start":"2026-12-13T08:00:00+08:00","end":"2026-12-13T20:00:00+08:00","interval":11.0}},
+				{"id":"c4","custom_id":"reason","type":"textarea","value":"代请病假休息"}
+			]
+		]}
+	]`
+
+	items := parseFeishuProxyForms(formJSON, "车间代员工请假/补卡申请", loc)
+	require.Len(t, items, 1)
+	require.Equal(t, "鳌头厂区", items[0].FactoryName)
+	require.Equal(t, ProxyApplyLeave, items[0].ApplyType)
+	require.Equal(t, "病假", items[0].LeaveType)
+	require.Equal(t, "王小明", items[0].EmployeeName)
+	require.Equal(t, "20018", items[0].EmployeeNo)
+	require.Equal(t, 11.0, items[0].Hours)
+	require.Equal(t, "代请病假休息", items[0].Reason)
+}

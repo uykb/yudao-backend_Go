@@ -56,6 +56,7 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			fs.PUT("/app-config", h.SaveFeishuAppConfig)
 			fs.GET("/approval-schema", h.GetFeishuApprovalSchema)
 			fs.POST("/subscribe-approval", h.SubscribeFeishuApproval)
+			fs.POST("/overwrite-approval", h.OverwriteFeishuApprovalDefinition)
 			fs.POST("/send-anomaly-summary", h.TriggerSendAnomalySummary)
 			fs.GET("/weekly-rank/get", h.GetWeeklyRankConfig)
 			fs.PUT("/weekly-rank/save", h.SaveWeeklyRankConfig)

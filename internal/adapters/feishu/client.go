@@ -184,16 +184,62 @@ type ApprovalWidget struct {
 	Options        []ApprovalWidgetOption `json:"options,omitempty"`
 }
 
-// GetApprovalSchema 只读拉取管理后台已配置的飞书审批模板表单控件定义 (不调用创建接口)
-func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]ApprovalWidget, error) {
-	if strings.TrimSpace(approvalCode) == "" {
-		return []ApprovalWidget{}, fmt.Errorf("approvalCode cannot be empty")
+// ApprovalNodeSummary 飞书审批模板流程节点摘要
+type ApprovalNodeSummary struct {
+	NodeID       string `json:"nodeId"`
+	CustomNodeID string `json:"customNodeId,omitempty"`
+	Name         string `json:"name"`
+	NodeType     string `json:"nodeType"`
+	NeedApprover bool   `json:"needApprover"`
+}
+
+// ApprovalDefinitionDetail 飞书审批模板完整信息（名称、状态、节点与表单控件）
+type ApprovalDefinitionDetail struct {
+	ApprovalCode string                `json:"approvalCode"`
+	ApprovalName string                `json:"approvalName"`
+	Status       string                `json:"status"`
+	Widgets      []ApprovalWidget      `json:"widgets"`
+	Nodes        []ApprovalNodeSummary `json:"nodes"`
+}
+
+func parseWidgetOptions(raw json.RawMessage) []ApprovalWidgetOption {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	var rawOpts []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+		Text  string `json:"text"`
+	}
+	if err := json.Unmarshal(trimmed, &rawOpts); err != nil {
+		return nil
+	}
+	opts := make([]ApprovalWidgetOption, 0, len(rawOpts))
+	for _, ro := range rawOpts {
+		k := strings.TrimSpace(ro.Key)
+		if k == "" {
+			k = strings.TrimSpace(ro.Value)
+		}
+		opts = append(opts, ApprovalWidgetOption{
+			Key:  k,
+			Text: strings.TrimSpace(ro.Text),
+		})
+	}
+	return opts
+}
+
+// GetApprovalDetail 只读拉取飞书已有审批模板的名称、状态、流程节点与表单控件定义 (不调用创建接口)
+func (c *Client) GetApprovalDetail(ctx context.Context, approvalCode string) (*ApprovalDefinitionDetail, error) {
+	code := strings.TrimSpace(approvalCode)
+	if code == "" {
+		return nil, fmt.Errorf("approvalCode cannot be empty")
 	}
 	token, err := c.getTenantAccessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := "https://open.feishu.cn/open-apis/approval/v4/approvals/" + url.PathEscape(strings.TrimSpace(approvalCode))
+	endpoint := "https://open.feishu.cn/open-apis/approval/v4/approvals/" + url.PathEscape(code) + "?locale=zh-CN"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -211,7 +257,16 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data struct {
-			Form string `json:"form"`
+			ApprovalName string `json:"approval_name"`
+			Status       string `json:"status"`
+			Form         string `json:"form"`
+			NodeList     []struct {
+				NodeID       string `json:"node_id"`
+				CustomNodeID string `json:"custom_node_id"`
+				Name         string `json:"name"`
+				NodeType     string `json:"node_type"`
+				NeedApprover bool   `json:"need_approver"`
+			} `json:"node_list"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
@@ -220,26 +275,43 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 	if res.Code != 0 {
 		return nil, fmt.Errorf("feishu approval schema error [%d]: %s", res.Code, res.Msg)
 	}
+
+	detail := &ApprovalDefinitionDetail{
+		ApprovalCode: code,
+		ApprovalName: res.Data.ApprovalName,
+		Status:       res.Data.Status,
+		Widgets:      []ApprovalWidget{},
+		Nodes:        make([]ApprovalNodeSummary, 0, len(res.Data.NodeList)),
+	}
+	for _, n := range res.Data.NodeList {
+		detail.Nodes = append(detail.Nodes, ApprovalNodeSummary{
+			NodeID:       n.NodeID,
+			CustomNodeID: n.CustomNodeID,
+			Name:         n.Name,
+			NodeType:     n.NodeType,
+			NeedApprover: n.NeedApprover,
+		})
+	}
 	if strings.TrimSpace(res.Data.Form) == "" {
-		return []ApprovalWidget{}, nil
+		return detail, nil
 	}
 
 	var rawWidgets []struct {
-		ID       string                 `json:"id"`
-		CustomID string                 `json:"custom_id"`
-		Name     string                 `json:"name"`
-		Type     string                 `json:"type"`
-		Option   []ApprovalWidgetOption `json:"option"`
+		ID       string          `json:"id"`
+		CustomID string          `json:"custom_id"`
+		Name     string          `json:"name"`
+		Type     string          `json:"type"`
+		Option   json.RawMessage `json:"option"`
 		Children []struct {
-			ID       string                 `json:"id"`
-			CustomID string                 `json:"custom_id"`
-			Name     string                 `json:"name"`
-			Type     string                 `json:"type"`
-			Option   []ApprovalWidgetOption `json:"option"`
+			ID       string          `json:"id"`
+			CustomID string          `json:"custom_id"`
+			Name     string          `json:"name"`
+			Type     string          `json:"type"`
+			Option   json.RawMessage `json:"option"`
 		} `json:"children"`
 	}
 	if err := json.Unmarshal([]byte(res.Data.Form), &rawWidgets); err != nil {
-		return []ApprovalWidget{}, nil
+		return detail, nil
 	}
 
 	out := make([]ApprovalWidget, 0, len(rawWidgets))
@@ -253,7 +325,7 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 					Type:           ch.Type,
 					Scope:          "detail",
 					ParentWidgetID: w.ID,
-					Options:        ch.Option,
+					Options:        parseWidgetOptions(ch.Option),
 				})
 			}
 		} else {
@@ -263,11 +335,417 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 				Name:     w.Name,
 				Type:     w.Type,
 				Scope:    "master",
-				Options:  w.Option,
+				Options:  parseWidgetOptions(w.Option),
 			})
 		}
 	}
-	return out, nil
+	detail.Widgets = out
+	return detail, nil
+}
+
+// GetApprovalSchema 只读拉取管理后台已配置的飞书审批模板表单控件定义 (不调用创建接口)
+func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]ApprovalWidget, error) {
+	detail, err := c.GetApprovalDetail(ctx, approvalCode)
+	if err != nil {
+		return nil, err
+	}
+	return detail.Widgets, nil
+}
+
+// OverwriteApprovalReq 覆写飞书已有 API 审批定义请求（严禁新建审批定义）
+type OverwriteApprovalReq struct {
+	ApprovalCode     string   `json:"approvalCode"`     // 必填：目标已存在的飞书 approval_code
+	ApprovalName     string   `json:"approvalName"`     // 默认："车间代员工请假/补卡申请"
+	Description      string   `json:"description"`      // 审批说明
+	FormMode         string   `json:"formMode"`         // "batch"(默认明细批量) | "simple"(单人简洁)
+	ApproverStrategy string   `json:"approverStrategy"` // "Supervisor"(默认直属主管) | "Personal"(固定审批人) | "Free"(发起人自选)
+	ApproverNodeType string   `json:"approverNodeType"` // "OR"(或签) | "AND"(会签)
+	ApproverIDs      []string `json:"approverIds"`      // ApproverStrategy=="Personal" 时必填
+	SupervisorLevel  string   `json:"supervisorLevel"`  // ApproverStrategy=="Supervisor" 时默认 "1"
+	CCerIDs          []string `json:"ccerIds"`          // 可选抄送人 user_id / open_id
+}
+
+// OverwriteApprovalResult 覆写飞书审批定义返回结果
+type OverwriteApprovalResult struct {
+	ApprovalCode     string `json:"approvalCode"`
+	ApprovalID       string `json:"approvalId,omitempty"`
+	ApprovalName     string `json:"approvalName"`
+	FormMode         string `json:"formMode"`
+	ApproverStrategy string `json:"approverStrategy"`
+	WidgetCount      int    `json:"widgetCount"`
+}
+
+func cleanIDList(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool)
+	for _, raw := range ids {
+		for _, part := range strings.Split(raw, ",") {
+			id := strings.TrimSpace(part)
+			if id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// BuildProxyLeaveApprovalPayload 构建覆写车间代员工请假/补卡审批定义的请求体（强制要求非空 approval_code）。
+func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interface{}, string, int, error) {
+	code := strings.TrimSpace(req.ApprovalCode)
+	if code == "" {
+		return nil, "", 0, fmt.Errorf("approvalCode 不能为空：严禁无目标 Code 创建新飞书审批定义")
+	}
+
+	approvalName := strings.TrimSpace(req.ApprovalName)
+	if approvalName == "" {
+		approvalName = "车间代员工请假/补卡申请"
+	}
+	desc := strings.TrimSpace(req.Description)
+	if desc == "" {
+		desc = "车间经理/主管/领班代一线员工提交请假、补卡、加班及调班申请，审批通过后自动回写考勤系统并重算。"
+	}
+
+	formMode := strings.ToLower(strings.TrimSpace(req.FormMode))
+	if formMode != "simple" {
+		formMode = "batch"
+	}
+
+	strategy := strings.TrimSpace(req.ApproverStrategy)
+	switch strings.ToLower(strategy) {
+	case "personal":
+		strategy = "Personal"
+	case "free":
+		strategy = "Free"
+	default:
+		strategy = "Supervisor"
+	}
+
+	approverIDs := cleanIDList(req.ApproverIDs)
+	ccerIDs := cleanIDList(req.CCerIDs)
+	if strategy == "Personal" && len(approverIDs) == 0 {
+		return nil, "", 0, fmt.Errorf("审批人策略为固定审批人 (Personal) 时必须至少填写一个审批人 ID")
+	}
+
+	userIDType := "user_id"
+	for _, id := range append(append([]string{}, approverIDs...), ccerIDs...) {
+		if strings.HasPrefix(id, "ou_") {
+			userIDType = "open_id"
+			break
+		}
+	}
+
+	texts := []map[string]string{
+		{"key": "@i18n@approval_name", "value": approvalName},
+		{"key": "@i18n@approval_desc", "value": desc},
+		{"key": "@i18n@node_approver_1", "value": "主管/经理审批"},
+		{"key": "@i18n@w_factory", "value": "所属厂区"},
+		{"key": "@i18n@opt_xinhe", "value": "新和厂区"},
+		{"key": "@i18n@opt_aotou", "value": "鳌头厂区"},
+		{"key": "@i18n@w_apply_type", "value": "申请类型"},
+		{"key": "@i18n@opt_leave", "value": "请假"},
+		{"key": "@i18n@opt_makeup", "value": "补卡"},
+		{"key": "@i18n@opt_overtime", "value": "加班"},
+		{"key": "@i18n@opt_shift", "value": "调班"},
+		{"key": "@i18n@w_leave_type", "value": "请假类型"},
+		{"key": "@i18n@opt_personal", "value": "事假"},
+		{"key": "@i18n@opt_sick", "value": "病假"},
+		{"key": "@i18n@opt_annual", "value": "年假"},
+		{"key": "@i18n@opt_comp", "value": "调休"},
+		{"key": "@i18n@opt_bereave", "value": "婚丧假"},
+		{"key": "@i18n@opt_injury", "value": "工伤"},
+		{"key": "@i18n@opt_maternity", "value": "产假"},
+		{"key": "@i18n@w_proxy_details", "value": "代申请明细"},
+		{"key": "@i18n@w_emp_name", "value": "员工姓名"},
+		{"key": "@i18n@w_emp_no", "value": "员工工号"},
+		{"key": "@i18n@w_date_range", "value": "起止时间"},
+		{"key": "@i18n@w_reason", "value": "申请事由"},
+	}
+
+	detailChildren := []map[string]interface{}{
+		{
+			"id":        "employee_name",
+			"custom_id": "employee_name",
+			"name":      "@i18n@w_emp_name",
+			"type":      "input",
+			"required":  true,
+		},
+		{
+			"id":        "employee_no",
+			"custom_id": "employee_no",
+			"name":      "@i18n@w_emp_no",
+			"type":      "input",
+			"required":  false,
+		},
+		{
+			"id":        "date_range",
+			"custom_id": "date_range",
+			"name":      "@i18n@w_date_range",
+			"type":      "dateInterval",
+			"required":  true,
+			"value": map[string]interface{}{
+				"format":              "YYYY-MM-DD hh:mm",
+				"intervalAllowModify": false,
+			},
+		},
+		{
+			"id":        "reason",
+			"custom_id": "reason",
+			"name":      "@i18n@w_reason",
+			"type":      "textarea",
+			"required":  true,
+		},
+	}
+
+	formWidgets := []map[string]interface{}{
+		{
+			"id":        "factory_name",
+			"custom_id": "factory_name",
+			"name":      "@i18n@w_factory",
+			"type":      "radioV2",
+			"required":  true,
+			"value": []map[string]string{
+				{"key": "xinhe", "text": "@i18n@opt_xinhe"},
+				{"key": "aotou", "text": "@i18n@opt_aotou"},
+			},
+		},
+		{
+			"id":        "apply_type",
+			"custom_id": "apply_type",
+			"name":      "@i18n@w_apply_type",
+			"type":      "radioV2",
+			"required":  true,
+			"value": []map[string]string{
+				{"key": "LEAVE", "text": "@i18n@opt_leave"},
+				{"key": "MAKEUP", "text": "@i18n@opt_makeup"},
+				{"key": "OVERTIME", "text": "@i18n@opt_overtime"},
+				{"key": "SHIFT_CHANGE", "text": "@i18n@opt_shift"},
+			},
+		},
+		{
+			"id":        "leave_type",
+			"custom_id": "leave_type",
+			"name":      "@i18n@w_leave_type",
+			"type":      "radioV2",
+			"required":  false,
+			"value": []map[string]string{
+				{"key": "personal", "text": "@i18n@opt_personal"},
+				{"key": "sick", "text": "@i18n@opt_sick"},
+				{"key": "annual", "text": "@i18n@opt_annual"},
+				{"key": "comp", "text": "@i18n@opt_comp"},
+				{"key": "bereavement", "text": "@i18n@opt_bereave"},
+				{"key": "injury", "text": "@i18n@opt_injury"},
+				{"key": "maternity", "text": "@i18n@opt_maternity"},
+			},
+		},
+	}
+
+	widgetCount := len(formWidgets)
+	if formMode == "batch" {
+		formWidgets = append(formWidgets, map[string]interface{}{
+			"id":        "proxy_details",
+			"custom_id": "proxy_details",
+			"name":      "@i18n@w_proxy_details",
+			"type":      "fieldList",
+			"required":  true,
+			"value":     detailChildren,
+		})
+		widgetCount += len(detailChildren)
+	} else {
+		formWidgets = append(formWidgets, detailChildren...)
+		widgetCount += len(detailChildren)
+	}
+
+	formBytes, err := json.Marshal(formWidgets)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("marshal form_content failed: %w", err)
+	}
+
+	nodeType := strings.ToUpper(strings.TrimSpace(req.ApproverNodeType))
+	if nodeType != "AND" && nodeType != "OR" {
+		if strategy == "Personal" {
+			nodeType = "OR"
+		} else {
+			nodeType = "AND"
+		}
+	}
+
+	var approvers []map[string]interface{}
+	switch strategy {
+	case "Personal":
+		for _, id := range approverIDs {
+			approvers = append(approvers, map[string]interface{}{
+				"type":    "Personal",
+				"user_id": id,
+			})
+		}
+	case "Free":
+		approvers = append(approvers, map[string]interface{}{
+			"type": "Free",
+		})
+	default:
+		lvl := strings.TrimSpace(req.SupervisorLevel)
+		if lvl == "" {
+			lvl = "1"
+		}
+		approvers = append(approvers, map[string]interface{}{
+			"type":  "Supervisor",
+			"level": lvl,
+		})
+	}
+
+	approverNode := map[string]interface{}{
+		"id":        "node_approver_1",
+		"name":      "@i18n@node_approver_1",
+		"node_type": nodeType,
+		"approver":  approvers,
+	}
+	if len(ccerIDs) > 0 {
+		var ccers []map[string]interface{}
+		for _, id := range ccerIDs {
+			ccers = append(ccers, map[string]interface{}{
+				"type":    "Personal",
+				"user_id": id,
+			})
+		}
+		approverNode["ccer"] = ccers
+	}
+
+	payload := map[string]interface{}{
+		"approval_code": code,
+		"approval_name": "@i18n@approval_name",
+		"description":   "@i18n@approval_desc",
+		"icon":          1,
+		"viewers": []map[string]string{
+			{"viewer_type": "TENANT"},
+		},
+		"form": map[string]string{
+			"form_content": string(formBytes),
+		},
+		"node_list": []map[string]interface{}{
+			{"id": "START"},
+			approverNode,
+			{"id": "END"},
+		},
+		"settings": map[string]int{
+			"revert_interval":       0,
+			"revert_option":         0,
+			"reject_option":         0,
+			"quick_approval_option": 1,
+		},
+		"config": map[string]bool{
+			"can_update_viewer":  true,
+			"can_update_form":    true,
+			"can_update_process": true,
+			"can_update_revert":  true,
+		},
+		"i18n_resources": []map[string]interface{}{
+			{
+				"locale":     "zh-CN",
+				"is_default": true,
+				"texts":      texts,
+			},
+		},
+	}
+
+	return payload, userIDType, widgetCount, nil
+}
+
+// OverwriteApprovalDefinition 安全覆写飞书已存在的 API 审批定义。
+// 严格遵守红线：执行前必须先 GET 验证目标 approval_code 已存在，绝不允许无目标 Code 新建模板。
+func (c *Client) OverwriteApprovalDefinition(ctx context.Context, req OverwriteApprovalReq) (*OverwriteApprovalResult, error) {
+	targetCode := strings.TrimSpace(req.ApprovalCode)
+	if targetCode == "" {
+		return nil, fmt.Errorf("approvalCode 不能为空：严禁新建飞书审批定义")
+	}
+
+	if _, err := c.GetApprovalDetail(ctx, targetCode); err != nil {
+		return nil, fmt.Errorf("目标审批定义 %s 不存在或无法读取，已中止覆盖操作（严禁新建审批定义）: %w", targetCode, err)
+	}
+
+	payload, userIDType, widgetCount, err := BuildProxyLeaveApprovalPayload(req)
+	if err != nil {
+		return nil, err
+	}
+
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	endpoint := "https://open.feishu.cn/open-apis/approval/v4/approvals?user_id_type=" + url.QueryEscape(userIDType)
+	reqBytes, _ := json.Marshal(payload)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("call feishu overwrite approval api failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			ApprovalCode string `json:"approval_code"`
+			ApprovalID   string `json:"approval_id"`
+		} `json:"data"`
+		Error struct {
+			FieldViolations []struct {
+				Field       string `json:"field"`
+				Description string `json:"description"`
+			} `json:"field_violations"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("parse feishu overwrite approval response failed: %w", err)
+	}
+	if res.Code != 0 {
+		var details []string
+		for _, fv := range res.Error.FieldViolations {
+			details = append(details, fmt.Sprintf("%s: %s", fv.Field, fv.Description))
+		}
+		if len(details) > 0 {
+			return nil, fmt.Errorf("feishu overwrite approval error [%d]: %s (%s)", res.Code, res.Msg, strings.Join(details, "; "))
+		}
+		return nil, fmt.Errorf("feishu overwrite approval error [%d]: %s", res.Code, res.Msg)
+	}
+	if res.Data.ApprovalCode != "" && !strings.EqualFold(res.Data.ApprovalCode, targetCode) {
+		return nil, fmt.Errorf("异常警告：飞书返回的 approval_code (%s) 与目标 (%s) 不一致", res.Data.ApprovalCode, targetCode)
+	}
+
+	approvalName := strings.TrimSpace(req.ApprovalName)
+	if approvalName == "" {
+		approvalName = "车间代员工请假/补卡申请"
+	}
+	formMode := strings.ToLower(strings.TrimSpace(req.FormMode))
+	if formMode != "simple" {
+		formMode = "batch"
+	}
+	strategy := strings.TrimSpace(req.ApproverStrategy)
+	switch strings.ToLower(strategy) {
+	case "personal":
+		strategy = "Personal"
+	case "free":
+		strategy = "Free"
+	default:
+		strategy = "Supervisor"
+	}
+
+	return &OverwriteApprovalResult{
+		ApprovalCode:     targetCode,
+		ApprovalID:       res.Data.ApprovalID,
+		ApprovalName:     approvalName,
+		FormMode:         formMode,
+		ApproverStrategy: strategy,
+		WidgetCount:      widgetCount,
+	}, nil
 }
 
 // SubscribeApproval 订阅飞书已有审批定义的事件回调 (POST /open-apis/approval/v4/approvals/{approval_code}/subscribe)
