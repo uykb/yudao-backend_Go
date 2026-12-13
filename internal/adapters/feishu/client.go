@@ -762,65 +762,14 @@ func (c *Client) OverwriteApprovalDefinition(ctx context.Context, req OverwriteA
 		return nil, fmt.Errorf("approvalCode 不能为空：严禁新建飞书审批定义")
 	}
 
-	if _, err := c.GetApprovalDetail(ctx, targetCode); err != nil {
-		return nil, fmt.Errorf("目标审批定义 %s 不存在或无法读取，已中止覆盖操作（严禁新建审批定义）: %w", targetCode, err)
-	}
-
 	payload, userIDType, widgetCount, err := BuildProxyLeaveApprovalPayload(req)
 	if err != nil {
 		return nil, err
 	}
 
-	token, err := c.getTenantAccessToken(ctx)
+	approvalID, err := c.postOverwriteApprovalPayload(ctx, targetCode, payload, userIDType)
 	if err != nil {
 		return nil, err
-	}
-
-	endpoint := "https://open.feishu.cn/open-apis/approval/v4/approvals?user_id_type=" + url.QueryEscape(userIDType)
-	reqBytes, _ := json.Marshal(payload)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBytes))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("Content-Type", "application/json; charset=utf-8")
-
-	resp, err := c.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("call feishu overwrite approval api failed: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	var res struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			ApprovalCode string `json:"approval_code"`
-			ApprovalID   string `json:"approval_id"`
-		} `json:"data"`
-		Error struct {
-			FieldViolations []struct {
-				Field       string `json:"field"`
-				Description string `json:"description"`
-			} `json:"field_violations"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("parse feishu overwrite approval response failed: %w", err)
-	}
-	if res.Code != 0 {
-		var details []string
-		for _, fv := range res.Error.FieldViolations {
-			details = append(details, fmt.Sprintf("%s: %s", fv.Field, fv.Description))
-		}
-		if len(details) > 0 {
-			return nil, fmt.Errorf("feishu overwrite approval error [%d]: %s (%s)", res.Code, res.Msg, strings.Join(details, "; "))
-		}
-		return nil, fmt.Errorf("feishu overwrite approval error [%d]: %s", res.Code, res.Msg)
-	}
-	if res.Data.ApprovalCode != "" && !strings.EqualFold(res.Data.ApprovalCode, targetCode) {
-		return nil, fmt.Errorf("异常警告：飞书返回的 approval_code (%s) 与目标 (%s) 不一致", res.Data.ApprovalCode, targetCode)
 	}
 
 	approvalName := strings.TrimSpace(req.ApprovalName)
@@ -846,7 +795,7 @@ func (c *Client) OverwriteApprovalDefinition(ctx context.Context, req OverwriteA
 
 	return &OverwriteApprovalResult{
 		ApprovalCode:     targetCode,
-		ApprovalID:       res.Data.ApprovalID,
+		ApprovalID:       approvalID,
 		ApprovalName:     approvalName,
 		FormMode:         formMode,
 		ApproverStrategy: strategy,
@@ -873,6 +822,505 @@ func mapLeaveOptionKey(label string, idx int) string {
 	default:
 		return fmt.Sprintf("leave_%d", idx)
 	}
+}
+
+// ApprovalFormFieldSpec 通用飞书审批表单控件定义（支持任意模块场景及 fieldList 子表）
+type ApprovalFormFieldSpec struct {
+	ID         string                  `json:"id"`
+	CustomID   string                  `json:"customId"`
+	Name       string                  `json:"name"`
+	Type       string                  `json:"type"` // input|textarea|number|amount|date|dateInterval|radioV2|checkboxV2|fieldList
+	Required   bool                    `json:"required"`
+	DateFormat string                  `json:"dateFormat,omitempty"`
+	Options    []ApprovalWidgetOption  `json:"options,omitempty"`
+	Children   []ApprovalFormFieldSpec `json:"children,omitempty"`
+}
+
+// GenericApprovalOverwriteReq 通用模块覆写飞书已有审批定义请求
+type GenericApprovalOverwriteReq struct {
+	ApprovalCode  string                  `json:"approvalCode"` // 必填：目标已存在的飞书 approval_code
+	ApprovalName  string                  `json:"approvalName"`
+	Description   string                  `json:"description"`
+	Icon          int                     `json:"icon"`
+	ViewerType    string                  `json:"viewerType"` // "TENANT" | "USER"
+	ViewerUserIDs []string                `json:"viewerUserIds"`
+	FormFields    []ApprovalFormFieldSpec `json:"formFields"`
+	Nodes         []OverwriteApprovalNode `json:"nodes"`
+}
+
+func resolveNodesAndViewers(
+	rawNodes []OverwriteApprovalNode,
+	viewerTypeRaw string,
+	rawViewerUserIDs []string,
+) (nodeList []map[string]interface{}, viewers []map[string]string, texts []map[string]string, userIDType string, firstStrategy string, err error) {
+	normalizeStrategy := func(raw string) string {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "personal":
+			return "Personal"
+		case "free":
+			return "Free"
+		default:
+			return "Supervisor"
+		}
+	}
+
+	effectiveNodes := make([]OverwriteApprovalNode, 0, len(rawNodes))
+	for idx, n := range rawNodes {
+		nName := strings.TrimSpace(n.Name)
+		if nName == "" {
+			nName = fmt.Sprintf("第%d级审批", idx+1)
+		}
+		effectiveNodes = append(effectiveNodes, OverwriteApprovalNode{
+			ID:               strings.TrimSpace(n.ID),
+			Name:             nName,
+			ApproverStrategy: normalizeStrategy(n.ApproverStrategy),
+			NodeType:         strings.ToUpper(strings.TrimSpace(n.NodeType)),
+			ApproverIDs:      cleanIDList(n.ApproverIDs),
+			SupervisorLevel:  strings.TrimSpace(n.SupervisorLevel),
+			CCerIDs:          cleanIDList(n.CCerIDs),
+		})
+	}
+	if len(effectiveNodes) == 0 {
+		return nil, nil, nil, "", "", fmt.Errorf("审批流程至少需要配置 1 个审批节点")
+	}
+	firstStrategy = effectiveNodes[0].ApproverStrategy
+
+	viewerType := strings.ToUpper(strings.TrimSpace(viewerTypeRaw))
+	if viewerType != "USER" {
+		viewerType = "TENANT"
+	}
+	viewerUserIDs := cleanIDList(rawViewerUserIDs)
+	if viewerType == "USER" && len(viewerUserIDs) == 0 {
+		return nil, nil, nil, "", "", fmt.Errorf("可发起人范围为指定成员 (USER) 时请至少选择一名飞书成员")
+	}
+
+	var allUserIDs []string
+	if viewerType == "USER" {
+		allUserIDs = append(allUserIDs, viewerUserIDs...)
+	}
+	for idx, n := range effectiveNodes {
+		if n.ApproverStrategy == "Personal" && len(n.ApproverIDs) == 0 {
+			return nil, nil, nil, "", "", fmt.Errorf("节点「%s」(第%d级) 策略为固定审批人时必须至少选择一名审批人", n.Name, idx+1)
+		}
+		allUserIDs = append(allUserIDs, n.ApproverIDs...)
+		allUserIDs = append(allUserIDs, n.CCerIDs...)
+	}
+
+	hasOpenID, hasUserID := false, false
+	for _, id := range allUserIDs {
+		if strings.HasPrefix(id, "ou_") {
+			hasOpenID = true
+		} else if id != "" {
+			hasUserID = true
+		}
+	}
+	if hasOpenID && hasUserID {
+		return nil, nil, nil, "", "", fmt.Errorf("审批人、抄送人或可发起人 ID 不能混用 open_id (ou_...) 与 user_id，请统一使用同一种 ID 格式")
+	}
+	userIDType = "user_id"
+	if hasOpenID {
+		userIDType = "open_id"
+	}
+
+	nodeList = make([]map[string]interface{}, 0, len(effectiveNodes)+2)
+	nodeList = append(nodeList, map[string]interface{}{"id": "START"})
+	for idx, n := range effectiveNodes {
+		nodeID := n.ID
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("node_approver_%d", idx+1)
+		}
+		i18nKey := fmt.Sprintf("@i18n@node_approver_%d", idx+1)
+		texts = append(texts, map[string]string{"key": i18nKey, "value": n.Name})
+
+		nodeType := n.NodeType
+		if nodeType != "AND" && nodeType != "OR" && nodeType != "SEQUENTIAL" {
+			if n.ApproverStrategy == "Personal" {
+				nodeType = "OR"
+			} else {
+				nodeType = "AND"
+			}
+		}
+
+		var approvers []map[string]interface{}
+		switch n.ApproverStrategy {
+		case "Personal":
+			for _, id := range n.ApproverIDs {
+				approvers = append(approvers, map[string]interface{}{
+					"type":    "Personal",
+					"user_id": id,
+				})
+			}
+		case "Free":
+			approvers = append(approvers, map[string]interface{}{
+				"type": "Free",
+			})
+		default:
+			lvl := n.SupervisorLevel
+			if lvl == "" {
+				lvl = "1"
+			}
+			approvers = append(approvers, map[string]interface{}{
+				"type":  "Supervisor",
+				"level": lvl,
+			})
+		}
+
+		nodeObj := map[string]interface{}{
+			"id":        nodeID,
+			"name":      i18nKey,
+			"node_type": nodeType,
+			"approver":  approvers,
+		}
+		if len(n.CCerIDs) > 0 {
+			var ccers []map[string]interface{}
+			for _, id := range n.CCerIDs {
+				ccers = append(ccers, map[string]interface{}{
+					"type":    "Personal",
+					"user_id": id,
+				})
+			}
+			nodeObj["ccer"] = ccers
+		}
+		nodeList = append(nodeList, nodeObj)
+	}
+	nodeList = append(nodeList, map[string]interface{}{"id": "END"})
+
+	viewers = make([]map[string]string, 0, len(viewerUserIDs)+1)
+	if viewerType == "USER" {
+		for _, uid := range viewerUserIDs {
+			viewers = append(viewers, map[string]string{
+				"viewer_type":    "USER",
+				"viewer_user_id": uid,
+			})
+		}
+	} else {
+		viewers = append(viewers, map[string]string{"viewer_type": "TENANT"})
+	}
+	return nodeList, viewers, texts, userIDType, firstStrategy, nil
+}
+
+// BuildGenericApprovalPayload 根据通用表单控件与多级节点构建飞书覆写审批定义请求体（强制要求非空 approval_code）。
+func BuildGenericApprovalPayload(req GenericApprovalOverwriteReq) (map[string]interface{}, string, int, string, error) {
+	code := strings.TrimSpace(req.ApprovalCode)
+	if code == "" {
+		return nil, "", 0, "", fmt.Errorf("approvalCode 不能为空：严禁无目标 Code 创建新飞书审批定义")
+	}
+	if len(req.FormFields) == 0 {
+		return nil, "", 0, "", fmt.Errorf("formFields 不能为空：请至少配置 1 个表单控件")
+	}
+
+	approvalName := strings.TrimSpace(req.ApprovalName)
+	if approvalName == "" {
+		approvalName = "通用业务审批"
+	}
+	desc := strings.TrimSpace(req.Description)
+	if desc == "" {
+		desc = approvalName
+	}
+
+	nodeList, viewers, nodeTexts, userIDType, firstStrategy, err := resolveNodesAndViewers(req.Nodes, req.ViewerType, req.ViewerUserIDs)
+	if err != nil {
+		return nil, "", 0, "", err
+	}
+
+	texts := []map[string]string{
+		{"key": "@i18n@approval_name", "value": approvalName},
+		{"key": "@i18n@approval_desc", "value": desc},
+	}
+	texts = append(texts, nodeTexts...)
+
+	fieldSeq := 0
+	widgetCount := 0
+	var buildField func(f ApprovalFormFieldSpec, isChild bool) (map[string]interface{}, error)
+	buildField = func(f ApprovalFormFieldSpec, isChild bool) (map[string]interface{}, error) {
+		fieldSeq++
+		fName := strings.TrimSpace(f.Name)
+		if fName == "" {
+			return nil, fmt.Errorf("第 %d 个表单控件名称不能为空", fieldSeq)
+		}
+		customID := strings.TrimSpace(f.CustomID)
+		if customID == "" {
+			customID = strings.TrimSpace(f.ID)
+		}
+		if customID == "" {
+			customID = fmt.Sprintf("field_%d", fieldSeq)
+		}
+		wid := strings.TrimSpace(f.ID)
+		if wid == "" {
+			wid = customID
+		}
+		fType := strings.TrimSpace(f.Type)
+		if fType == "" {
+			fType = "input"
+		}
+
+		i18nNameKey := fmt.Sprintf("@i18n@w_fld_%d", fieldSeq)
+		texts = append(texts, map[string]string{"key": i18nNameKey, "value": fName})
+
+		entry := map[string]interface{}{
+			"id":        wid,
+			"custom_id": customID,
+			"name":      i18nNameKey,
+			"type":      fType,
+			"required":  f.Required,
+		}
+
+		switch fType {
+		case "radioV2", "checkboxV2":
+			if len(f.Options) == 0 {
+				return nil, fmt.Errorf("控件「%s」(%s) 至少需要 1 个选项", fName, fType)
+			}
+			opts := make([]map[string]string, 0, len(f.Options))
+			for oi, opt := range f.Options {
+				optText := strings.TrimSpace(opt.Text)
+				if optText == "" {
+					optText = strings.TrimSpace(opt.Key)
+				}
+				if optText == "" {
+					return nil, fmt.Errorf("控件「%s」存在空白选项", fName)
+				}
+				optKey := strings.TrimSpace(opt.Key)
+				if optKey == "" {
+					optKey = fmt.Sprintf("opt_%d_%d", fieldSeq, oi+1)
+				}
+				optI18n := fmt.Sprintf("@i18n@opt_f_%d_%d", fieldSeq, oi+1)
+				texts = append(texts, map[string]string{"key": optI18n, "value": optText})
+				opts = append(opts, map[string]string{"key": optKey, "text": optI18n})
+			}
+			entry["value"] = opts
+			widgetCount++
+		case "dateInterval":
+			df := strings.TrimSpace(f.DateFormat)
+			if df == "" {
+				df = "YYYY-MM-DD hh:mm"
+			}
+			entry["value"] = map[string]interface{}{
+				"format":              df,
+				"intervalAllowModify": false,
+			}
+			widgetCount++
+		case "date":
+			df := strings.TrimSpace(f.DateFormat)
+			if df == "" {
+				df = "YYYY-MM-DD hh:mm"
+			}
+			entry["value"] = df
+			widgetCount++
+		case "amount":
+			entry["currency"] = "CNY"
+			widgetCount++
+		case "fieldList":
+			if isChild {
+				return nil, fmt.Errorf("明细控件「%s」不能嵌套子明细", fName)
+			}
+			if len(f.Children) == 0 {
+				return nil, fmt.Errorf("明细控件「%s」(fieldList) 至少需要 1 个子控件", fName)
+			}
+			children := make([]map[string]interface{}, 0, len(f.Children))
+			for _, ch := range f.Children {
+				cObj, cErr := buildField(ch, true)
+				if cErr != nil {
+					return nil, cErr
+				}
+				children = append(children, cObj)
+			}
+			entry["value"] = children
+		default:
+			widgetCount++
+		}
+		return entry, nil
+	}
+
+	formWidgets := make([]map[string]interface{}, 0, len(req.FormFields))
+	for _, f := range req.FormFields {
+		wObj, fErr := buildField(f, false)
+		if fErr != nil {
+			return nil, "", 0, "", fErr
+		}
+		formWidgets = append(formWidgets, wObj)
+	}
+
+	formBytes, err := json.Marshal(formWidgets)
+	if err != nil {
+		return nil, "", 0, "", fmt.Errorf("marshal form_content failed: %w", err)
+	}
+
+	icon := req.Icon
+	if icon <= 0 {
+		icon = 1
+	}
+
+	payload := map[string]interface{}{
+		"approval_code": code,
+		"approval_name": "@i18n@approval_name",
+		"description":   "@i18n@approval_desc",
+		"icon":          icon,
+		"viewers":       viewers,
+		"form": map[string]string{
+			"form_content": string(formBytes),
+		},
+		"node_list": nodeList,
+		"settings": map[string]int{
+			"revert_interval":       0,
+			"revert_option":         0,
+			"reject_option":         0,
+			"quick_approval_option": 1,
+		},
+		"config": map[string]bool{
+			"can_update_viewer":  true,
+			"can_update_form":    true,
+			"can_update_process": true,
+			"can_update_revert":  true,
+		},
+		"i18n_resources": []map[string]interface{}{
+			{
+				"locale":     "zh-CN",
+				"is_default": true,
+				"texts":      texts,
+			},
+		},
+	}
+
+	return payload, userIDType, widgetCount, firstStrategy, nil
+}
+
+func (c *Client) postOverwriteApprovalPayload(ctx context.Context, targetCode string, payload map[string]interface{}, userIDType string) (string, error) {
+	if _, err := c.GetApprovalDetail(ctx, targetCode); err != nil {
+		return "", fmt.Errorf("目标审批定义 %s 不存在或无法读取，已中止覆盖操作（严禁新建审批定义）: %w", targetCode, err)
+	}
+
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint := "https://open.feishu.cn/open-apis/approval/v4/approvals?user_id_type=" + url.QueryEscape(userIDType)
+	reqBytes, _ := json.Marshal(payload)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBytes))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("call feishu overwrite approval api failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			ApprovalCode string `json:"approval_code"`
+			ApprovalID   string `json:"approval_id"`
+		} `json:"data"`
+		Error struct {
+			FieldViolations []struct {
+				Field       string `json:"field"`
+				Description string `json:"description"`
+			} `json:"field_violations"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("parse feishu overwrite approval response failed: %w", err)
+	}
+	if res.Code != 0 {
+		var details []string
+		for _, fv := range res.Error.FieldViolations {
+			details = append(details, fmt.Sprintf("%s: %s", fv.Field, fv.Description))
+		}
+		if len(details) > 0 {
+			return "", fmt.Errorf("feishu overwrite approval error [%d]: %s (%s)", res.Code, res.Msg, strings.Join(details, "; "))
+		}
+		return "", fmt.Errorf("feishu overwrite approval error [%d]: %s", res.Code, res.Msg)
+	}
+	if res.Data.ApprovalCode != "" && !strings.EqualFold(res.Data.ApprovalCode, targetCode) {
+		return "", fmt.Errorf("异常警告：飞书返回的 approval_code (%s) 与目标 (%s) 不一致", res.Data.ApprovalCode, targetCode)
+	}
+	return res.Data.ApprovalID, nil
+}
+
+// OverwriteGenericApprovalDefinition 安全覆写飞书已有审批定义（支持任意模块表单控件与多级节点）。
+func (c *Client) OverwriteGenericApprovalDefinition(ctx context.Context, req GenericApprovalOverwriteReq) (*OverwriteApprovalResult, error) {
+	targetCode := strings.TrimSpace(req.ApprovalCode)
+	if targetCode == "" {
+		return nil, fmt.Errorf("approvalCode 不能为空：严禁新建飞书审批定义")
+	}
+	payload, userIDType, widgetCount, firstStrategy, err := BuildGenericApprovalPayload(req)
+	if err != nil {
+		return nil, err
+	}
+	approvalID, err := c.postOverwriteApprovalPayload(ctx, targetCode, payload, userIDType)
+	if err != nil {
+		return nil, err
+	}
+	approvalName := strings.TrimSpace(req.ApprovalName)
+	if approvalName == "" {
+		approvalName = "通用业务审批"
+	}
+	return &OverwriteApprovalResult{
+		ApprovalCode:     targetCode,
+		ApprovalID:       approvalID,
+		ApprovalName:     approvalName,
+		FormMode:         "custom",
+		ApproverStrategy: firstStrategy,
+		WidgetCount:      widgetCount,
+	}, nil
+}
+
+// ConvertDetailToFormFields 将 GetApprovalDetail 拉取的扁平控件列表还原为嵌套 fieldList 的可编辑表单定义。
+func ConvertDetailToFormFields(widgets []ApprovalWidget) []ApprovalFormFieldSpec {
+	var fields []ApprovalFormFieldSpec
+	detailGroups := make(map[string]*ApprovalFormFieldSpec)
+	var detailOrder []string
+
+	for _, w := range widgets {
+		cid := strings.TrimSpace(w.CustomID)
+		if cid == "" {
+			cid = strings.TrimSpace(w.ID)
+		}
+		spec := ApprovalFormFieldSpec{
+			ID:       cid,
+			CustomID: cid,
+			Name:     strings.TrimSpace(w.Name),
+			Type:     strings.TrimSpace(w.Type),
+			Required: true,
+			Options:  w.Options,
+		}
+		if spec.Type == "dateInterval" || spec.Type == "date" {
+			spec.DateFormat = "YYYY-MM-DD hh:mm"
+		}
+		if strings.EqualFold(w.Scope, "detail") && strings.TrimSpace(w.ParentWidgetID) != "" {
+			pid := strings.TrimSpace(w.ParentWidgetID)
+			grp, exists := detailGroups[pid]
+			if !exists {
+				grp = &ApprovalFormFieldSpec{
+					ID:       "detail_list",
+					CustomID: "detail_list",
+					Name:     "明细清单",
+					Type:     "fieldList",
+					Required: true,
+				}
+				detailGroups[pid] = grp
+				detailOrder = append(detailOrder, pid)
+			}
+			grp.Children = append(grp.Children, spec)
+		} else {
+			fields = append(fields, spec)
+		}
+	}
+	for idx, pid := range detailOrder {
+		grp := detailGroups[pid]
+		if idx > 0 {
+			grp.ID = fmt.Sprintf("detail_list_%d", idx+1)
+			grp.CustomID = grp.ID
+		}
+		fields = append(fields, *grp)
+	}
+	return fields
 }
 
 // SubscribeApproval 订阅飞书已有审批定义的事件回调 (POST /open-apis/approval/v4/approvals/{approval_code}/subscribe)

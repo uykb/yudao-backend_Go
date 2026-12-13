@@ -61,9 +61,10 @@ func main() {
 	handler := httpAdapter.NewHandler(service, store)
 	attUIHandler := httpAdapter.NewAttendanceUIHandler(store, service, hikService)
 
-	// 飞书开放平台审批事件 Webhook 处理器
+	// 飞书开放平台审批事件 Webhook 处理器 & 通用模块化审批配置中心
+	approvalCenter := httpAdapter.NewFeishuApprovalCenterHandler(store, attUIHandler)
 	feishuHandler := httpAdapter.NewFeishuWebhookHandler()
-	feishuHandler.SetAttendanceApprovalHook(attUIHandler.HandleAttendanceFeishuApproval)
+	feishuHandler.SetAttendanceApprovalHook(approvalCenter.DispatchFeishuApproval)
 
 	// 系统鉴权、菜单树、字典处理器
 	sysRepo := repositories.NewSQLiteSystemRepo(store)
@@ -134,6 +135,7 @@ func main() {
 	sysHandler.RegisterRoutes(router)
 	wsHandler.RegisterRoutes(router)
 	bpmHandler.RegisterRoutes(router)
+	approvalCenter.RegisterRoutes(router)
 	infraHandler.RegisterRoutes(router)
 
 	// 4.1 移动端 /m 301 重定向 (替代 Caddy)

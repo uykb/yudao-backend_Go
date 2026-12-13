@@ -164,3 +164,65 @@ func TestBuildProxyLeaveApprovalPayload_GuardrailsAndModes(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "不能混用")
 }
+
+func TestBuildGenericApprovalPayload_KingdeeAndConvertBack(t *testing.T) {
+	// Reject empty approvalCode & empty formFields
+	_, _, _, _, err := BuildGenericApprovalPayload(GenericApprovalOverwriteReq{})
+	require.Error(t, err)
+	_, _, _, _, err = BuildGenericApprovalPayload(GenericApprovalOverwriteReq{ApprovalCode: "CODE_1"})
+	require.Error(t, err)
+
+	req := GenericApprovalOverwriteReq{
+		ApprovalCode:  "KINGDEE_SAL_CODE_1",
+		ApprovalName:  "金蝶销售订单审核",
+		ViewerType:    "USER",
+		ViewerUserIDs: []string{"ou_sales_1"},
+		FormFields: []ApprovalFormFieldSpec{
+			{CustomID: "bill_no", Name: "单据编号", Type: "input", Required: true},
+			{CustomID: "total_amount", Name: "总金额", Type: "amount", Required: true},
+			{CustomID: "order_date", Name: "下单日期", Type: "date", Required: true, DateFormat: "YYYY-MM-DD"},
+			{
+				CustomID: "order_type", Name: "订单类型", Type: "radioV2", Required: true,
+				Options: []ApprovalWidgetOption{{Key: "std", Text: "标准销售"}, {Key: "rush", Text: "加急订单"}},
+			},
+			{
+				CustomID: "order_items", Name: "订单明细", Type: "fieldList", Required: true,
+				Children: []ApprovalFormFieldSpec{
+					{CustomID: "material_code", Name: "物料编码", Type: "input", Required: true},
+					{CustomID: "qty", Name: "数量", Type: "number", Required: true},
+				},
+			},
+		},
+		Nodes: []OverwriteApprovalNode{
+			{Name: "销售总监审批", ApproverStrategy: "Personal", NodeType: "OR", ApproverIDs: []string{"ou_director_1"}},
+		},
+	}
+
+	payload, uidType, widgetCnt, firstStrat, err := BuildGenericApprovalPayload(req)
+	require.NoError(t, err)
+	require.Equal(t, "open_id", uidType)
+	require.Equal(t, 6, widgetCnt)
+	require.Equal(t, "Personal", firstStrat)
+	require.Equal(t, "KINGDEE_SAL_CODE_1", payload["approval_code"])
+
+	formObj := payload["form"].(map[string]string)
+	var widgets []map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(formObj["form_content"]), &widgets))
+	require.Len(t, widgets, 5)
+	require.Equal(t, "amount", widgets[1]["type"])
+	require.Equal(t, "CNY", widgets[1]["currency"])
+	require.Equal(t, "fieldList", widgets[4]["type"])
+	flVal, ok := widgets[4]["value"].([]interface{})
+	require.True(t, ok)
+	require.Len(t, flVal, 2)
+
+	// Verify ConvertDetailToFormFields reconstructs nested fieldList from GET widgets
+	rebuilt := ConvertDetailToFormFields([]ApprovalWidget{
+		{ID: "w1", CustomID: "bill_no", Name: "单据编号", Type: "input", Scope: "master"},
+		{ID: "w2", CustomID: "material_code", Name: "物料编码", Type: "input", Scope: "detail", ParentWidgetID: "w_list"},
+		{ID: "w3", CustomID: "qty", Name: "数量", Type: "number", Scope: "detail", ParentWidgetID: "w_list"},
+	})
+	require.Len(t, rebuilt, 2)
+	require.Equal(t, "fieldList", rebuilt[1].Type)
+	require.Len(t, rebuilt[1].Children, 2)
+}
