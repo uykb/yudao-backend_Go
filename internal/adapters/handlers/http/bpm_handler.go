@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -60,16 +61,24 @@ func (h *BPMHandler) RegisterRoutes(r *gin.Engine) {
 		bpm.GET("/task/done-page", h.GetTaskDonePage)
 		bpm.GET("/task/manager-page", h.GetTaskManagerPage)
 		bpm.GET("/task/get", h.GetTaskDetail)
+		bpm.GET("/task/list-by-process-instance-id", h.GetTaskListByProcessInstanceId)
 		bpm.PUT("/task/approve", h.ApproveTask)
 		bpm.PUT("/task/reject", h.RejectTask)
+		bpm.PUT("/task/withdraw", h.WithdrawTask)
 
 		// 2. 我的流程与流程实例管理 (实时落库持久化)
 		bpm.GET("/process-instance/my-page", h.GetMyProcessInstancePage)
 		bpm.GET("/process-instance/manager-page", h.GetMyProcessInstancePage)
 		bpm.GET("/process-instance/copy/page", emptyPage)
 		bpm.GET("/process-instance/get", h.GetProcessInstanceDetail)
+		bpm.GET("/process-instance/get-approval-detail", h.GetApprovalDetail)
+		bpm.GET("/process-instance/get-bpmn-model-view", h.GetBpmnModelView)
+		bpm.GET("/process-instance/get-print-data", h.GetProcessInstancePrintData)
+		bpm.GET("/process-instance/get-next-approval-nodes", emptyList)
+		bpm.GET("/process-instance/get-form-fields-permission", emptyObj)
 		bpm.POST("/process-instance/create", h.CreateProcessInstance)
 		bpm.DELETE("/process-instance/cancel", successAction)
+		bpm.DELETE("/process-instance/cancel-by-admin", successAction)
 
 		// 3. 流程模型与定义
 		bpm.GET("/model/list", emptyList)
@@ -514,4 +523,375 @@ func (h *BPMHandler) RejectTask(c *gin.Context) {
 	})
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "审批已退回"})
+}
+
+func mapBPMTaskStatus(dbStatus int) int {
+	if dbStatus == 0 {
+		return 1 // 前端 TaskStatusEnum.RUNNING = 1
+	}
+	return dbStatus
+}
+
+type bpmTaskRecord struct {
+	ID                  int64
+	ProcessInstanceID   int64
+	ProcessInstanceName string
+	Name                string
+	AssigneeUserID      int64
+	AssigneeUserName    string
+	Status              int
+	Reason              string
+	CreateTime          string
+	EndTime             string
+}
+
+func (h *BPMHandler) queryBPMTasksByInstance(c *gin.Context, tenantID, procID int64) []bpmTaskRecord {
+	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), `
+		SELECT t.id, t.process_instance_id, COALESCE(t.process_instance_name,''), COALESCE(t.name,''),
+		       t.assignee_user_id,
+		       COALESCE(NULLIF(t.assignee_user_name,''), u.nickname, ''),
+		       t.status, COALESCE(t.reason,''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', t.create_time), ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', t.end_time), '')
+		FROM bpm_task t
+		LEFT JOIN system_users u ON u.id = t.assignee_user_id AND u.deleted = 0
+		WHERE t.tenant_id = ? AND t.process_instance_id = ? AND t.deleted = 0
+		ORDER BY t.id ASC`, tenantID, procID)
+	out := make([]bpmTaskRecord, 0)
+	if err != nil || rows == nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec bpmTaskRecord
+		if rows.Scan(
+			&rec.ID, &rec.ProcessInstanceID, &rec.ProcessInstanceName, &rec.Name,
+			&rec.AssigneeUserID, &rec.AssigneeUserName, &rec.Status, &rec.Reason,
+			&rec.CreateTime, &rec.EndTime,
+		) == nil {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func calcDurationMs(startStr, endStr string) int64 {
+	if startStr == "" || endStr == "" {
+		return 0
+	}
+	st, err1 := time.Parse("2006-01-02 15:04:05", startStr)
+	et, err2 := time.Parse("2006-01-02 15:04:05", endStr)
+	if err1 != nil || err2 != nil || et.Before(st) {
+		return 0
+	}
+	return et.Sub(st).Milliseconds()
+}
+
+// GetTaskListByProcessInstanceId GET /admin-api/bpm/task/list-by-process-instance-id?processInstanceId=...
+func (h *BPMHandler) GetTaskListByProcessInstanceId(c *gin.Context) {
+	tenantID := getTenantID(c)
+	procID, _ := strconv.ParseInt(strings.TrimSpace(c.Query("processInstanceId")), 10, 64)
+	tasks := h.queryBPMTasksByInstance(c, tenantID, procID)
+	list := make([]gin.H, 0, len(tasks))
+	for _, t := range tasks {
+		userObj := gin.H{"id": t.AssigneeUserID, "nickname": t.AssigneeUserName}
+		list = append(list, gin.H{
+			"id":                  strconv.FormatInt(t.ID, 10),
+			"processInstanceId":   strconv.FormatInt(t.ProcessInstanceID, 10),
+			"processInstanceName": t.ProcessInstanceName,
+			"name":                t.Name,
+			"status":              mapBPMTaskStatus(t.Status),
+			"reason":              t.Reason,
+			"createTime":          t.CreateTime,
+			"endTime":             t.EndTime,
+			"durationInMillis":    calcDurationMs(t.CreateTime, t.EndTime),
+			"assigneeUser":        userObj,
+			"ownerUser":           userObj,
+			"attachments":         []gin.H{},
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": list, "msg": "success"})
+}
+
+// WithdrawTask PUT /admin-api/bpm/task/withdraw
+func (h *BPMHandler) WithdrawTask(c *gin.Context) {
+	tenantID := getTenantID(c)
+	taskIDStr := strings.TrimSpace(c.Query("taskId"))
+	if taskIDStr == "" {
+		taskIDStr = strings.TrimSpace(c.Query("id"))
+	}
+	if taskIDStr == "" {
+		var body struct {
+			TaskID interface{} `json:"taskId"`
+			ID     interface{} `json:"id"`
+		}
+		if c.ShouldBindJSON(&body) == nil {
+			if body.TaskID != nil {
+				switch v := body.TaskID.(type) {
+				case string:
+					taskIDStr = strings.TrimSpace(v)
+				case float64:
+					taskIDStr = strconv.FormatInt(int64(v), 10)
+				}
+			} else if body.ID != nil {
+				switch v := body.ID.(type) {
+				case string:
+					taskIDStr = strings.TrimSpace(v)
+				case float64:
+					taskIDStr = strconv.FormatInt(int64(v), 10)
+				}
+			}
+		}
+	}
+	taskID, _ := strconv.ParseInt(taskIDStr, 10, 64)
+	if taskID <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "taskId 不能为空", "data": false})
+		return
+	}
+
+	_ = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		var procID int64
+		_ = tx.QueryRowContext(c.Request.Context(), `
+			UPDATE bpm_task
+			SET status = 4, reason = CASE WHEN COALESCE(reason,'') = '' THEN '申请人撤回' ELSE reason END,
+			    end_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ?
+			RETURNING process_instance_id`, taskID, tenantID).Scan(&procID)
+		if procID > 0 {
+			_, _ = tx.ExecContext(c.Request.Context(), `
+				UPDATE bpm_process_instance
+				SET status = 4, result = 4, end_time = datetime('now', '+8 hours'),
+				    update_time = datetime('now', '+8 hours')
+				WHERE id = ? AND tenant_id = ?`, procID, tenantID)
+		}
+		return nil
+	})
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": true, "msg": "已撤回"})
+}
+
+func (h *BPMHandler) loadProcessInstanceMeta(c *gin.Context, tenantID, procID int64) (
+	name, defID, category string, status, result int, startUserID int64, startUserName, startTime, endTime, businessKey string, found bool,
+) {
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT p.name, COALESCE(p.process_definition_id,''), COALESCE(p.category,''),
+		       p.status, p.result, p.start_user_id,
+		       COALESCE(NULLIF(p.start_user_name,''), u.nickname, '管理员'),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', p.start_time), ''),
+		       COALESCE(strftime('%Y-%m-%d %H:%M:%S', p.end_time), ''),
+		       COALESCE(p.business_key, '')
+		FROM bpm_process_instance p
+		LEFT JOIN system_users u ON u.id = p.start_user_id AND u.deleted = 0
+		WHERE p.id = ? AND p.tenant_id = ? AND p.deleted = 0`, procID, tenantID).
+		Scan(&name, &defID, &category, &status, &result, &startUserID, &startUserName, &startTime, &endTime, &businessKey)
+	return name, defID, category, status, result, startUserID, startUserName, startTime, endTime, businessKey, err == nil
+}
+
+// GetApprovalDetail GET /admin-api/bpm/process-instance/get-approval-detail?processInstanceId=...
+func (h *BPMHandler) GetApprovalDetail(c *gin.Context) {
+	tenantID := getTenantID(c)
+	idStr := strings.TrimSpace(c.Query("processInstanceId"))
+	if idStr == "" {
+		idStr = strings.TrimSpace(c.Query("id"))
+	}
+	procID, _ := strconv.ParseInt(idStr, 10, 64)
+	name, defID, category, status, result, startUserID, startUserName, startTime, endTime, businessKey, found := h.loadProcessInstanceMeta(c, tenantID, procID)
+	if !found {
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": nil, "msg": "未找到流程实例"})
+		return
+	}
+
+	tasks := h.queryBPMTasksByInstance(c, tenantID, procID)
+	startUser := gin.H{"id": startUserID, "nickname": startUserName, "avatar": ""}
+	activityNodes := []gin.H{
+		{
+			"id":        "start",
+			"name":      "发起人提交",
+			"nodeType":  10, // START_USER_NODE
+			"status":    2,  // APPROVE
+			"startTime": startTime,
+			"endTime":   startTime,
+			"tasks": []gin.H{
+				{
+					"id":           "start-task",
+					"name":         "发起申请",
+					"status":       2,
+					"assigneeUser": startUser,
+				},
+			},
+		},
+	}
+
+	var todoTask interface{}
+	for idx, t := range tasks {
+		tStatus := mapBPMTaskStatus(t.Status)
+		assignee := gin.H{"id": t.AssigneeUserID, "nickname": t.AssigneeUserName, "avatar": ""}
+		taskObj := gin.H{
+			"id":                  strconv.FormatInt(t.ID, 10),
+			"processInstanceId":   strconv.FormatInt(t.ProcessInstanceID, 10),
+			"processInstanceName": t.ProcessInstanceName,
+			"name":                t.Name,
+			"status":              tStatus,
+			"reason":              t.Reason,
+			"createTime":          t.CreateTime,
+			"endTime":             t.EndTime,
+			"assigneeUser":        assignee,
+			"ownerUser":           assignee,
+		}
+		if tStatus == 1 && todoTask == nil {
+			todoTask = taskObj
+		}
+		activityNodes = append(activityNodes, gin.H{
+			"id":        "task_" + strconv.Itoa(idx+1),
+			"name":      t.Name,
+			"nodeType":  11, // USER_TASK_NODE
+			"status":    tStatus,
+			"startTime": t.CreateTime,
+			"endTime":   t.EndTime,
+			"tasks":     []gin.H{taskObj},
+		})
+	}
+
+	endStatus := -1
+	if status == 2 || status == 3 || status == 4 {
+		endStatus = status
+	}
+	activityNodes = append(activityNodes, gin.H{
+		"id":       "end",
+		"name":     "结束",
+		"nodeType": 1, // END_EVENT_NODE
+		"status":   endStatus,
+		"endTime":  endTime,
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"msg":  "success",
+		"data": gin.H{
+			"status": status,
+			"processInstance": gin.H{
+				"id":                  strconv.FormatInt(procID, 10),
+				"name":                name,
+				"category":            category,
+				"status":              status,
+				"result":              result,
+				"startTime":           startTime,
+				"endTime":             endTime,
+				"businessKey":         businessKey,
+				"processDefinitionId": defID,
+				"startUser":           startUser,
+				"formVariables":       gin.H{},
+			},
+			"processDefinition": gin.H{
+				"id":         defID,
+				"name":       name,
+				"formType":   10, // NORMAL
+				"modelType":  20, // SIMPLE
+				"formConf":   "{}",
+				"formFields": []string{},
+			},
+			"activityNodes":        activityNodes,
+			"formFieldsPermission": gin.H{},
+			"todoTask":             todoTask,
+		},
+	})
+}
+
+// GetBpmnModelView GET /admin-api/bpm/process-instance/get-bpmn-model-view?id=...
+func (h *BPMHandler) GetBpmnModelView(c *gin.Context) {
+	tenantID := getTenantID(c)
+	procID, _ := strconv.ParseInt(strings.TrimSpace(c.Query("id")), 10, 64)
+	name, defID, _, status, _, startUserID, startUserName, startTime, endTime, businessKey, found := h.loadProcessInstanceMeta(c, tenantID, procID)
+	if !found {
+		c.JSON(http.StatusOK, gin.H{"code": 0, "data": nil, "msg": "success"})
+		return
+	}
+	tasks := h.queryBPMTasksByInstance(c, tenantID, procID)
+
+	var simpleChild interface{} = map[string]interface{}{
+		"id":   "end",
+		"type": 1,
+		"name": "结束",
+	}
+	finishedIDs := []string{"start"}
+	unfinishedIDs := []string{}
+	taskViews := make([]gin.H, 0, len(tasks))
+	for i := len(tasks) - 1; i >= 0; i-- {
+		t := tasks[i]
+		nodeID := "task_" + strconv.Itoa(i+1)
+		simpleChild = map[string]interface{}{
+			"id":        nodeID,
+			"type":      11,
+			"name":      t.Name,
+			"childNode": simpleChild,
+		}
+	}
+	for i, t := range tasks {
+		nodeID := "task_" + strconv.Itoa(i+1)
+		tStatus := mapBPMTaskStatus(t.Status)
+		if tStatus == 1 {
+			unfinishedIDs = append(unfinishedIDs, nodeID)
+		} else {
+			finishedIDs = append(finishedIDs, nodeID)
+		}
+		taskViews = append(taskViews, gin.H{
+			"id":                strconv.FormatInt(t.ID, 10),
+			"name":              t.Name,
+			"status":            tStatus,
+			"taskDefinitionKey": nodeID,
+			"assigneeUser":      gin.H{"id": t.AssigneeUserID, "nickname": t.AssigneeUserName},
+		})
+	}
+	if status == 2 {
+		finishedIDs = append(finishedIDs, "end")
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"msg":  "success",
+		"data": gin.H{
+			"bpmnXml": "",
+			"simpleModel": map[string]interface{}{
+				"id":        "start",
+				"type":      10,
+				"name":      "发起人",
+				"childNode": simpleChild,
+			},
+			"unfinishedTaskActivityIds": unfinishedIDs,
+			"finishedTaskActivityIds":   finishedIDs,
+			"tasks":                     taskViews,
+			"processInstance": gin.H{
+				"id":                  strconv.FormatInt(procID, 10),
+				"name":                name,
+				"status":              status,
+				"startTime":           startTime,
+				"endTime":             endTime,
+				"businessKey":         businessKey,
+				"processDefinitionId": defID,
+				"startUser":           gin.H{"id": startUserID, "nickname": startUserName},
+			},
+		},
+	})
+}
+
+// GetProcessInstancePrintData GET /admin-api/bpm/process-instance/get-print-data?processInstanceId=...
+func (h *BPMHandler) GetProcessInstancePrintData(c *gin.Context) {
+	tenantID := getTenantID(c)
+	procID, _ := strconv.ParseInt(strings.TrimSpace(c.Query("processInstanceId")), 10, 64)
+	name, _, _, status, _, _, startUserName, startTime, _, businessKey, _ := h.loadProcessInstanceMeta(c, tenantID, procID)
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"msg":  "success",
+		"data": gin.H{
+			"processInstance": gin.H{
+				"id":          strconv.FormatInt(procID, 10),
+				"name":        name,
+				"status":      status,
+				"startTime":   startTime,
+				"businessKey": businessKey,
+				"startUser":   gin.H{"nickname": startUserName},
+			},
+			"printTemplateEnable": false,
+			"tasks":               h.queryBPMTasksByInstance(c, tenantID, procID),
+		},
+	})
 }

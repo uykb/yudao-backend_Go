@@ -352,17 +352,32 @@ func (c *Client) GetApprovalSchema(ctx context.Context, approvalCode string) ([]
 	return detail.Widgets, nil
 }
 
+// OverwriteApprovalNode 多级审批节点配置
+type OverwriteApprovalNode struct {
+	ID               string   `json:"id"`               // 可选，默认 node_approver_1..N
+	Name             string   `json:"name"`             // 节点名称，例如 "车间主管初审"
+	ApproverStrategy string   `json:"approverStrategy"` // "Personal" | "Supervisor" | "Free"
+	NodeType         string   `json:"nodeType"`         // "OR" | "AND" | "SEQUENTIAL"
+	ApproverIDs      []string `json:"approverIds"`      // 飞书 open_id (ou_...) 或 user_id
+	SupervisorLevel  string   `json:"supervisorLevel"`  // "1".."5"
+	CCerIDs          []string `json:"ccerIds"`          // 抄送人 open_id 或 user_id
+}
+
 // OverwriteApprovalReq 覆写飞书已有 API 审批定义请求（严禁新建审批定义）
 type OverwriteApprovalReq struct {
-	ApprovalCode     string   `json:"approvalCode"`     // 必填：目标已存在的飞书 approval_code
-	ApprovalName     string   `json:"approvalName"`     // 默认："车间代员工请假/补卡申请"
-	Description      string   `json:"description"`      // 审批说明
-	FormMode         string   `json:"formMode"`         // "batch"(默认明细批量) | "simple"(单人简洁)
-	ApproverStrategy string   `json:"approverStrategy"` // "Supervisor"(默认直属主管) | "Personal"(固定审批人) | "Free"(发起人自选)
-	ApproverNodeType string   `json:"approverNodeType"` // "OR"(或签) | "AND"(会签)
-	ApproverIDs      []string `json:"approverIds"`      // ApproverStrategy=="Personal" 时必填
-	SupervisorLevel  string   `json:"supervisorLevel"`  // ApproverStrategy=="Supervisor" 时默认 "1"
-	CCerIDs          []string `json:"ccerIds"`          // 可选抄送人 user_id / open_id
+	ApprovalCode     string                  `json:"approvalCode"`     // 必填：目标已存在的飞书 approval_code
+	ApprovalName     string                  `json:"approvalName"`     // 默认："车间代员工请假/补卡申请"
+	Description      string                  `json:"description"`      // 审批说明
+	FormMode         string                  `json:"formMode"`         // "batch"(默认明细批量) | "simple"(单人简洁)
+	ViewerType       string                  `json:"viewerType"`       // "TENANT"(全员, 默认) | "USER"(指定发起人)
+	ViewerUserIDs    []string                `json:"viewerUserIds"`    // ViewerType=="USER" 时指定可发起人 ID
+	LeaveTypes       []string                `json:"leaveTypes"`       // 可选自定义假别列表
+	Nodes            []OverwriteApprovalNode `json:"nodes"`            // 多级可视化审批节点链；为空时回退单节点字段
+	ApproverStrategy string                  `json:"approverStrategy"` // "Supervisor"(默认直属主管) | "Personal"(固定审批人) | "Free"(发起人自选)
+	ApproverNodeType string                  `json:"approverNodeType"` // "OR"(或签) | "AND"(会签) | "SEQUENTIAL"(依次)
+	ApproverIDs      []string                `json:"approverIds"`      // ApproverStrategy=="Personal" 时必填
+	SupervisorLevel  string                  `json:"supervisorLevel"`  // ApproverStrategy=="Supervisor" 时默认 "1"
+	CCerIDs          []string                `json:"ccerIds"`          // 可选抄送人 user_id / open_id
 }
 
 // OverwriteApprovalResult 覆写飞书审批定义返回结果
@@ -411,34 +426,87 @@ func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interf
 		formMode = "batch"
 	}
 
-	strategy := strings.TrimSpace(req.ApproverStrategy)
-	switch strings.ToLower(strategy) {
-	case "personal":
-		strategy = "Personal"
-	case "free":
-		strategy = "Free"
-	default:
-		strategy = "Supervisor"
-	}
-
-	approverIDs := cleanIDList(req.ApproverIDs)
-	ccerIDs := cleanIDList(req.CCerIDs)
-	if strategy == "Personal" && len(approverIDs) == 0 {
-		return nil, "", 0, fmt.Errorf("审批人策略为固定审批人 (Personal) 时必须至少填写一个审批人 ID")
-	}
-
-	userIDType := "user_id"
-	for _, id := range append(append([]string{}, approverIDs...), ccerIDs...) {
-		if strings.HasPrefix(id, "ou_") {
-			userIDType = "open_id"
-			break
+	normalizeStrategy := func(raw string) string {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "personal":
+			return "Personal"
+		case "free":
+			return "Free"
+		default:
+			return "Supervisor"
 		}
+	}
+
+	effectiveNodes := make([]OverwriteApprovalNode, 0, len(req.Nodes)+1)
+	if len(req.Nodes) > 0 {
+		for idx, n := range req.Nodes {
+			st := normalizeStrategy(n.ApproverStrategy)
+			nName := strings.TrimSpace(n.Name)
+			if nName == "" {
+				nName = fmt.Sprintf("第%d级审批", idx+1)
+			}
+			effectiveNodes = append(effectiveNodes, OverwriteApprovalNode{
+				ID:               strings.TrimSpace(n.ID),
+				Name:             nName,
+				ApproverStrategy: st,
+				NodeType:         strings.ToUpper(strings.TrimSpace(n.NodeType)),
+				ApproverIDs:      cleanIDList(n.ApproverIDs),
+				SupervisorLevel:  strings.TrimSpace(n.SupervisorLevel),
+				CCerIDs:          cleanIDList(n.CCerIDs),
+			})
+		}
+	} else {
+		effectiveNodes = append(effectiveNodes, OverwriteApprovalNode{
+			ID:               "node_approver_1",
+			Name:             "主管/经理审批",
+			ApproverStrategy: normalizeStrategy(req.ApproverStrategy),
+			NodeType:         strings.ToUpper(strings.TrimSpace(req.ApproverNodeType)),
+			ApproverIDs:      cleanIDList(req.ApproverIDs),
+			SupervisorLevel:  strings.TrimSpace(req.SupervisorLevel),
+			CCerIDs:          cleanIDList(req.CCerIDs),
+		})
+	}
+
+	viewerType := strings.ToUpper(strings.TrimSpace(req.ViewerType))
+	if viewerType != "USER" {
+		viewerType = "TENANT"
+	}
+	viewerUserIDs := cleanIDList(req.ViewerUserIDs)
+	if viewerType == "USER" && len(viewerUserIDs) == 0 {
+		return nil, "", 0, fmt.Errorf("可发起人范围为指定成员 (USER) 时请至少选择一名飞书成员")
+	}
+
+	var allUserIDs []string
+	if viewerType == "USER" {
+		allUserIDs = append(allUserIDs, viewerUserIDs...)
+	}
+	for idx, n := range effectiveNodes {
+		if n.ApproverStrategy == "Personal" && len(n.ApproverIDs) == 0 {
+			return nil, "", 0, fmt.Errorf("节点「%s」(第%d级) 策略为固定审批人时必须至少选择一名审批人", n.Name, idx+1)
+		}
+		allUserIDs = append(allUserIDs, n.ApproverIDs...)
+		allUserIDs = append(allUserIDs, n.CCerIDs...)
+	}
+
+	hasOpenID, hasUserID := false, false
+	for _, id := range allUserIDs {
+		if strings.HasPrefix(id, "ou_") {
+			hasOpenID = true
+		} else if id != "" {
+			hasUserID = true
+		}
+	}
+	if hasOpenID && hasUserID {
+		return nil, "", 0, fmt.Errorf("审批人、抄送人或可发起人 ID 不能混用 open_id (ou_...) 与 user_id，请统一使用同一种 ID 格式")
+	}
+	userIDType := "user_id"
+	if hasOpenID {
+		userIDType = "open_id"
 	}
 
 	texts := []map[string]string{
 		{"key": "@i18n@approval_name", "value": approvalName},
 		{"key": "@i18n@approval_desc", "value": desc},
-		{"key": "@i18n@node_approver_1", "value": "主管/经理审批"},
 		{"key": "@i18n@w_factory", "value": "所属厂区"},
 		{"key": "@i18n@opt_xinhe", "value": "新和厂区"},
 		{"key": "@i18n@opt_aotou", "value": "鳌头厂区"},
@@ -448,6 +516,23 @@ func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interf
 		{"key": "@i18n@opt_overtime", "value": "加班"},
 		{"key": "@i18n@opt_shift", "value": "调班"},
 		{"key": "@i18n@w_leave_type", "value": "请假类型"},
+		{"key": "@i18n@w_proxy_details", "value": "代申请明细"},
+		{"key": "@i18n@w_emp_name", "value": "员工姓名"},
+		{"key": "@i18n@w_emp_no", "value": "员工工号"},
+		{"key": "@i18n@w_date_range", "value": "起止时间"},
+		{"key": "@i18n@w_reason", "value": "申请事由"},
+	}
+
+	leaveOptions := []map[string]string{
+		{"key": "personal", "text": "@i18n@opt_personal"},
+		{"key": "sick", "text": "@i18n@opt_sick"},
+		{"key": "annual", "text": "@i18n@opt_annual"},
+		{"key": "comp", "text": "@i18n@opt_comp"},
+		{"key": "bereavement", "text": "@i18n@opt_bereave"},
+		{"key": "injury", "text": "@i18n@opt_injury"},
+		{"key": "maternity", "text": "@i18n@opt_maternity"},
+	}
+	defaultLeaveTexts := []map[string]string{
 		{"key": "@i18n@opt_personal", "value": "事假"},
 		{"key": "@i18n@opt_sick", "value": "病假"},
 		{"key": "@i18n@opt_annual", "value": "年假"},
@@ -455,11 +540,18 @@ func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interf
 		{"key": "@i18n@opt_bereave", "value": "婚丧假"},
 		{"key": "@i18n@opt_injury", "value": "工伤"},
 		{"key": "@i18n@opt_maternity", "value": "产假"},
-		{"key": "@i18n@w_proxy_details", "value": "代申请明细"},
-		{"key": "@i18n@w_emp_name", "value": "员工姓名"},
-		{"key": "@i18n@w_emp_no", "value": "员工工号"},
-		{"key": "@i18n@w_date_range", "value": "起止时间"},
-		{"key": "@i18n@w_reason", "value": "申请事由"},
+	}
+	customLeaves := cleanIDList(req.LeaveTypes)
+	if len(customLeaves) > 0 {
+		leaveOptions = make([]map[string]string, 0, len(customLeaves))
+		for idx, lv := range customLeaves {
+			i18nKey := fmt.Sprintf("@i18n@opt_lv_%d", idx+1)
+			leaveKey := mapLeaveOptionKey(lv, idx+1)
+			leaveOptions = append(leaveOptions, map[string]string{"key": leaveKey, "text": i18nKey})
+			texts = append(texts, map[string]string{"key": i18nKey, "value": lv})
+		}
+	} else {
+		texts = append(texts, defaultLeaveTexts...)
 	}
 
 	detailChildren := []map[string]interface{}{
@@ -528,15 +620,7 @@ func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interf
 			"name":      "@i18n@w_leave_type",
 			"type":      "radioV2",
 			"required":  false,
-			"value": []map[string]string{
-				{"key": "personal", "text": "@i18n@opt_personal"},
-				{"key": "sick", "text": "@i18n@opt_sick"},
-				{"key": "annual", "text": "@i18n@opt_annual"},
-				{"key": "comp", "text": "@i18n@opt_comp"},
-				{"key": "bereavement", "text": "@i18n@opt_bereave"},
-				{"key": "injury", "text": "@i18n@opt_injury"},
-				{"key": "maternity", "text": "@i18n@opt_maternity"},
-			},
+			"value":     leaveOptions,
 		},
 	}
 
@@ -561,54 +645,79 @@ func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interf
 		return nil, "", 0, fmt.Errorf("marshal form_content failed: %w", err)
 	}
 
-	nodeType := strings.ToUpper(strings.TrimSpace(req.ApproverNodeType))
-	if nodeType != "AND" && nodeType != "OR" {
-		if strategy == "Personal" {
-			nodeType = "OR"
-		} else {
-			nodeType = "AND"
+	nodeList := make([]map[string]interface{}, 0, len(effectiveNodes)+2)
+	nodeList = append(nodeList, map[string]interface{}{"id": "START"})
+	for idx, n := range effectiveNodes {
+		nodeID := n.ID
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("node_approver_%d", idx+1)
 		}
-	}
+		i18nKey := fmt.Sprintf("@i18n@node_approver_%d", idx+1)
+		texts = append(texts, map[string]string{"key": i18nKey, "value": n.Name})
 
-	var approvers []map[string]interface{}
-	switch strategy {
-	case "Personal":
-		for _, id := range approverIDs {
+		nodeType := n.NodeType
+		if nodeType != "AND" && nodeType != "OR" && nodeType != "SEQUENTIAL" {
+			if n.ApproverStrategy == "Personal" {
+				nodeType = "OR"
+			} else {
+				nodeType = "AND"
+			}
+		}
+
+		var approvers []map[string]interface{}
+		switch n.ApproverStrategy {
+		case "Personal":
+			for _, id := range n.ApproverIDs {
+				approvers = append(approvers, map[string]interface{}{
+					"type":    "Personal",
+					"user_id": id,
+				})
+			}
+		case "Free":
 			approvers = append(approvers, map[string]interface{}{
-				"type":    "Personal",
-				"user_id": id,
+				"type": "Free",
+			})
+		default:
+			lvl := n.SupervisorLevel
+			if lvl == "" {
+				lvl = "1"
+			}
+			approvers = append(approvers, map[string]interface{}{
+				"type":  "Supervisor",
+				"level": lvl,
 			})
 		}
-	case "Free":
-		approvers = append(approvers, map[string]interface{}{
-			"type": "Free",
-		})
-	default:
-		lvl := strings.TrimSpace(req.SupervisorLevel)
-		if lvl == "" {
-			lvl = "1"
-		}
-		approvers = append(approvers, map[string]interface{}{
-			"type":  "Supervisor",
-			"level": lvl,
-		})
-	}
 
-	approverNode := map[string]interface{}{
-		"id":        "node_approver_1",
-		"name":      "@i18n@node_approver_1",
-		"node_type": nodeType,
-		"approver":  approvers,
+		nodeObj := map[string]interface{}{
+			"id":        nodeID,
+			"name":      i18nKey,
+			"node_type": nodeType,
+			"approver":  approvers,
+		}
+		if len(n.CCerIDs) > 0 {
+			var ccers []map[string]interface{}
+			for _, id := range n.CCerIDs {
+				ccers = append(ccers, map[string]interface{}{
+					"type":    "Personal",
+					"user_id": id,
+				})
+			}
+			nodeObj["ccer"] = ccers
+		}
+		nodeList = append(nodeList, nodeObj)
 	}
-	if len(ccerIDs) > 0 {
-		var ccers []map[string]interface{}
-		for _, id := range ccerIDs {
-			ccers = append(ccers, map[string]interface{}{
-				"type":    "Personal",
-				"user_id": id,
+	nodeList = append(nodeList, map[string]interface{}{"id": "END"})
+
+	viewers := make([]map[string]string, 0, len(viewerUserIDs)+1)
+	if viewerType == "USER" {
+		for _, uid := range viewerUserIDs {
+			viewers = append(viewers, map[string]string{
+				"viewer_type":    "USER",
+				"viewer_user_id": uid,
 			})
 		}
-		approverNode["ccer"] = ccers
+	} else {
+		viewers = append(viewers, map[string]string{"viewer_type": "TENANT"})
 	}
 
 	payload := map[string]interface{}{
@@ -616,17 +725,11 @@ func BuildProxyLeaveApprovalPayload(req OverwriteApprovalReq) (map[string]interf
 		"approval_name": "@i18n@approval_name",
 		"description":   "@i18n@approval_desc",
 		"icon":          1,
-		"viewers": []map[string]string{
-			{"viewer_type": "TENANT"},
-		},
+		"viewers":       viewers,
 		"form": map[string]string{
 			"form_content": string(formBytes),
 		},
-		"node_list": []map[string]interface{}{
-			{"id": "START"},
-			approverNode,
-			{"id": "END"},
-		},
+		"node_list": nodeList,
 		"settings": map[string]int{
 			"revert_interval":       0,
 			"revert_option":         0,
@@ -729,6 +832,9 @@ func (c *Client) OverwriteApprovalDefinition(ctx context.Context, req OverwriteA
 		formMode = "batch"
 	}
 	strategy := strings.TrimSpace(req.ApproverStrategy)
+	if len(req.Nodes) > 0 {
+		strategy = strings.TrimSpace(req.Nodes[0].ApproverStrategy)
+	}
 	switch strings.ToLower(strategy) {
 	case "personal":
 		strategy = "Personal"
@@ -746,6 +852,27 @@ func (c *Client) OverwriteApprovalDefinition(ctx context.Context, req OverwriteA
 		ApproverStrategy: strategy,
 		WidgetCount:      widgetCount,
 	}, nil
+}
+
+func mapLeaveOptionKey(label string, idx int) string {
+	switch strings.TrimSpace(label) {
+	case "事假":
+		return "personal"
+	case "病假":
+		return "sick"
+	case "年假":
+		return "annual"
+	case "调休":
+		return "comp"
+	case "婚丧假", "婚假", "丧假":
+		return "bereavement"
+	case "工伤", "工伤假":
+		return "injury"
+	case "产假", "陪产假":
+		return "maternity"
+	default:
+		return fmt.Sprintf("leave_%d", idx)
+	}
 }
 
 // SubscribeApproval 订阅飞书已有审批定义的事件回调 (POST /open-apis/approval/v4/approvals/{approval_code}/subscribe)

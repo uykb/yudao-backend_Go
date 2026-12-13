@@ -102,4 +102,65 @@ func TestBuildProxyLeaveApprovalPayload_GuardrailsAndModes(t *testing.T) {
 	var simpleWidgets []map[string]interface{}
 	require.NoError(t, json.Unmarshal([]byte(simpleForm["form_content"]), &simpleWidgets))
 	require.Len(t, simpleWidgets, 7)
+
+	// 5. Multi-stage Nodes + CCer + ViewerType USER with open_id
+	multiPayload, uidType3, _, err := BuildProxyLeaveApprovalPayload(OverwriteApprovalReq{
+		ApprovalCode:  "FC604070-4F34-4EC3-AEED-936D3BE3ACE1",
+		ViewerType:    "USER",
+		ViewerUserIDs: []string{"ou_viewer_1"},
+		Nodes: []OverwriteApprovalNode{
+			{
+				Name:             "车间主管初审",
+				ApproverStrategy: "Supervisor",
+				NodeType:         "AND",
+				SupervisorLevel:  "1",
+			},
+			{
+				Name:             "生产经理复核",
+				ApproverStrategy: "Personal",
+				NodeType:         "OR",
+				ApproverIDs:      []string{"ou_mgr_1", "ou_mgr_2"},
+				CCerIDs:          []string{"ou_hr_1"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "open_id", uidType3)
+
+	multiNodes := multiPayload["node_list"].([]map[string]interface{})
+	require.Len(t, multiNodes, 4) // START + 2 stages + END
+	require.Equal(t, "START", multiNodes[0]["id"])
+	require.Equal(t, "END", multiNodes[3]["id"])
+	require.NotEmpty(t, multiNodes[2]["ccer"])
+
+	multiViewers := multiPayload["viewers"].([]map[string]string)
+	require.Len(t, multiViewers, 1)
+	require.Equal(t, "USER", multiViewers[0]["viewer_type"])
+	require.Equal(t, "ou_viewer_1", multiViewers[0]["viewer_user_id"])
+
+	i18nRes3 := multiPayload["i18n_resources"].([]map[string]interface{})
+	texts3 := i18nRes3[0]["texts"].([]map[string]string)
+	keyMap3 := make(map[string]string, len(texts3))
+	for _, kv := range texts3 {
+		require.GreaterOrEqual(t, len(kv["key"]), 9)
+		keyMap3[kv["key"]] = kv["value"]
+	}
+	require.Equal(t, "车间主管初审", keyMap3["@i18n@node_approver_1"])
+	require.Equal(t, "生产经理复核", keyMap3["@i18n@node_approver_2"])
+
+	// 6. Reject mixing open_id (ou_...) and user_id
+	_, _, _, err = BuildProxyLeaveApprovalPayload(OverwriteApprovalReq{
+		ApprovalCode:  "FC604070-4F34-4EC3-AEED-936D3BE3ACE1",
+		ViewerType:    "USER",
+		ViewerUserIDs: []string{"ou_viewer_1"},
+		Nodes: []OverwriteApprovalNode{
+			{
+				Name:             "混合ID节点",
+				ApproverStrategy: "Personal",
+				ApproverIDs:      []string{"raw_user_id_123"},
+			},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "不能混用")
 }

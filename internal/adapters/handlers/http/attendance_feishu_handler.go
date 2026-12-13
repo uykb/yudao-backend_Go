@@ -1604,8 +1604,23 @@ func (h *AttendanceUIHandler) OverwriteFeishuApprovalDefinition(c *gin.Context) 
 	}
 
 	var widgets []feishu.ApprovalWidget
+	var nodes []feishu.ApprovalNodeSummary
 	if detail, dErr := client.GetApprovalDetail(c.Request.Context(), targetCode); dErr == nil && detail != nil {
 		widgets = detail.Widgets
+		nodes = detail.Nodes
+	}
+
+	// 将本次发布的交互式流程配置持久化至 sys_kv_cache，便于 Web 端下次打开回显
+	if cfgBytes, mErr := json.Marshal(req); mErr == nil {
+		kvKey := fmt.Sprintf("feishu_approval_flow:%d:%s", tenantID, targetCode)
+		_, _ = h.store.ExecWrite(c.Request.Context(), `
+			INSERT INTO sys_kv_cache (k, v, expire_at, updated_at)
+			VALUES (?, ?, 0, datetime('now', '+8 hours'))
+			ON CONFLICT (k) DO UPDATE SET
+				v = excluded.v,
+				expire_at = 0,
+				updated_at = datetime('now', '+8 hours')`,
+			kvKey, string(cfgBytes))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -1621,9 +1636,204 @@ func (h *AttendanceUIHandler) OverwriteFeishuApprovalDefinition(c *gin.Context) 
 			"subscribed":       subscribed,
 			"subscribeMsg":     subscribeMsg,
 			"boundFactories":   boundFactories,
+			"nodes":            nodes,
 			"widgets":          widgets,
 		},
 	})
+}
+
+// GetFeishuOrgOptions GET /admin-api/attendance/feishu/org-options
+// 返回已同步的飞书部门（含负责人）、已同步 feishu_open_id 的人员、以及车间在职员工厂区概况。
+func (h *AttendanceUIHandler) GetFeishuOrgOptions(c *gin.Context) {
+	tenantID := getTenantID(c)
+	ctx := c.Request.Context()
+
+	type deptItem struct {
+		ID           int64  `json:"id"`
+		Name         string `json:"name"`
+		ParentID     int64  `json:"parentId"`
+		LeaderUserID int64  `json:"leaderUserId"`
+		LeaderName   string `json:"leaderName"`
+		LeaderOpenID string `json:"leaderOpenId"`
+	}
+	depts := make([]deptItem, 0)
+	if rows, err := h.store.ReadDB.QueryContext(ctx, `
+		SELECT d.id, d.name, d.parent_id, d.leader_user_id,
+		       COALESCE(u.nickname, ''), COALESCE(u.feishu_open_id, '')
+		FROM system_dept d
+		LEFT JOIN system_users u ON u.id = d.leader_user_id AND u.deleted = 0
+		WHERE d.tenant_id = ? AND d.deleted = 0 AND d.status = 0
+		ORDER BY d.sort ASC, d.id ASC`, tenantID); err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var it deptItem
+			if rows.Scan(&it.ID, &it.Name, &it.ParentID, &it.LeaderUserID, &it.LeaderName, &it.LeaderOpenID) == nil {
+				depts = append(depts, it)
+			}
+		}
+	}
+
+	type userItem struct {
+		ID           int64  `json:"id"`
+		Nickname     string `json:"nickname"`
+		Username     string `json:"username"`
+		DeptID       int64  `json:"deptId"`
+		DeptName     string `json:"deptName"`
+		FeishuOpenID string `json:"feishuOpenId"`
+		Mobile       string `json:"mobile"`
+	}
+	users := make([]userItem, 0)
+	if rows, err := h.store.ReadDB.QueryContext(ctx, `
+		SELECT u.id, COALESCE(u.nickname,''), COALESCE(u.username,''), u.dept_id,
+		       COALESCE(d.name, '未分配部门'), COALESCE(u.feishu_open_id,''), COALESCE(u.mobile,'')
+		FROM system_users u
+		LEFT JOIN system_dept d ON d.id = u.dept_id AND d.deleted = 0
+		WHERE u.tenant_id = ? AND u.deleted = 0 AND u.status = 0 AND COALESCE(u.feishu_open_id,'') != ''
+		ORDER BY d.sort ASC, u.dept_id ASC, u.id ASC`, tenantID); err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var it userItem
+			if rows.Scan(&it.ID, &it.Nickname, &it.Username, &it.DeptID, &it.DeptName, &it.FeishuOpenID, &it.Mobile) == nil {
+				users = append(users, it)
+			}
+		}
+	}
+
+	type factoryItem struct {
+		FactoryName   string   `json:"factoryName"`
+		EmployeeCount int      `json:"employeeCount"`
+		Workshops     []string `json:"workshops"`
+	}
+	factoryOrder := []string{"新和厂区", "鳌头厂区"}
+	facCount := make(map[string]int)
+	facWorkshops := make(map[string][]string)
+	facSeenWs := make(map[string]map[string]bool)
+	if rows, err := h.store.ReadDB.QueryContext(ctx, `
+		SELECT COALESCE(NULLIF(factory_name,''), '新和厂区') AS fn,
+		       COALESCE(dept_name, ''), COUNT(*)
+		FROM attendance_employee
+		WHERE tenant_id = ? AND deleted = 0 AND status = 0
+		GROUP BY fn, COALESCE(dept_name, '')
+		ORDER BY fn, COUNT(*) DESC`, tenantID); err == nil && rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var fn, ws string
+			var cnt int
+			if rows.Scan(&fn, &ws, &cnt) == nil {
+				normFn := normalizeMonthCloseFactory(fn)
+				if normFn == "" {
+					normFn = fn
+				}
+				facCount[normFn] += cnt
+				ws = strings.TrimSpace(ws)
+				if ws != "" {
+					if facSeenWs[normFn] == nil {
+						facSeenWs[normFn] = make(map[string]bool)
+					}
+					if !facSeenWs[normFn][ws] {
+						facSeenWs[normFn][ws] = true
+						facWorkshops[normFn] = append(facWorkshops[normFn], ws)
+					}
+				}
+			}
+		}
+	}
+	factories := make([]factoryItem, 0, len(factoryOrder))
+	for _, fn := range factoryOrder {
+		ws := facWorkshops[fn]
+		if ws == nil {
+			ws = []string{}
+		}
+		factories = append(factories, factoryItem{
+			FactoryName:   fn,
+			EmployeeCount: facCount[fn],
+			Workshops:     ws,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"msg":  "success",
+		"data": gin.H{
+			"depts":     depts,
+			"users":     users,
+			"factories": factories,
+		},
+	})
+}
+
+// GetFeishuApprovalFlowConfig GET /admin-api/attendance/feishu/approval-flow-config?approvalCode=...
+func (h *AttendanceUIHandler) GetFeishuApprovalFlowConfig(c *gin.Context) {
+	tenantID := getTenantID(c)
+	code := strings.TrimSpace(c.Query("approvalCode"))
+	if code == "" {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空", "data": nil})
+		return
+	}
+
+	var rawCfg string
+	kvKey := fmt.Sprintf("feishu_approval_flow:%d:%s", tenantID, code)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT v FROM sys_kv_cache WHERE k = ? LIMIT 1`, kvKey).Scan(&rawCfg)
+
+	var flowConfig interface{}
+	if strings.TrimSpace(rawCfg) != "" {
+		var parsed map[string]interface{}
+		if json.Unmarshal([]byte(rawCfg), &parsed) == nil {
+			flowConfig = parsed
+		}
+	}
+
+	var liveDetail *feishu.ApprovalDefinitionDetail
+	if appID, appSecret, err := h.loadFeishuAppCredentials(c.Request.Context(), tenantID); err == nil {
+		if d, dErr := feishu.NewClient(appID, appSecret).GetApprovalDetail(c.Request.Context(), code); dErr == nil {
+			liveDetail = d
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code": 0,
+		"msg":  "success",
+		"data": gin.H{
+			"approvalCode": code,
+			"flowConfig":   flowConfig,
+			"liveDetail":   liveDetail,
+		},
+	})
+}
+
+// SaveFeishuApprovalFlowConfig PUT /admin-api/attendance/feishu/approval-flow-config
+func (h *AttendanceUIHandler) SaveFeishuApprovalFlowConfig(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var rawBody map[string]interface{}
+	if err := c.ShouldBindJSON(&rawBody); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	code, _ := rawBody["approvalCode"].(string)
+	code = strings.TrimSpace(code)
+	if code == "" {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "approvalCode 不能为空", "data": false})
+		return
+	}
+	bytesCfg, err := json.Marshal(rawBody)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	kvKey := fmt.Sprintf("feishu_approval_flow:%d:%s", tenantID, code)
+	if _, err := h.store.ExecWrite(c.Request.Context(), `
+		INSERT INTO sys_kv_cache (k, v, expire_at, updated_at)
+		VALUES (?, ?, 0, datetime('now', '+8 hours'))
+		ON CONFLICT (k) DO UPDATE SET
+			v = excluded.v,
+			expire_at = 0,
+			updated_at = datetime('now', '+8 hours')`,
+		kvKey, string(bytesCfg)); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "流程草稿已保存", "data": true})
 }
 
 // SubscribeFeishuApproval POST /admin-api/attendance/feishu/subscribe-approval

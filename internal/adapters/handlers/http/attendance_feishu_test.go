@@ -306,3 +306,89 @@ func TestParseFeishuProxyForms_ASCIIOptionKeysAndCustomID(t *testing.T) {
 	require.Equal(t, 11.0, items[0].Hours)
 	require.Equal(t, "代请病假休息", items[0].Reason)
 }
+
+func TestBPMDetailAndWithdrawEndpoints(t *testing.T) {
+	store, _, router, _, _, _ := setupHTTPTestEnv(t)
+	NewBPMHandler(store).RegisterRoutes(router)
+	ctx := context.Background()
+
+	_, err := store.ExecWrite(ctx, `
+		INSERT INTO system_users (id, username, password, nickname, dept_id, status, tenant_id, deleted)
+		VALUES (1, 'admin', 'x', '涂贞强', 204, 0, 1, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO bpm_process_instance (id, tenant_id, name, process_definition_id, category, status, result, start_user_id, start_user_name, business_key, deleted)
+		VALUES (9, 1, '测试审批流', 'proxy_leave', 'attendance', 1, 1, 1, '涂贞强', 'YW-TEST-9', 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO bpm_task (id, tenant_id, process_instance_id, process_instance_name, name, assignee_user_id, assignee_user_name, status, deleted)
+		VALUES (99, 1, 9, '测试审批流', '车间主管审批', 1, '涂贞强', 0, 0)`)
+	require.NoError(t, err)
+
+	for _, urlPath := range []string{
+		"/admin-api/bpm/process-instance/get-approval-detail?processInstanceId=9",
+		"/admin-api/bpm/process-instance/get-bpmn-model-view?id=9",
+		"/admin-api/bpm/task/list-by-process-instance-id?processInstanceId=9",
+		"/admin-api/bpm/process-instance/get-print-data?processInstanceId=9",
+	} {
+		req := httptest.NewRequest(http.MethodGet, urlPath, nil)
+		req.Header.Set("tenant-id", "1")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, urlPath)
+		require.Contains(t, w.Body.String(), `"code":0`, urlPath)
+	}
+
+	withdrawReq := httptest.NewRequest(http.MethodPut, "/admin-api/bpm/task/withdraw?taskId=99", nil)
+	withdrawReq.Header.Set("tenant-id", "1")
+	ww := httptest.NewRecorder()
+	router.ServeHTTP(ww, withdrawReq)
+	require.Equal(t, http.StatusOK, ww.Code)
+	require.Contains(t, ww.Body.String(), `"code":0`)
+
+	var procStatus int
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `SELECT status FROM bpm_process_instance WHERE id=9`).Scan(&procStatus))
+	require.Equal(t, 4, procStatus)
+}
+
+func TestFeishuOrgOptionsAndFlowConfigSQLite(t *testing.T) {
+	store, _, router, _, _, _ := setupHTTPTestEnv(t)
+	ctx := context.Background()
+
+	_, err := store.ExecWrite(ctx, `
+		INSERT INTO system_dept (id, name, parent_id, sort, leader_user_id, status, tenant_id, deleted)
+		VALUES (204, '新和生产部', 100, 1, 1031, 0, 1, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO system_users (id, username, password, nickname, dept_id, status, feishu_open_id, tenant_id, deleted)
+		VALUES (1031, 'mgr1', 'x', '王车间', 204, 0, 'ou_workshop_mgr_1', 1, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO attendance_employee (tenant_id, employee_no, name, factory_name, dept_id, dept_name, status, deleted)
+		VALUES (1, 'x10088', '李一线', '新和厂区', 204, '注塑车间', 0, 0)`)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin-api/attendance/feishu/org-options", nil)
+	req.Header.Set("tenant-id", "1")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"ou_workshop_mgr_1"`)
+	require.Contains(t, w.Body.String(), `"注塑车间"`)
+
+	cfgBody := []byte(`{"approvalCode":"FC604070-4F34-4EC3-AEED-936D3BE3ACE1","approvalName":"测试模板","nodes":[{"name":"车间主管","approverStrategy":"Personal","nodeType":"OR","approverIds":["ou_workshop_mgr_1"]}]}`)
+	saveReq := httptest.NewRequest(http.MethodPut, "/admin-api/attendance/feishu/approval-flow-config", bytes.NewReader(cfgBody))
+	saveReq.Header.Set("tenant-id", "1")
+	saveReq.Header.Set("Content-Type", "application/json")
+	sw := httptest.NewRecorder()
+	router.ServeHTTP(sw, saveReq)
+	require.Equal(t, http.StatusOK, sw.Code)
+	require.Contains(t, sw.Body.String(), `"code":0`)
+
+	getReq := httptest.NewRequest(http.MethodGet, "/admin-api/attendance/feishu/approval-flow-config?approvalCode=FC604070-4F34-4EC3-AEED-936D3BE3ACE1", nil)
+	getReq.Header.Set("tenant-id", "1")
+	gw := httptest.NewRecorder()
+	router.ServeHTTP(gw, getReq)
+	require.Equal(t, http.StatusOK, gw.Code)
+	require.Contains(t, gw.Body.String(), `"车间主管"`)
+}
