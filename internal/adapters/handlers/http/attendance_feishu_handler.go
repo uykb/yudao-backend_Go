@@ -37,19 +37,20 @@ func (h *AttendanceUIHandler) ensureAttendanceFeishuSchema() {
 	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "feishu_instance_code", "TEXT NOT NULL DEFAULT ''")
 	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "reason", "TEXT NOT NULL DEFAULT ''")
 
-	// 确保工作流程 -> 流程管理 下存在可见的「飞书审批流配置」独立菜单 (id=13050)，并赋权给拥有流程管理(149)权限的角色
+	// 确保审批与协同下存在可见的「飞书审批流配置」菜单 (id=13050)，并赋权给拥有 148/149 权限的角色
 	_, _ = h.store.ExecWrite(ctx, `
 		INSERT INTO system_menu (
 			id, name, permission, type, sort, parent_id, path, icon,
 			component, component_name, status, visible, keep_alive, always_show, deleted
 		)
 		SELECT
-			13050, '飞书审批流配置', 'attendance:feishu:config', 2, 1, 149, 'feishu-approval-flow', 'ep:connection',
+			13050, '飞书审批流配置', 'attendance:feishu:config', 2, 5, 148, 'manager/feishu-approval-flow', 'ep:connection',
 			'attendance/config/feishuFlow', 'FeishuApprovalFlowConfig', 0, 1, 1, 1, 0
-		WHERE EXISTS (SELECT 1 FROM system_menu WHERE id = 149 AND deleted = 0)
+		WHERE EXISTS (SELECT 1 FROM system_menu WHERE id = 148 AND deleted = 0)
 		ON CONFLICT (id) DO UPDATE SET
 			name = excluded.name,
 			permission = excluded.permission,
+			sort = excluded.sort,
 			parent_id = excluded.parent_id,
 			path = excluded.path,
 			icon = excluded.icon,
@@ -61,9 +62,9 @@ func (h *AttendanceUIHandler) ensureAttendanceFeishuSchema() {
 
 	_, _ = h.store.ExecWrite(ctx, `
 		INSERT INTO system_role_menu (role_id, menu_id, tenant_id, deleted)
-		SELECT rm.role_id, 13050, rm.tenant_id, 0
+		SELECT DISTINCT rm.role_id, 13050, rm.tenant_id, 0
 		FROM system_role_menu rm
-		WHERE rm.menu_id = 149 AND rm.deleted = 0
+		WHERE rm.menu_id IN (148, 149) AND rm.deleted = 0
 		  AND NOT EXISTS (
 			SELECT 1 FROM system_role_menu x
 			WHERE x.role_id = rm.role_id AND x.menu_id = 13050 AND x.deleted = 0
