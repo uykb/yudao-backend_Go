@@ -475,3 +475,102 @@ func (h *AttendanceUIHandler) RecalibrateDeviceRecords(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": affected})
 }
+
+// DiscoverHikRootDepart POST /admin-api/attendance/hikvision-config/discover-root-depart
+func (h *AttendanceUIHandler) DiscoverHikRootDepart(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": nil})
+		return
+	}
+	var req struct {
+		FactoryCode string `json:"factoryCode"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	fCode := strings.TrimSpace(req.FactoryCode)
+	if fCode == "" {
+		fCode = strings.TrimSpace(c.Query("factoryCode"))
+	}
+	dept, err := h.hikService.DiscoverRootDepart(c.Request.Context(), getTenantID(c), fCode)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": dept})
+}
+
+// ListHikDeptMappings GET /admin-api/attendance/hikvision-config/dept-mappings
+func (h *AttendanceUIHandler) ListHikDeptMappings(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": []gin.H{}})
+		return
+	}
+	list, err := h.hikService.ListDeptMappings(c.Request.Context(), getTenantID(c), c.Query("factoryCode"))
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": list})
+}
+
+// SaveHikDeptMapping PUT /admin-api/attendance/hikvision-config/dept-mappings/save
+func (h *AttendanceUIHandler) SaveHikDeptMapping(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": false})
+		return
+	}
+	var req hikvision.HikDeptMappingDTO
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	if err := h.hikService.SaveDeptMapping(c.Request.Context(), getTenantID(c), req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+}
+
+// CreateHikSubDept POST /admin-api/attendance/hikvision-config/dept-mappings/create-hik
+func (h *AttendanceUIHandler) CreateHikSubDept(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": nil})
+		return
+	}
+	var req struct {
+		FactoryCode    string `json:"factoryCode"`
+		LocalDeptName  string `json:"localDeptName"`
+		ParentDepartNo string `json:"parentDepartNo"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
+		return
+	}
+	mapping, err := h.hikService.CreateHikDepartment(c.Request.Context(), getTenantID(c), req.FactoryCode, req.LocalDeptName, req.ParentDepartNo)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": mapping})
+}
+
+// PullHikPersons POST /admin-api/attendance/hikvision-config/pull-persons
+func (h *AttendanceUIHandler) PullHikPersons(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": nil})
+		return
+	}
+	var req struct {
+		FactoryCode string `json:"factoryCode"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	fCode := strings.TrimSpace(req.FactoryCode)
+	if fCode == "" {
+		fCode = strings.TrimSpace(c.Query("factoryCode"))
+	}
+	res, err := h.hikService.PullPersonsFromHikvision(c.Request.Context(), getTenantID(c), fCode)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": res})
+}

@@ -85,6 +85,7 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			emp.DELETE("/delete", h.DeleteEmployee)
 			emp.POST("/sync-hikvision", h.SyncEmployeeToHikvision)
 			emp.POST("/batch-sync-hikvision", h.BatchSyncEmployeeToHikvision)
+			emp.POST("/revoke-hikvision", h.RevokeEmployeeHikvision)
 			emp.POST("/sync-hrm", h.SyncAllToHRM)
 		}
 
@@ -109,6 +110,11 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			hik.PUT("/save", h.SaveHikvisionConfig)
 			hik.POST("/test-connection", h.TestHikvisionConnection)
 			hik.POST("/sync-raw-records", h.SyncHikvisionRawRecords)
+			hik.POST("/discover-root-depart", h.DiscoverHikRootDepart)
+			hik.GET("/dept-mappings", h.ListHikDeptMappings)
+			hik.PUT("/dept-mappings/save", h.SaveHikDeptMapping)
+			hik.POST("/dept-mappings/create-hik", h.CreateHikSubDept)
+			hik.POST("/pull-persons", h.PullHikPersons)
 		}
 
 		att.GET("/device/hik-push", h.HikPushVerify)

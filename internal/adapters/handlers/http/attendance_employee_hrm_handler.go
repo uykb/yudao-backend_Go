@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -74,6 +75,7 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	query := fmt.Sprintf(`
 		SELECT id, employee_no, name, factory_name, COALESCE(dept_id,0), COALESCE(dept_name,''),
 		       COALESCE(card_number,''), COALESCE(face_id,''), COALESCE(face_url,''), COALESCE(hik_person_no,''),
+		       COALESCE(hik_depart_no,''), COALESCE(hik_face_synced,0), COALESCE(hik_card_synced,0),
 		       COALESCE(sync_status,0), COALESCE(sync_error,''), COALESCE(gender,1), COALESCE(mobile,''),
 		       COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
 		FROM attendance_employee %s
@@ -91,29 +93,32 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	var list []gin.H
 	for rows.Next() {
 		var id, deptID int64
-		var eNo, empName, fName, dName, cardNo, faceID, faceURL, personNo, syncErr, mobile, idCard, remark string
-		var syncStatus, gender, status int
+		var eNo, empName, fName, dName, cardNo, faceID, faceURL, personNo, hikDeptNo, syncErr, mobile, idCard, remark string
+		var faceSynced, cardSynced, syncStatus, gender, status int
 		var entry db.NullLocalTime
 		if err := rows.Scan(&id, &eNo, &empName, &fName, &deptID, &dName, &cardNo, &faceID, &faceURL,
-			&personNo, &syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark); err == nil {
+			&personNo, &hikDeptNo, &faceSynced, &cardSynced, &syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark); err == nil {
 			item := gin.H{
-				"id":          id,
-				"employeeNo":  eNo,
-				"name":        empName,
-				"factoryName": fName,
-				"deptId":      deptID,
-				"deptName":    dName,
-				"cardNumber":  cardNo,
-				"faceId":      faceID,
-				"faceUrl":     faceURL,
-				"hikPersonNo": personNo,
-				"syncStatus":  syncStatus,
-				"syncError":   syncErr,
-				"gender":      gender,
-				"mobile":      mobile,
-				"idCard":      idCard,
-				"status":      status,
-				"remark":      remark,
+				"id":            id,
+				"employeeNo":    eNo,
+				"name":          empName,
+				"factoryName":   fName,
+				"deptId":        deptID,
+				"deptName":      dName,
+				"cardNumber":    cardNo,
+				"faceId":        faceID,
+				"faceUrl":       faceURL,
+				"hikPersonNo":   personNo,
+				"hikDepartNo":   hikDeptNo,
+				"hikFaceSynced": faceSynced != 0,
+				"hikCardSynced": cardSynced != 0,
+				"syncStatus":    syncStatus,
+				"syncError":     syncErr,
+				"gender":        gender,
+				"mobile":        mobile,
+				"idCard":        idCard,
+				"status":        status,
+				"remark":        remark,
 			}
 			if entry.Valid {
 				item["entryDate"] = entry.Time.Format("2006-01-02")
@@ -156,17 +161,18 @@ func (h *AttendanceUIHandler) ListActiveEmployees(c *gin.Context) {
 func (h *AttendanceUIHandler) GetEmployee(c *gin.Context) {
 	tenantID := getTenantID(c)
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
-	var eNo, name, fName, dName, card, faceID, faceURL, personNo, syncErr, mobile, idCard, remark string
-	var syncStatus, gender, status int
+	var eNo, name, fName, dName, card, faceID, faceURL, personNo, hikDeptNo, syncErr, mobile, idCard, remark string
+	var faceSynced, cardSynced, syncStatus, gender, status int
 	var entry db.NullLocalTime
 	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT employee_no, name, factory_name, COALESCE(dept_name,''), COALESCE(card_number,''),
 		       COALESCE(face_id,''), COALESCE(face_url,''), COALESCE(hik_person_no,''),
+		       COALESCE(hik_depart_no,''), COALESCE(hik_face_synced,0), COALESCE(hik_card_synced,0),
 		       COALESCE(sync_status,0), COALESCE(sync_error,''), COALESCE(gender,1),
 		       COALESCE(mobile,''), COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
 		FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(
 		&eNo, &name, &fName, &dName, &card, &faceID, &faceURL, &personNo,
-		&syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark)
+		&hikDeptNo, &faceSynced, &cardSynced, &syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": nil})
 		return
@@ -174,6 +180,7 @@ func (h *AttendanceUIHandler) GetEmployee(c *gin.Context) {
 	item := gin.H{
 		"id": id, "employeeNo": eNo, "name": name, "factoryName": fName, "deptName": dName,
 		"cardNumber": card, "faceId": faceID, "faceUrl": faceURL, "hikPersonNo": personNo,
+		"hikDepartNo": hikDeptNo, "hikFaceSynced": faceSynced != 0, "hikCardSynced": cardSynced != 0,
 		"syncStatus": syncStatus, "syncError": syncErr, "gender": gender,
 		"mobile": mobile, "idCard": idCard, "status": status, "remark": remark,
 	}
@@ -247,6 +254,13 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 	}
 
 	_, _ = h.syncSingleEmployeeToHrm(c.Request.Context(), tenantID, newID)
+	if h.hikService != nil && h.hikService.ShouldAutoSyncEmployee(c.Request.Context(), tenantID, req.FactoryName) {
+		go func(tid, eid int64) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = h.hikService.SyncEmployeeToHikvision(bgCtx, tid, eid)
+		}(tenantID, newID)
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": newID})
 }
 
@@ -301,6 +315,13 @@ func (h *AttendanceUIHandler) UpdateEmployee(c *gin.Context) {
 	}
 
 	_, _ = h.syncSingleEmployeeToHrm(c.Request.Context(), tenantID, req.ID)
+	if h.hikService != nil && h.hikService.ShouldAutoSyncEmployee(c.Request.Context(), tenantID, req.FactoryName) {
+		go func(tid, eid int64) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = h.hikService.SyncEmployeeToHikvision(bgCtx, tid, eid)
+		}(tenantID, req.ID)
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
@@ -311,13 +332,43 @@ func (h *AttendanceUIHandler) DeleteEmployee(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "缺少 id", "data": false})
 		return
 	}
+	var fName, personNo string
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT COALESCE(factory_name,''), COALESCE(hik_person_no,'')
+		FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(&fName, &personNo)
 	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_employee SET deleted = 1, update_time = datetime('now', '+8 hours') WHERE id = ? AND tenant_id = ?`, id, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
 	}
+	if h.hikService != nil && strings.TrimSpace(personNo) != "" && h.hikService.ShouldAutoSyncEmployee(c.Request.Context(), tenantID, fName) {
+		go func(tid, eid int64) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = h.hikService.RevokeEmployeeCredentials(bgCtx, tid, eid)
+		}(tenantID, id)
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+}
+
+func (h *AttendanceUIHandler) RevokeEmployeeHikvision(c *gin.Context) {
+	if h.hikService == nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "Hikvision service unavailable", "data": false})
+		return
+	}
+	tenantID := getTenantID(c)
+	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "缺少 id", "data": false})
+		return
+	}
+	ok, err := h.hikService.RevokeEmployeeCredentials(c.Request.Context(), tenantID, id)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": ok})
 }
 
 func (h *AttendanceUIHandler) SyncEmployeeToHikvision(c *gin.Context) {

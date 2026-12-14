@@ -43,6 +43,12 @@ type ConfigDTO struct {
 	Enabled           bool   `json:"enabled"`
 	Remark            string `json:"remark"`
 	WebhookURL        string `json:"webhookUrl"`
+	AuthUsername      string `json:"authUsername"`
+	AuthPassword      string `json:"authPassword"`
+	AuthRedirectURL   string `json:"authRedirectUrl"`
+	RootDepartNo      string `json:"rootDepartNo"`
+	RootDepartName    string `json:"rootDepartName"`
+	HasUserAuth       bool   `json:"hasUserAuth"`
 }
 
 // Service handles Hikvision Open Platform auth, webhook ingestion, cloud pull & device/employee sync.
@@ -157,6 +163,9 @@ func (s *Service) GetConfig(ctx context.Context, tenantID int64, factoryCode str
 	cfg.VerificationToken = maskSecret(decVT)
 	decEK := DecryptSecretHex(cfg.EncryptKey)
 	cfg.EncryptKey = maskSecret(decEK)
+	decAuthPwd := DecryptSecretHex(cfg.AuthPassword)
+	cfg.HasUserAuth = strings.TrimSpace(cfg.AuthUsername) != "" && strings.TrimSpace(decAuthPwd) != "" && strings.TrimSpace(cfg.AuthRedirectURL) != ""
+	cfg.AuthPassword = maskSecret(decAuthPwd)
 	cfg.WebhookURL = defaultWebhookURL
 	return cfg, nil
 }
@@ -166,7 +175,9 @@ func (s *Service) GetConfigList(ctx context.Context, tenantID int64) ([]ConfigDT
 	rows, err := s.store.ReadDB.QueryContext(ctx, `
 		SELECT id, factory_code, factory_name, COALESCE(app_key,''), COALESCE(app_secret,''),
 		       COALESCE(verification_token,''), COALESCE(encrypt_key,''), COALESCE(team_no,''),
-		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,'')
+		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,''),
+		       COALESCE(auth_username,''), COALESCE(auth_password,''), COALESCE(auth_redirect_url,''),
+		       COALESCE(root_depart_no,''), COALESCE(root_depart_name,'')
 		FROM attendance_hikvision_config
 		WHERE tenant_id = ? AND deleted = 0
 		ORDER BY id ASC`, tenantID)
@@ -180,12 +191,16 @@ func (s *Service) GetConfigList(ctx context.Context, tenantID int64) ([]ConfigDT
 		var c ConfigDTO
 		var autoSyncInt, enabledInt int
 		if err := rows.Scan(&c.ID, &c.FactoryCode, &c.FactoryName, &c.AppKey, &c.AppSecret,
-			&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark); err == nil {
+			&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark,
+			&c.AuthUsername, &c.AuthPassword, &c.AuthRedirectURL, &c.RootDepartNo, &c.RootDepartName); err == nil {
 			c.AutoSyncEmployee = autoSyncInt != 0
 			c.Enabled = enabledInt != 0
 			c.AppSecret = maskSecret(DecryptSecretHex(c.AppSecret))
 			c.VerificationToken = maskSecret(DecryptSecretHex(c.VerificationToken))
 			c.EncryptKey = maskSecret(DecryptSecretHex(c.EncryptKey))
+			decAuthPwd := DecryptSecretHex(c.AuthPassword)
+			c.HasUserAuth = strings.TrimSpace(c.AuthUsername) != "" && strings.TrimSpace(decAuthPwd) != "" && strings.TrimSpace(c.AuthRedirectURL) != ""
+			c.AuthPassword = maskSecret(decAuthPwd)
 			c.WebhookURL = defaultWebhookURL
 			list = append(list, c)
 		}
@@ -203,12 +218,15 @@ func (s *Service) getRawConfigByFactory(ctx context.Context, tenantID int64, fac
 	err := s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT id, factory_code, factory_name, COALESCE(app_key,''), COALESCE(app_secret,''),
 		       COALESCE(verification_token,''), COALESCE(encrypt_key,''), COALESCE(team_no,''),
-		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,'')
+		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,''),
+		       COALESCE(auth_username,''), COALESCE(auth_password,''), COALESCE(auth_redirect_url,''),
+		       COALESCE(root_depart_no,''), COALESCE(root_depart_name,'')
 		FROM attendance_hikvision_config
 		WHERE tenant_id = ? AND factory_code = ? AND deleted = 0
 		ORDER BY id DESC LIMIT 1`, tenantID, fCode).Scan(
 		&c.ID, &c.FactoryCode, &c.FactoryName, &c.AppKey, &c.AppSecret,
 		&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark,
+		&c.AuthUsername, &c.AuthPassword, &c.AuthRedirectURL, &c.RootDepartNo, &c.RootDepartName,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -229,6 +247,8 @@ func (s *Service) getDecryptedConfig(ctx context.Context, tenantID int64, factor
 	c.AppSecret = DecryptSecretHex(c.AppSecret)
 	c.VerificationToken = DecryptSecretHex(c.VerificationToken)
 	c.EncryptKey = DecryptSecretHex(c.EncryptKey)
+	c.AuthPassword = DecryptSecretHex(c.AuthPassword)
+	c.HasUserAuth = strings.TrimSpace(c.AuthUsername) != "" && strings.TrimSpace(c.AuthPassword) != "" && strings.TrimSpace(c.AuthRedirectURL) != ""
 	if strings.TrimSpace(c.APIBaseURL) == "" {
 		c.APIBaseURL = defaultAPIBaseURL
 	}
@@ -244,12 +264,15 @@ func (s *Service) getDecryptedConfigByAppKey(ctx context.Context, tenantID int64
 	err := s.store.ReadDB.QueryRowContext(ctx, `
 		SELECT id, factory_code, factory_name, COALESCE(app_key,''), COALESCE(app_secret,''),
 		       COALESCE(verification_token,''), COALESCE(encrypt_key,''), COALESCE(team_no,''),
-		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,'')
+		       COALESCE(api_base_url,''), auto_sync_employee, enabled, COALESCE(remark,''),
+		       COALESCE(auth_username,''), COALESCE(auth_password,''), COALESCE(auth_redirect_url,''),
+		       COALESCE(root_depart_no,''), COALESCE(root_depart_name,'')
 		FROM attendance_hikvision_config
 		WHERE tenant_id = ? AND app_key = ? AND deleted = 0
 		ORDER BY id DESC LIMIT 1`, tenantID, strings.TrimSpace(appKey)).Scan(
 		&c.ID, &c.FactoryCode, &c.FactoryName, &c.AppKey, &c.AppSecret,
 		&c.VerificationToken, &c.EncryptKey, &c.TeamNo, &c.APIBaseURL, &autoSyncInt, &enabledInt, &c.Remark,
+		&c.AuthUsername, &c.AuthPassword, &c.AuthRedirectURL, &c.RootDepartNo, &c.RootDepartName,
 	)
 	if err == sql.ErrNoRows {
 		return s.getDecryptedConfig(ctx, tenantID, "XINHE")
@@ -265,6 +288,8 @@ func (s *Service) getDecryptedConfigByAppKey(ctx context.Context, tenantID int64
 	c.AppSecret = DecryptSecretHex(c.AppSecret)
 	c.VerificationToken = DecryptSecretHex(c.VerificationToken)
 	c.EncryptKey = DecryptSecretHex(c.EncryptKey)
+	c.AuthPassword = DecryptSecretHex(c.AuthPassword)
+	c.HasUserAuth = strings.TrimSpace(c.AuthUsername) != "" && strings.TrimSpace(c.AuthPassword) != "" && strings.TrimSpace(c.AuthRedirectURL) != ""
 	if strings.TrimSpace(c.APIBaseURL) == "" {
 		c.APIBaseURL = defaultAPIBaseURL
 	}
@@ -299,11 +324,15 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID int64, req ConfigDTO)
 		return EncryptSecretHex(trimmed)
 	}
 
-	prevSecret, prevVT, prevEK := "", "", ""
+	prevSecret, prevVT, prevEK, prevAuthPwd := "", "", "", ""
+	prevRootNo, prevRootName := "", ""
 	if existing != nil {
 		prevSecret = existing.AppSecret
 		prevVT = existing.VerificationToken
 		prevEK = existing.EncryptKey
+		prevAuthPwd = existing.AuthPassword
+		prevRootNo = existing.RootDepartNo
+		prevRootName = existing.RootDepartName
 	}
 	encSecret, err := resolveEncField(req.AppSecret, prevSecret)
 	if err != nil {
@@ -317,6 +346,18 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID int64, req ConfigDTO)
 	if err != nil {
 		return err
 	}
+	encAuthPwd, err := resolveEncField(req.AuthPassword, prevAuthPwd)
+	if err != nil {
+		return err
+	}
+	rootNo := strings.TrimSpace(req.RootDepartNo)
+	if rootNo == "" {
+		rootNo = prevRootNo
+	}
+	rootName := strings.TrimSpace(req.RootDepartName)
+	if rootName == "" {
+		rootName = prevRootName
+	}
 
 	autoSyncInt, enabledInt := 0, 0
 	if req.AutoSyncEmployee {
@@ -329,33 +370,46 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID int64, req ConfigDTO)
 	if existing == nil {
 		_, err = s.store.ExecWrite(ctx, `
 			INSERT INTO attendance_hikvision_config
-			(tenant_id, factory_code, factory_name, app_key, app_secret, verification_token, encrypt_key, team_no, api_base_url, auto_sync_employee, enabled, remark, deleted)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+			(tenant_id, factory_code, factory_name, app_key, app_secret, verification_token, encrypt_key, team_no,
+			 api_base_url, auto_sync_employee, enabled, remark, auth_username, auth_password, auth_redirect_url,
+			 root_depart_no, root_depart_name, deleted)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`,
 			tenantID, fCode, fName, strings.TrimSpace(req.AppKey), encSecret,
 			encVT, encEK,
-			strings.TrimSpace(req.TeamNo), baseURL, autoSyncInt, enabledInt, req.Remark)
+			strings.TrimSpace(req.TeamNo), baseURL, autoSyncInt, enabledInt, req.Remark,
+			strings.TrimSpace(req.AuthUsername), encAuthPwd, strings.TrimSpace(req.AuthRedirectURL),
+			rootNo, rootName)
 	} else {
 		_, err = s.store.ExecWrite(ctx, `
 			UPDATE attendance_hikvision_config
 			SET factory_name=?, app_key=?, app_secret=?, verification_token=?, encrypt_key=?,
-			    team_no=?, api_base_url=?, auto_sync_employee=?, enabled=?, remark=?, update_time=datetime('now', '+8 hours')
+			    team_no=?, api_base_url=?, auto_sync_employee=?, enabled=?, remark=?,
+			    auth_username=?, auth_password=?, auth_redirect_url=?, root_depart_no=?, root_depart_name=?,
+			    update_time=datetime('now', '+8 hours')
 			WHERE id=?`,
 			fName, strings.TrimSpace(req.AppKey), encSecret,
 			encVT, encEK,
-			strings.TrimSpace(req.TeamNo), baseURL, autoSyncInt, enabledInt, req.Remark, existing.ID)
+			strings.TrimSpace(req.TeamNo), baseURL, autoSyncInt, enabledInt, req.Remark,
+			strings.TrimSpace(req.AuthUsername), encAuthPwd, strings.TrimSpace(req.AuthRedirectURL),
+			rootNo, rootName, existing.ID)
 	}
 	if err == nil && s.cache != nil {
 		_ = s.cache.Del(ctx, fmt.Sprintf("%s%d:%s", redisKeyTokenPrefix, tenantID, fCode))
+		_ = s.cache.Del(ctx, fmt.Sprintf("%s%d:%s", redisKeyUserTokenPrefix, tenantID, fCode))
 	}
 	return err
 }
 
-// TestConnection verifies Hikvision Open API credentials via /auth/exchangeAppToken.
+// TestConnection verifies Hikvision Open API credentials via /auth/exchangeAppToken,
+// probes root department metadata, and validates User-Access-Token if team admin credentials are provided.
 func (s *Service) TestConnection(ctx context.Context, tenantID int64, req ConfigDTO) map[string]interface{} {
 	start := time.Now()
 	fCode := normalizeFactoryCode(req.FactoryCode)
 	appKey := strings.TrimSpace(req.AppKey)
 	appSecret := strings.TrimSpace(req.AppSecret)
+	authUser := strings.TrimSpace(req.AuthUsername)
+	authPwd := strings.TrimSpace(req.AuthPassword)
+	authRedirect := strings.TrimSpace(req.AuthRedirectURL)
 	baseURL := strings.TrimRight(strings.TrimSpace(req.APIBaseURL), "/")
 	if baseURL == "" {
 		baseURL = defaultAPIBaseURL
@@ -368,18 +422,25 @@ func (s *Service) TestConnection(ctx context.Context, tenantID int64, req Config
 		}
 	}
 
-	if appKey == "" || appSecret == "" || strings.Contains(appSecret, "****") {
-		cfg, _ := s.getRawConfigByFactory(ctx, tenantID, fCode)
-		if cfg != nil {
-			if appKey == "" {
-				appKey = strings.TrimSpace(cfg.AppKey)
-			}
-			if appSecret == "" || strings.Contains(appSecret, "****") {
-				appSecret = DecryptSecretHex(cfg.AppSecret)
-			}
-			if strings.TrimSpace(cfg.APIBaseURL) != "" {
-				baseURL = strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
-			}
+	cfg, _ := s.getRawConfigByFactory(ctx, tenantID, fCode)
+	if cfg != nil {
+		if appKey == "" {
+			appKey = strings.TrimSpace(cfg.AppKey)
+		}
+		if appSecret == "" || strings.Contains(appSecret, "****") {
+			appSecret = DecryptSecretHex(cfg.AppSecret)
+		}
+		if authUser == "" {
+			authUser = strings.TrimSpace(cfg.AuthUsername)
+		}
+		if authPwd == "" || strings.Contains(authPwd, "****") {
+			authPwd = DecryptSecretHex(cfg.AuthPassword)
+		}
+		if authRedirect == "" {
+			authRedirect = strings.TrimSpace(cfg.AuthRedirectURL)
+		}
+		if strings.TrimSpace(req.APIBaseURL) == "" && strings.TrimSpace(cfg.APIBaseURL) != "" {
+			baseURL = strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
 		}
 	}
 	if err := ValidateExternalURL(baseURL, false); err != nil {
@@ -398,19 +459,68 @@ func (s *Service) TestConnection(ctx context.Context, tenantID int64, req Config
 		}
 	}
 
-	_, expiresIn, errMsg := s.exchangeToken(ctx, baseURL, appKey, appSecret)
+	appToken, expiresIn, errMsg := s.exchangeToken(ctx, baseURL, appKey, appSecret)
 	cost := time.Since(start).Milliseconds()
 	if errMsg != "" {
 		return map[string]interface{}{
-			"success":   false,
-			"latencyMs": cost,
-			"message":   errMsg,
+			"success":    false,
+			"appTokenOk": false,
+			"latencyMs":  cost,
+			"message":    errMsg,
 		}
 	}
+
+	privKey, _ := ParsePKCS8PrivateKey(appSecret)
+	rootNo, rootName := "", ""
+	if deptResp, dErr := s.doHikHTTP(ctx, http.MethodGet, baseURL+"/team/v1/depart/getDepartDetail", appToken, "", nil); dErr == nil {
+		var deptEnv struct {
+			Code int             `json:"code"`
+			Data json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(deptResp, &deptEnv) == nil && deptEnv.Code == 0 {
+			decData := decryptHikData(deptEnv.Data, privKey)
+			var dept HikDepartDTO
+			if json.Unmarshal(decData, &dept) == nil && strings.TrimSpace(dept.DepartNo) != "" {
+				rootNo = strings.TrimSpace(dept.DepartNo)
+				rootName = strings.TrimSpace(dept.DepartName)
+				if cfg != nil {
+					_, _ = s.store.ExecWrite(ctx, `
+						UPDATE attendance_hikvision_config
+						SET root_depart_no = ?, root_depart_name = ?, update_time = datetime('now', '+8 hours')
+						WHERE id = ?`, rootNo, rootName, cfg.ID)
+				}
+			}
+		}
+	}
+
+	userTokenOk := false
+	userTokenMsg := "未配置团队管理员账号/回调地址，跳过 User-Access-Token 检测"
+	if authUser != "" && authPwd != "" && authRedirect != "" {
+		uTok, _, uErr := s.exchangeUserToken(ctx, baseURL, appToken, appKey, authUser, authPwd, authRedirect, privKey)
+		if uErr == "" && uTok != "" {
+			userTokenOk = true
+			userTokenMsg = "User-Access-Token 授权成功（支持人员/组织/凭证同步）"
+		} else {
+			userTokenMsg = "User-Access-Token 授权失败: " + uErr
+		}
+	}
+
+	cost = time.Since(start).Milliseconds()
+	parts := []string{fmt.Sprintf("App-Access-Token 鉴权成功（耗时 %dms，有效期 %d 小时）", cost, expiresIn)}
+	if rootNo != "" {
+		parts = append(parts, fmt.Sprintf("根组织探测成功：%s (%s)", rootName, rootNo))
+	}
+	parts = append(parts, userTokenMsg)
+
 	return map[string]interface{}{
-		"success":   true,
-		"latencyMs": cost,
-		"message":   fmt.Sprintf("海康互联开放平台鉴权成功！耗时: %dms (凭证有效期: %d小时)", cost, expiresIn),
+		"success":        true,
+		"appTokenOk":     true,
+		"rootDepartNo":   rootNo,
+		"rootDepartName": rootName,
+		"userTokenOk":    userTokenOk,
+		"userTokenMsg":   userTokenMsg,
+		"latencyMs":      cost,
+		"message":        strings.Join(parts, "；"),
 	}
 }
 
@@ -515,93 +625,7 @@ func (s *Service) invalidateToken(ctx context.Context, tenantID int64, factoryCo
 	}
 }
 
-// SyncEmployeeToHikvision pushes employee profile, face URL & card number to Hikvision cloud.
-func (s *Service) SyncEmployeeToHikvision(ctx context.Context, tenantID, empID int64) (bool, error) {
-	var empNo, name, fName, mobile, idCard, cardNo, faceURL, personNo string
-	var gender int
-	err := s.store.ReadDB.QueryRowContext(ctx, `
-		SELECT employee_no, name, factory_name, COALESCE(mobile,''), COALESCE(id_card,''),
-		       COALESCE(card_number,''), COALESCE(face_url,''), COALESCE(hik_person_no,''), COALESCE(gender, 1)
-		FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`, empID, tenantID).Scan(
-		&empNo, &name, &fName, &mobile, &idCard, &cardNo, &faceURL, &personNo, &gender,
-	)
-	if err != nil {
-		return false, err
-	}
 
-	fCode := normalizeFactoryCode(fName)
-	token, cfg := s.GetAppAccessToken(ctx, tenantID, fCode)
-	if cfg == nil || token == "" {
-		_, _ = s.store.ExecWrite(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = ?, update_time = datetime('now', '+8 hours') WHERE id = ? AND tenant_id = ?`,
-			"无法获取海康 AppAccessToken，请检查配置", empID, tenantID)
-		return false, nil
-	}
-	baseURL := strings.TrimRight(cfg.APIBaseURL, "/")
-
-	if strings.TrimSpace(personNo) == "" {
-		if strings.TrimSpace(mobile) == "" {
-			mobile = "13800138000"
-		}
-		sex := 1
-		if gender == 2 {
-			sex = 2
-		}
-		body := map[string]interface{}{
-			"personName": name,
-			"jobNumber":  attendance.StripFactoryPrefix(empNo),
-			"phone":      mobile,
-			"departNo":   "BM0001",
-			"sex":        sex,
-		}
-		if strings.TrimSpace(idCard) != "" {
-			body["idCard"] = idCard
-		}
-		respBytes, err := s.postHikJSON(ctx, baseURL+"/team/v1/person/add", token, body)
-		if err != nil {
-			_, _ = s.store.ExecWrite(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = ?, update_time = datetime('now', '+8 hours') WHERE id = ? AND tenant_id = ?`,
-				"创建海康人员异常: "+err.Error(), empID, tenantID)
-			return false, nil
-		}
-		var addResp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-			Data struct {
-				PersonNo string `json:"personNo"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(respBytes, &addResp); err != nil || addResp.Code != 0 {
-			msg := addResp.Msg
-			if msg == "" {
-				msg = "海康返回异常"
-			}
-			_, _ = s.store.ExecWrite(ctx, `UPDATE attendance_employee SET sync_status = 2, sync_error = ?, update_time = datetime('now', '+8 hours') WHERE id = ? AND tenant_id = ?`,
-				"创建海康人员失败: "+msg, empID, tenantID)
-			return false, nil
-		}
-		personNo = addResp.Data.PersonNo
-	}
-
-	if personNo != "" && strings.TrimSpace(faceURL) != "" {
-		_, _ = s.postHikJSON(ctx, baseURL+"/team/v1/person/addIdentification", token, map[string]interface{}{
-			"personNo": personNo,
-			"type":     3,
-			"content":  faceURL,
-		})
-	}
-	if personNo != "" && strings.TrimSpace(cardNo) != "" {
-		_, _ = s.postHikJSON(ctx, baseURL+"/team/v1/person/addIdentification", token, map[string]interface{}{
-			"personNo": personNo,
-			"type":     1,
-			"content":  cardNo,
-		})
-	}
-
-	_, _ = s.store.ExecWrite(ctx, `
-		UPDATE attendance_employee
-		SET hik_person_no = ?, sync_status = 1, sync_error = '', sync_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
-		WHERE id = ? AND tenant_id = ?`, personNo, empID, tenantID)
-	return true, nil
-}
 
 func (s *Service) postHikJSON(ctx context.Context, endpoint, token string, payload interface{}) ([]byte, error) {
 	b, err := json.Marshal(payload)
