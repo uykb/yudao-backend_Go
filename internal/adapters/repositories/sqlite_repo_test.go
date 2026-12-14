@@ -169,4 +169,13 @@ func TestSQLiteSystemRepo_UsersRolesMenusDepts(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, menus, 1)
 	require.Equal(t, "智能考勤", menus[0].Name)
+
+	// 验证重复传入相同角色 ID 时 AssignUserRoles 会去重，且查询仅返回 1 条角色
+	require.NoError(t, sysRepo.AssignUserRoles(ctx, 1, uid, []int64{roleID, roleID}))
+	roleIDs, err := sysRepo.GetUserRoleIDs(ctx, 1, uid)
+	require.NoError(t, err)
+	require.Len(t, roleIDs, 1)
+	rolesAfterDedup, err := sysRepo.GetRolesByUserID(ctx, 1, uid)
+	require.NoError(t, err)
+	require.Len(t, rolesAfterDedup, 1)
 }

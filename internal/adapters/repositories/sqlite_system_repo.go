@@ -287,7 +287,7 @@ func (r *SQLiteSystemRepo) UpdateUserStatus(ctx context.Context, tenantID, userI
 }
 
 func (r *SQLiteSystemRepo) GetUserRoleIDs(ctx context.Context, tenantID, userID int64) ([]int64, error) {
-	query := `SELECT role_id FROM system_user_role WHERE user_id = ? AND tenant_id = ? AND deleted = 0`
+	query := `SELECT DISTINCT role_id FROM system_user_role WHERE user_id = ? AND tenant_id = ? AND deleted = 0 ORDER BY role_id ASC`
 	rows, err := r.store.ReadDB.QueryContext(ctx, query, userID, tenantID)
 	if err != nil {
 		return nil, err
@@ -305,11 +305,24 @@ func (r *SQLiteSystemRepo) GetUserRoleIDs(ctx context.Context, tenantID, userID 
 }
 
 func (r *SQLiteSystemRepo) AssignUserRoles(ctx context.Context, tenantID, userID int64, roleIDs []int64) error {
+	uniqueIDs := make([]int64, 0, len(roleIDs))
+	seen := make(map[int64]struct{}, len(roleIDs))
+	for _, rid := range roleIDs {
+		if rid <= 0 {
+			continue
+		}
+		if _, ok := seen[rid]; ok {
+			continue
+		}
+		seen[rid] = struct{}{}
+		uniqueIDs = append(uniqueIDs, rid)
+	}
+
 	return r.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM system_user_role WHERE user_id = ? AND tenant_id = ?`, userID, tenantID); err != nil {
 			return err
 		}
-		for _, rid := range roleIDs {
+		for _, rid := range uniqueIDs {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO system_user_role (user_id, role_id, tenant_id, create_time, update_time, deleted) VALUES (?, ?, ?, datetime('now', '+8 hours'), datetime('now', '+8 hours'), 0)`, userID, rid, tenantID); err != nil {
 				return err
 			}
@@ -323,10 +336,11 @@ func (r *SQLiteSystemRepo) AssignUserRoles(ctx context.Context, tenantID, userID
 // ----------------------------------------------------
 
 func (r *SQLiteSystemRepo) GetRolesByUserID(ctx context.Context, tenantID, userID int64) ([]system.Role, error) {
-	query := `SELECT r.id, r.name, r.code, r.status, r.tenant_id
+	query := `SELECT DISTINCT r.id, r.name, r.code, r.status, r.tenant_id
               FROM system_role r
-              INNER JOIN system_user_role ur ON r.id = ur.role_id
-              WHERE ur.user_id = ? AND r.tenant_id = ? AND r.deleted = 0 AND ur.deleted = 0 AND r.status = 0`
+              INNER JOIN system_user_role ur ON r.id = ur.role_id AND r.tenant_id = ur.tenant_id
+              WHERE ur.user_id = ? AND r.tenant_id = ? AND r.deleted = 0 AND ur.deleted = 0 AND r.status = 0
+              ORDER BY r.sort ASC, r.id ASC`
 	rows, err := r.store.ReadDB.QueryContext(ctx, query, userID, tenantID)
 	if err != nil {
 		return nil, err
