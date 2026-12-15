@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -18,10 +21,18 @@ import (
 	"yw-attendance-engine/internal/domain/system"
 )
 
+type dictSimpleListCache struct {
+	mu        sync.RWMutex
+	rawJSON   []byte
+	gzipJSON  []byte
+	expiresAt time.Time
+}
+
 // SystemHandler 系统鉴权、菜单树、字典、用户、角色、部门、岗位等接口处理器
 type SystemHandler struct {
-	sysRepo *repositories.SQLiteSystemRepo
-	cache   *db.HotCache
+	sysRepo   *repositories.SQLiteSystemRepo
+	cache     *db.HotCache
+	dictCache dictSimpleListCache
 }
 
 func NewSystemHandler(sysRepo *repositories.SQLiteSystemRepo, cache *db.HotCache) *SystemHandler {
@@ -1537,6 +1548,7 @@ func (h *SystemHandler) DictTypeCreate(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	h.invalidateDictSimpleListCache()
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": newID})
 }
 
@@ -1550,6 +1562,7 @@ func (h *SystemHandler) DictTypeUpdate(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	h.invalidateDictSimpleListCache()
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
@@ -1559,6 +1572,7 @@ func (h *SystemHandler) DictTypeDelete(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	h.invalidateDictSimpleListCache()
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
@@ -1614,6 +1628,7 @@ func (h *SystemHandler) DictDataCreate(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	h.invalidateDictSimpleListCache()
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": newID})
 }
 
@@ -1627,6 +1642,7 @@ func (h *SystemHandler) DictDataUpdate(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	h.invalidateDictSimpleListCache()
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
@@ -1636,16 +1652,74 @@ func (h *SystemHandler) DictDataDelete(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	h.invalidateDictSimpleListCache()
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
+func (h *SystemHandler) invalidateDictSimpleListCache() {
+	h.dictCache.mu.Lock()
+	h.dictCache.rawJSON = nil
+	h.dictCache.gzipJSON = nil
+	h.dictCache.expiresAt = time.Time{}
+	h.dictCache.mu.Unlock()
+}
+
+func (h *SystemHandler) getOrBuildDictSimpleListPayload(ctx context.Context) ([]byte, []byte, error) {
+	now := time.Now()
+	h.dictCache.mu.RLock()
+	if len(h.dictCache.rawJSON) > 0 && now.Before(h.dictCache.expiresAt) {
+		raw := h.dictCache.rawJSON
+		gz := h.dictCache.gzipJSON
+		h.dictCache.mu.RUnlock()
+		return raw, gz, nil
+	}
+	h.dictCache.mu.RUnlock()
+
+	h.dictCache.mu.Lock()
+	defer h.dictCache.mu.Unlock()
+	if len(h.dictCache.rawJSON) > 0 && time.Now().Before(h.dictCache.expiresAt) {
+		return h.dictCache.rawJSON, h.dictCache.gzipJSON, nil
+	}
+
+	list, err := h.sysRepo.GetAllDictData(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if list == nil {
+		list = []system.DictData{}
+	}
+	raw, err := json.Marshal(gin.H{"code": 0, "msg": "success", "data": list})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var buf bytes.Buffer
+	var gzBytes []byte
+	if zw, zErr := gzip.NewWriterLevel(&buf, gzip.BestSpeed); zErr == nil {
+		if _, wErr := zw.Write(raw); wErr == nil && zw.Close() == nil {
+			gzBytes = buf.Bytes()
+		}
+	}
+
+	h.dictCache.rawJSON = raw
+	h.dictCache.gzipJSON = gzBytes
+	h.dictCache.expiresAt = time.Now().Add(5 * time.Minute)
+	return raw, gzBytes, nil
+}
+
 func (h *SystemHandler) DictSimpleList(c *gin.Context) {
-	list, err := h.sysRepo.GetAllDictData(c.Request.Context())
+	raw, gz, err := h.getOrBuildDictSimpleListPayload(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": list})
+	c.Writer.Header().Add("Vary", "Accept-Encoding")
+	if strings.Contains(strings.ToLower(c.GetHeader("Accept-Encoding")), "gzip") && len(gz) > 0 {
+		c.Header("Content-Encoding", "gzip")
+		c.Data(http.StatusOK, "application/json; charset=utf-8", gz)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }
 
 // ----------------------------------------------------

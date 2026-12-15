@@ -96,6 +96,7 @@ func (h *InfraHandler) RegisterRoutes(r *gin.Engine) {
 		// 4. 轻量异常与回调日志
 		infra.GET("/api-error-log/page", h.PageAPIErrorLog)
 		infra.PUT("/api-error-log/update-status", h.UpdateAPIErrorLogStatus)
+		infra.PUT("/api-error-log/batch-update-status", h.BatchUpdateAPIErrorLogStatus)
 		infra.GET("/api-error-log/export-excel", h.ExportAPIErrorLog)
 
 		// 5. 系统运行状态实时监控

@@ -72,6 +72,7 @@ func CORSMiddleware() gin.HandlerFunc {
 
 		if c.Request.Method == http.MethodOptions {
 			if origin != "" && !allowed {
+				c.Set("cors_preflight_rejected", true)
 				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
@@ -120,6 +121,7 @@ func TenantMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
 		if isPublicPath(path) ||
+			!strings.HasPrefix(path, "/admin-api/") ||
 			strings.HasPrefix(path, "/admin-api/system/tenant/") ||
 			strings.HasPrefix(path, "/admin-api/system/captcha/") ||
 			strings.HasPrefix(path, "/admin-api/system/auth/") {
@@ -130,6 +132,7 @@ func TenantMiddleware() gin.HandlerFunc {
 
 		tenantIDStr := c.GetHeader("tenant-id")
 		if tenantIDStr == "" {
+			c.Set("tenant_header_rejected", true)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"code": 400,
 				"msg":  "全链路规范拦截：未携带有效租户标识请求头 (tenant-id)",
@@ -140,6 +143,7 @@ func TenantMiddleware() gin.HandlerFunc {
 
 		tid, err := strconv.ParseInt(tenantIDStr, 10, 64)
 		if err != nil || tid <= 0 {
+			c.Set("tenant_header_rejected", true)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"code": 400,
 				"msg":  "非法租户标识格式",

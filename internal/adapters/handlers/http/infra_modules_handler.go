@@ -225,10 +225,12 @@ func ErrorLogMiddleware(store *db.Store) gin.HandlerFunc {
 		status := c.Writer.Status()
 		isWebhookOrCallback := strings.Contains(path, "webhook") || strings.Contains(path, "hik-push")
 		isKnownAPIPath := strings.HasPrefix(path, "/admin-api/") || strings.HasPrefix(path, "/attendance/") || isWebhookOrCallback
+		isAnonymousTenantReject := c.GetBool("tenant_header_rejected") && strings.TrimSpace(c.GetHeader("Authorization")) == ""
+		isCORSPreflightReject := c.GetBool("cors_preflight_rejected") || (c.Request.Method == http.MethodOptions && status == http.StatusForbidden)
 		hasActionableErr := len(c.Errors) > 0 && (status >= 500 || !isClientDisconnectErr(c.Errors.String()))
 		shouldRecord := status >= 500 ||
-			status == http.StatusForbidden ||
-			(status == http.StatusBadRequest && isKnownAPIPath && (c.Request.Method != http.MethodGet || isWebhookOrCallback)) ||
+			(status == http.StatusForbidden && isKnownAPIPath && !isCORSPreflightReject) ||
+			(status == http.StatusBadRequest && isKnownAPIPath && !isAnonymousTenantReject && (c.Request.Method != http.MethodGet || isWebhookOrCallback)) ||
 			hasActionableErr
 		if !shouldRecord {
 			return
@@ -902,6 +904,65 @@ func (h *InfraHandler) UpdateAPIErrorLogStatus(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+}
+
+func (h *InfraHandler) BatchUpdateAPIErrorLogStatus(c *gin.Context) {
+	var req struct {
+		IDs           []int64 `json:"ids"`
+		ProcessStatus int     `json:"processStatus"`
+		AllPending    bool    `json:"allPending"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ProcessStatus < 0 || req.ProcessStatus > 2 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数 ids 或 processStatus 无效", "data": 0})
+		return
+	}
+
+	var res sql.Result
+	var execErr error
+	uid := c.GetInt64("user_id")
+	if req.AllPending {
+		res, execErr = h.store.ExecWrite(c.Request.Context(), `
+			UPDATE infra_api_error_log
+			SET process_status = ?, process_user_id = ?, process_time = datetime('now', '+8 hours')
+			WHERE deleted = 0 AND process_status = 0`, req.ProcessStatus, uid)
+	} else {
+		seen := make(map[int64]struct{}, len(req.IDs))
+		validIDs := make([]int64, 0, len(req.IDs))
+		for _, id := range req.IDs {
+			if id <= 0 {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			validIDs = append(validIDs, id)
+			if len(validIDs) >= 500 {
+				break
+			}
+		}
+		if len(validIDs) == 0 {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请选择需要处理的异常日志", "data": 0})
+			return
+		}
+		placeholders := strings.Repeat("?,", len(validIDs))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]interface{}, 0, 2+len(validIDs))
+		args = append(args, req.ProcessStatus, uid)
+		for _, id := range validIDs {
+			args = append(args, id)
+		}
+		res, execErr = h.store.ExecWrite(c.Request.Context(), `
+			UPDATE infra_api_error_log
+			SET process_status = ?, process_user_id = ?, process_time = datetime('now', '+8 hours')
+			WHERE deleted = 0 AND id IN (`+placeholders+`)`, args...)
+	}
+	if execErr != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": execErr.Error(), "data": 0})
+		return
+	}
+	affected, _ := res.RowsAffected()
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": affected})
 }
 
 func (h *InfraHandler) ExportAPIErrorLog(c *gin.Context) {
