@@ -139,6 +139,8 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 		hrm.GET("/attendance/statistics/month-record-export-excel", h.ExportExcel)
 		hrm.GET("/attendance/clock/page", h.PageRawRecord)
 		hrm.GET("/attendance/leave/page", h.PageHrmLeave)
+		hrm.POST("/attendance/leave/cancel", h.CancelHrmLeave)
+		hrm.DELETE("/attendance/leave/cancel", h.CancelHrmLeave)
 		hrm.GET("/attendance/shift/page", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": gin.H{"list": []gin.H{}, "total": 0}})
 		})
@@ -854,8 +856,9 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM hrm_attendance_leave l "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
-		SELECT l.id, COALESCE(e.name,''), COALESCE(e.job_number,''), COALESCE(l.type,''),
-		       l.start_time, l.end_time, COALESCE(l.day,0), l.approval_status, COALESCE(l.reason,''), COALESCE(l.remark,'')
+		SELECT l.id, COALESCE(e.name,''), COALESCE(e.job_number,''), COALESCE(e.work_address,''), COALESCE(l.type,''),
+		       l.start_time, l.end_time, COALESCE(l.day,0), l.approval_status, COALESCE(l.reason,''), COALESCE(l.remark,''),
+		       COALESCE(l.process_instance_id,'')
 		FROM hrm_attendance_leave l
 		LEFT JOIN hrm_employee e ON l.employee_id = e.id
 		%s
@@ -873,20 +876,22 @@ func (h *AttendanceUIHandler) PageHrmLeave(c *gin.Context) {
 	var list []gin.H
 	for rows.Next() {
 		var id int64
-		var empName, jobNo, lType, reason, remark string
+		var empName, jobNo, factoryName, lType, reason, remark, procID string
 		var st, et db.NullLocalTime
 		var day float64
 		var approvalStatus int
-		if err := rows.Scan(&id, &empName, &jobNo, &lType, &st, &et, &day, &approvalStatus, &reason, &remark); err == nil {
+		if err := rows.Scan(&id, &empName, &jobNo, &factoryName, &lType, &st, &et, &day, &approvalStatus, &reason, &remark, &procID); err == nil {
 			item := gin.H{
-				"id":             id,
-				"employeeName":   empName,
-				"jobNumber":      jobNo,
-				"type":           lType,
-				"day":            day,
-				"approvalStatus": approvalStatus,
-				"reason":         reason,
-				"remark":         remark,
+				"id":                id,
+				"employeeName":      empName,
+				"jobNumber":         jobNo,
+				"factoryName":       factoryName,
+				"type":              lType,
+				"day":               day,
+				"approvalStatus":    approvalStatus,
+				"reason":            reason,
+				"remark":            remark,
+				"processInstanceId": procID,
 			}
 			if st.Valid {
 				item["startTime"] = st.Time.Format("2006-01-02 15:04:05")

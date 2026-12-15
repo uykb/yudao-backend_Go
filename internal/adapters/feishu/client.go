@@ -1667,6 +1667,59 @@ func (c *Client) GetApprovalInstance(ctx context.Context, instanceCode string) (
 	return &parsed.Data, nil
 }
 
+// CancelApprovalInstance 撤回飞书进行中的审批实例 (POST /open-apis/approval/v4/instances/cancel)
+func (c *Client) CancelApprovalInstance(ctx context.Context, approvalCode, instanceCode, userID string) error {
+	aCode := strings.TrimSpace(approvalCode)
+	iCode := strings.TrimSpace(instanceCode)
+	uid := strings.TrimSpace(userID)
+	if aCode == "" || iCode == "" || uid == "" {
+		return fmt.Errorf("approvalCode, instanceCode and userID are required to cancel feishu instance")
+	}
+	token, err := c.getTenantAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	idType := "user_id"
+	if strings.HasPrefix(uid, "ou_") {
+		idType = "open_id"
+	}
+	payload := map[string]string{
+		"approval_code": aCode,
+		"instance_code": iCode,
+		"user_id":       uid,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := "https://open.feishu.cn/open-apis/approval/v4/instances/cancel?user_id_type=" + url.QueryEscape(idType)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	var parsed struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return fmt.Errorf("decode feishu cancel approval instance failed: %w", err)
+	}
+	if parsed.Code != 0 {
+		return fmt.Errorf("feishu cancel approval instance error [%d]: %s", parsed.Code, parsed.Msg)
+	}
+	return nil
+}
+
 // SendGroupWebhookCard 通过飞书群自定义机器人 Webhook 发送交互式 Markdown 卡片
 func SendGroupWebhookCard(ctx context.Context, webhookURL, title, markdown string) error {
 	return SendGroupWebhookCardWithColor(ctx, webhookURL, title, "orange", markdown)

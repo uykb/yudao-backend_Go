@@ -278,6 +278,118 @@ func TestProxyLeaveSQLiteLifecycle_ApplyAndRevoke(t *testing.T) {
 		SELECT COUNT(*) FROM attendance_leave_record WHERE tenant_id=1 AND deleted=0`).Scan(&activeLeaveCnt)
 	require.NoError(t, err)
 	require.Equal(t, 0, activeLeaveCnt)
+
+	// Verify HRM leave record remains visible with status=4 (已取消) and deleted=0
+	err = store.ReadDB.QueryRowContext(ctx, `
+		SELECT approval_status FROM hrm_attendance_leave WHERE tenant_id=1 AND deleted=0 LIMIT 1`).Scan(&hrmStatus)
+	require.NoError(t, err)
+	require.Equal(t, 4, hrmStatus)
+}
+
+func TestCancelHrmLeave_DirectWithdrawAndMonthCloseGuard(t *testing.T) {
+	store, _, router, _, _, _ := setupHTTPTestEnv(t)
+	ctx := context.Background()
+
+	_, err := store.ExecWrite(ctx, `
+		INSERT INTO attendance_employee (tenant_id, employee_no, name, factory_name, dept_id, dept_name, status, deleted)
+		VALUES (1, 'x10051', '周工', '新和厂区', 10, '注塑车间', 0, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO hrm_employee (tenant_id, name, job_number, work_address, entry_status, status, deleted)
+		VALUES (1, '周工', 'x10051', '新和厂区', 1, 1, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO attendance_daily_summary (tenant_id, attendance_date, employee_no, employee_name, factory_name, shift_code, actual_work_hours, status, deleted)
+		VALUES (1, '2026-12-09', 'x10051', '周工', '新和厂区', 'DAY_SHIFT', 0, 6, 0)`)
+	require.NoError(t, err)
+
+	// 1. Create proxy leave
+	createBody := []byte(`{
+		"applyType":"LEAVE",
+		"leaveType":"事假",
+		"factoryName":"新和厂区",
+		"employeeNo":"x10051",
+		"employeeName":"周工",
+		"startTime":"2026-12-09 08:00:00",
+		"endTime":"2026-12-09 20:00:00",
+		"hours":11,
+		"reason":"领班代员工请假",
+		"applicantName":"张领班",
+		"notifyGroup":false
+	}`)
+	req := httptest.NewRequest(http.MethodPost, "/admin-api/attendance/proxy-apply/create", bytes.NewReader(createBody))
+	req.Header.Set("tenant-id", "1")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"code":0`)
+
+	var hrmLeaveID int64
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `
+		SELECT id FROM hrm_attendance_leave WHERE tenant_id=1 AND deleted=0 LIMIT 1`).Scan(&hrmLeaveID))
+
+	// 2. Withdraw directly via POST /admin-api/hrm/attendance/leave/cancel with reason
+	cancelBody := []byte(`{"id":` + func() string {
+		b, _ := json.Marshal(hrmLeaveID)
+		return string(b)
+	}() + `,"reason":"日期填错"}`)
+	cReq := httptest.NewRequest(http.MethodPost, "/admin-api/hrm/attendance/leave/cancel", bytes.NewReader(cancelBody))
+	cReq.Header.Set("tenant-id", "1")
+	cReq.Header.Set("Content-Type", "application/json")
+	cw := httptest.NewRecorder()
+	router.ServeHTTP(cw, cReq)
+	require.Equal(t, http.StatusOK, cw.Code)
+	require.Contains(t, cw.Body.String(), `"code":0`)
+
+	var hrmStatus int
+	var hrmRemark string
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `
+		SELECT approval_status, remark FROM hrm_attendance_leave WHERE id=?`, hrmLeaveID).Scan(&hrmStatus, &hrmRemark))
+	require.Equal(t, 4, hrmStatus)
+	require.Contains(t, hrmRemark, "日期填错")
+
+	var activeLeaveCnt int
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM attendance_leave_record WHERE tenant_id=1 AND deleted=0`).Scan(&activeLeaveCnt))
+	require.Equal(t, 0, activeLeaveCnt)
+
+	var proxyStatus int
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `
+		SELECT approval_status FROM attendance_proxy_application WHERE tenant_id=1 AND deleted=0 LIMIT 1`).Scan(&proxyStatus))
+	require.Equal(t, 3, proxyStatus)
+
+	var attStatus int
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `
+		SELECT status FROM attendance_daily_summary
+		WHERE tenant_id=1 AND attendance_date='2026-12-09' AND employee_no='x10051'`).Scan(&attStatus))
+	require.Equal(t, attendance.StatusAbsent, attStatus)
+
+	// 3. Verify month-close lock rejects withdrawal for locked month
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO attendance_month_close (tenant_id, factory_name, year_month, status, deleted)
+		VALUES (1, '新和厂区', '2026-11', 1, 0)`)
+	require.NoError(t, err)
+	_, err = store.ExecWrite(ctx, `
+		INSERT INTO hrm_attendance_leave (employee_id, type, start_time, end_time, day, reason, remark, approval_status, process_instance_id, tenant_id, deleted)
+		SELECT id, '事假', '2026-11-10 08:00:00', '2026-11-10 20:00:00', 1, '已封档月份请假', '', 2, 'ATT-LOCKED-1', 1, 0
+		FROM hrm_employee WHERE job_number='x10051' LIMIT 1`)
+	require.NoError(t, err)
+	var lockedLeaveID int64
+	require.NoError(t, store.ReadDB.QueryRowContext(ctx, `
+		SELECT id FROM hrm_attendance_leave WHERE process_instance_id='ATT-LOCKED-1'`).Scan(&lockedLeaveID))
+	lBody := []byte(`{"id":` + func() string {
+		b, _ := json.Marshal(lockedLeaveID)
+		return string(b)
+	}() + `,"reason":"尝试撤回封档月份"}`)
+	lReq := httptest.NewRequest(http.MethodPost, "/admin-api/hrm/attendance/leave/cancel", bytes.NewReader(lBody))
+	lReq.Header.Set("tenant-id", "1")
+	lReq.Header.Set("Content-Type", "application/json")
+	lw := httptest.NewRecorder()
+	router.ServeHTTP(lw, lReq)
+	require.Equal(t, http.StatusOK, lw.Code)
+	require.Contains(t, lw.Body.String(), `"code":400`)
+	require.Contains(t, lw.Body.String(), "月结封档锁账")
 }
 
 func TestParseFeishuProxyForms_ASCIIOptionKeysAndCustomID(t *testing.T) {

@@ -1098,16 +1098,9 @@ func (h *AttendanceUIHandler) resolveEmployeeForProxy(ctx context.Context, tenan
 	return "", strings.TrimSpace(empName), fName
 }
 
-func (h *AttendanceUIHandler) syncSingleLeaveToHrm(
-	ctx context.Context,
-	tenantID int64,
-	factoryName, empNo, empName, leaveType, startStr, endStr string,
-	hours float64,
-	reason, procID string,
-	hrmAppStatus, deletedInt int,
-) {
-	if h.store == nil || strings.TrimSpace(procID) == "" {
-		return
+func (h *AttendanceUIHandler) findHrmEmployeeID(ctx context.Context, tenantID int64, factoryName, empNo, empName string) int64 {
+	if h.store == nil || h.store.ReadDB == nil {
+		return 0
 	}
 	var hrmEmpID int64
 	if strings.TrimSpace(empNo) != "" {
@@ -1126,6 +1119,55 @@ func (h *AttendanceUIHandler) syncSingleLeaveToHrm(
 			SELECT id FROM hrm_employee WHERE tenant_id=? AND deleted=0 AND name=? AND work_address=? ORDER BY id ASC LIMIT 1`,
 			tenantID, empName, factoryName).Scan(&hrmEmpID)
 	}
+	return hrmEmpID
+}
+
+func formatWithdrawAuditNote(newStatus int, operator, remark string) string {
+	statusWord := "已撤回"
+	if newStatus == 2 {
+		statusWord = "已驳回"
+	}
+	op := strings.TrimSpace(operator)
+	rmk := strings.TrimSpace(remark)
+	switch {
+	case op != "" && rmk != "":
+		return fmt.Sprintf("【%s：%s %s】", statusWord, op, rmk)
+	case op != "":
+		return fmt.Sprintf("【%s：%s】", statusWord, op)
+	case rmk != "":
+		return fmt.Sprintf("【%s：%s】", statusWord, rmk)
+	default:
+		return fmt.Sprintf("【%s】", statusWord)
+	}
+}
+
+func appendRemarkNote(existing, note string) string {
+	existing = strings.TrimSpace(existing)
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return existing
+	}
+	if strings.Contains(existing, note) {
+		return existing
+	}
+	if existing == "" {
+		return note
+	}
+	return existing + " " + note
+}
+
+func (h *AttendanceUIHandler) syncSingleLeaveToHrm(
+	ctx context.Context,
+	tenantID int64,
+	factoryName, empNo, empName, leaveType, startStr, endStr string,
+	hours float64,
+	reason, procID string,
+	hrmAppStatus, deletedInt int,
+) {
+	if h.store == nil || strings.TrimSpace(procID) == "" {
+		return
+	}
+	hrmEmpID := h.findHrmEmployeeID(ctx, tenantID, factoryName, empNo, empName)
 	if hrmEmpID == 0 {
 		return
 	}
@@ -1399,6 +1441,29 @@ func (h *AttendanceUIHandler) revokeProxyApplication(
 	if newStatus == 2 {
 		hrmStatus = 3
 	}
+	auditNote := formatWithdrawAuditNote(newStatus, operator, remark)
+
+	// Best-effort cancel live pending Feishu approval instance when withdrawn manually from PC.
+	if inst != "" && newStatus == 3 && currStatus == 0 {
+		baseInst := inst
+		if idx := strings.Index(baseInst, "#"); idx > 0 {
+			baseInst = baseInst[:idx]
+		}
+		if appID, appSecret, credErr := h.loadFeishuAppCredentials(ctx, tenant); credErr == nil {
+			fc := feishu.NewClient(appID, appSecret)
+			if detail, gErr := fc.GetApprovalInstance(ctx, baseInst); gErr == nil && detail != nil && strings.EqualFold(detail.Status, "PENDING") {
+				uid := strings.TrimSpace(detail.UserID)
+				if uid == "" {
+					uid = strings.TrimSpace(detail.OpenID)
+				}
+				if uid != "" {
+					if cErr := fc.CancelApprovalInstance(ctx, detail.ApprovalCode, baseInst, uid); cErr != nil {
+						log.Printf("[Attendance][ProxyApply] Non-fatal Feishu instance cancel failed (%s): %v", baseInst, cErr)
+					}
+				}
+			}
+		}
+	}
 
 	if aType == ProxyApplyLeave {
 		if inst != "" {
@@ -1407,13 +1472,52 @@ func (h *AttendanceUIHandler) revokeProxyApplication(
 				SET approval_status = ?, deleted = 1, update_time = datetime('now', '+8 hours')
 				WHERE tenant_id = ? AND feishu_instance_code = ? AND deleted = 0`,
 				newStatus, tenant, inst)
-			h.syncSingleLeaveToHrm(ctx, tenant, fName, empNo, empName, leaveType, stStr, etStr, 0, reason, inst, hrmStatus, 1)
+			h.syncSingleLeaveToHrm(ctx, tenant, fName, empNo, empName, leaveType, stStr, etStr, 0, reason, inst, hrmStatus, 0)
+			_, _ = h.store.ExecWrite(ctx, `
+				UPDATE hrm_attendance_leave
+				SET approval_status = ?, deleted = 0,
+				    remark = CASE WHEN instr(COALESCE(remark,''), ?) > 0 THEN remark WHEN COALESCE(remark,'') = '' THEN ? ELSE remark || ' ' || ? END,
+				    update_time = datetime('now', '+8 hours')
+				WHERE tenant_id = ? AND process_instance_id = ? AND deleted = 0`,
+				hrmStatus, auditNote, auditNote, auditNote, tenant, inst)
 		} else {
+			var leaveIDs []int64
+			if lRows, qErr := h.store.ReadDB.QueryContext(ctx, `
+				SELECT id FROM attendance_leave_record
+				WHERE tenant_id = ? AND factory_name = ? AND employee_no = ? AND start_time = ? AND deleted = 0`,
+				tenant, fName, empNo, stStr); qErr == nil {
+				for lRows.Next() {
+					var lid int64
+					if lRows.Scan(&lid) == nil {
+						leaveIDs = append(leaveIDs, lid)
+					}
+				}
+				lRows.Close()
+			}
 			_, _ = h.store.ExecWrite(ctx, `
 				UPDATE attendance_leave_record
 				SET approval_status = ?, deleted = 1, update_time = datetime('now', '+8 hours')
 				WHERE tenant_id = ? AND factory_name = ? AND employee_no = ? AND start_time = ? AND deleted = 0`,
 				newStatus, tenant, fName, empNo, stStr)
+			for _, lid := range leaveIDs {
+				procKey := fmt.Sprintf("ATT-%d", lid)
+				_, _ = h.store.ExecWrite(ctx, `
+					UPDATE hrm_attendance_leave
+					SET approval_status = ?, deleted = 0,
+					    remark = CASE WHEN instr(COALESCE(remark,''), ?) > 0 THEN remark WHEN COALESCE(remark,'') = '' THEN ? ELSE remark || ' ' || ? END,
+					    update_time = datetime('now', '+8 hours')
+					WHERE tenant_id = ? AND process_instance_id = ? AND deleted = 0`,
+					hrmStatus, auditNote, auditNote, auditNote, tenant, procKey)
+			}
+			if hrmEmpID := h.findHrmEmployeeID(ctx, tenant, fName, empNo, empName); hrmEmpID > 0 {
+				_, _ = h.store.ExecWrite(ctx, `
+					UPDATE hrm_attendance_leave
+					SET approval_status = ?, deleted = 0,
+					    remark = CASE WHEN instr(COALESCE(remark,''), ?) > 0 THEN remark WHEN COALESCE(remark,'') = '' THEN ? ELSE remark || ' ' || ? END,
+					    update_time = datetime('now', '+8 hours')
+					WHERE tenant_id = ? AND employee_id = ? AND start_time = ? AND deleted = 0`,
+					hrmStatus, auditNote, auditNote, auditNote, tenant, hrmEmpID, stStr)
+			}
 		}
 	} else if aType == ProxyApplyMakeup {
 		_, _ = h.store.ExecWrite(ctx, `
@@ -2073,11 +2177,175 @@ func (h *AttendanceUIHandler) CancelProxyApplication(c *gin.Context) {
 	if operator == "" {
 		operator = "admin"
 	}
-	if err := h.revokeProxyApplication(c.Request.Context(), tenantID, id, "", 3, operator, "PC端手动撤销", true); err != nil {
+	reason := strings.TrimSpace(c.Query("reason"))
+	if reason == "" {
+		reason = "PC端手动撤销"
+	}
+	if err := h.revokeProxyApplication(c.Request.Context(), tenantID, id, "", 3, operator, reason, true); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": false})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "已撤销并恢复考勤重算", "data": true})
+}
+
+// CancelHrmLeave POST/DELETE /admin-api/hrm/attendance/leave/cancel
+func (h *AttendanceUIHandler) CancelHrmLeave(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		ID     int64  `json:"id"`
+		Reason string `json:"reason"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	if req.ID <= 0 {
+		req.ID, _ = strconv.ParseInt(c.Query("id"), 10, 64)
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		req.Reason = c.Query("reason")
+	}
+	if req.ID <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请假记录 ID 无效", "data": false})
+		return
+	}
+
+	ctx := c.Request.Context()
+	var (
+		leaveID, empID                              int64
+		jobNo, empName, workAddr, leaveType, procID string
+		oldRemark                                   string
+		st, et                                      db.NullLocalTime
+		currStatus                                  int
+	)
+	err := h.store.ReadDB.QueryRowContext(ctx, `
+		SELECT l.id, l.employee_id, COALESCE(e.job_number,''), COALESCE(e.name,''), COALESCE(e.work_address,''),
+		       COALESCE(l.type,''), l.start_time, COALESCE(l.end_time, l.start_time), l.approval_status,
+		       COALESCE(l.process_instance_id,''), COALESCE(l.remark,'')
+		FROM hrm_attendance_leave l
+		LEFT JOIN hrm_employee e ON l.employee_id = e.id
+		WHERE l.id = ? AND l.tenant_id = ? AND l.deleted = 0
+		LIMIT 1`, req.ID, tenantID).Scan(&leaveID, &empID, &jobNo, &empName, &workAddr, &leaveType, &st, &et, &currStatus, &procID, &oldRemark)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "未找到可撤回的请假记录", "data": false})
+		return
+	}
+	if currStatus == 4 || currStatus == 3 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "该请假记录已处于取消或驳回状态，无需重复撤回", "data": false})
+		return
+	}
+
+	loc := db.ShanghaiLoc()
+	startTime := time.Time{}
+	if st.Valid {
+		startTime = st.Time.In(loc)
+	}
+	endTime := startTime
+	if et.Valid {
+		endTime = et.Time.In(loc)
+	}
+	if !startTime.IsZero() {
+		if closedYM, closedFac := h.findClosedMonthInRange(ctx, tenantID, workAddr, startTime, endTime); closedYM != "" {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": fmt.Sprintf("%s %s 已完成月结封档锁账，禁止撤回", closedFac, closedYM), "data": false})
+			return
+		}
+	}
+
+	operator := strings.TrimSpace(c.GetString("username"))
+	if operator == "" {
+		operator = "admin"
+	}
+	remark := strings.TrimSpace(req.Reason)
+	if remark == "" {
+		remark = "PC端手动撤回"
+	}
+
+	procID = strings.TrimSpace(procID)
+	if procID != "" && !strings.HasPrefix(procID, "ATT-") {
+		if rErr := h.revokeProxyApplication(ctx, tenantID, 0, procID, 3, operator, remark, true); rErr != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": rErr.Error(), "data": false})
+			return
+		}
+	} else {
+		var attLeaveID int64
+		if strings.HasPrefix(procID, "ATT-") {
+			attLeaveID, _ = strconv.ParseInt(strings.TrimPrefix(procID, "ATT-"), 10, 64)
+		}
+		recFac := workAddr
+		recEmpNo := jobNo
+		stStr := ""
+		if !startTime.IsZero() {
+			stStr = startTime.Format("2006-01-02 15:04:05")
+		}
+		if attLeaveID > 0 {
+			var rFac, rEmp, rSt string
+			if qErr := h.store.ReadDB.QueryRowContext(ctx, `
+				SELECT factory_name, employee_no, start_time
+				FROM attendance_leave_record
+				WHERE id = ? AND tenant_id = ? LIMIT 1`, attLeaveID, tenantID).Scan(&rFac, &rEmp, &rSt); qErr == nil {
+				recFac = rFac
+				recEmpNo = rEmp
+				stStr = rSt
+			}
+		}
+
+		var proxyID int64
+		if stStr != "" {
+			if recFac != "" && recEmpNo != "" {
+				_ = h.store.ReadDB.QueryRowContext(ctx, `
+					SELECT id FROM attendance_proxy_application
+					WHERE tenant_id = ? AND factory_name = ? AND employee_no = ? AND start_time = ? AND apply_type = 'LEAVE' AND deleted = 0
+					ORDER BY id DESC LIMIT 1`, tenantID, recFac, recEmpNo, stStr).Scan(&proxyID)
+			}
+			if proxyID == 0 && recEmpNo != "" {
+				stripped := attendance.StripFactoryPrefix(recEmpNo)
+				_ = h.store.ReadDB.QueryRowContext(ctx, `
+					SELECT id FROM attendance_proxy_application
+					WHERE tenant_id = ? AND (employee_no = ? OR employee_no = ?) AND start_time = ? AND apply_type = 'LEAVE' AND deleted = 0
+					ORDER BY id DESC LIMIT 1`, tenantID, recEmpNo, stripped, stStr).Scan(&proxyID)
+			}
+		}
+
+		if proxyID > 0 {
+			if rErr := h.revokeProxyApplication(ctx, tenantID, proxyID, "", 3, operator, remark, true); rErr != nil {
+				c.JSON(http.StatusOK, gin.H{"code": 400, "msg": rErr.Error(), "data": false})
+				return
+			}
+		} else {
+			if attLeaveID > 0 {
+				_, _ = h.store.ExecWrite(ctx, `
+					UPDATE attendance_leave_record
+					SET approval_status = 3, deleted = 1, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, attLeaveID, tenantID)
+			} else if stStr != "" && recEmpNo != "" {
+				_, _ = h.store.ExecWrite(ctx, `
+					UPDATE attendance_leave_record
+					SET approval_status = 3, deleted = 1, update_time = datetime('now', '+8 hours')
+					WHERE tenant_id = ? AND (employee_no = ? OR employee_no = ?) AND start_time = ? AND deleted = 0`,
+					tenantID, recEmpNo, attendance.StripFactoryPrefix(recEmpNo), stStr)
+			}
+			if h.useCase != nil && !startTime.IsZero() && recEmpNo != "" {
+				startD := time.Date(startTime.Year(), startTime.Month(), startTime.Day(), 0, 0, 0, 0, loc)
+				endD := time.Date(endTime.Year(), endTime.Month(), endTime.Day(), 0, 0, 0, 0, loc)
+				_, _ = h.useCase.Recalculate(ctx, attendance.RecalculateRequest{
+					TenantID:    tenantID,
+					StartDate:   startD,
+					EndDate:     endD,
+					EmployeeNo:  recEmpNo,
+					FactoryName: recFac,
+				})
+			}
+		}
+	}
+
+	auditNote := formatWithdrawAuditNote(3, operator, remark)
+	updatedRemark := appendRemarkNote(oldRemark, auditNote)
+	_, err = h.store.ExecWrite(ctx, `
+		UPDATE hrm_attendance_leave
+		SET approval_status = 4, deleted = 0, remark = ?, update_time = datetime('now', '+8 hours')
+		WHERE id = ? AND tenant_id = ?`, updatedRemark, leaveID, tenantID)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "请假记录已撤回并完成考勤重算", "data": true})
 }
 
 // PageProxyApplications GET /admin-api/attendance/proxy-apply/page
@@ -2271,13 +2539,19 @@ func (h *AttendanceUIHandler) CreateProxyApplication(c *gin.Context) {
 		if hours <= 0 && et.After(st) {
 			hours = et.Sub(st).Hours()
 		}
+		stStr := st.In(loc).Format("2006-01-02 15:04:05")
+		etStr := et.In(loc).Format("2006-01-02 15:04:05")
 		_, _ = h.store.ExecWrite(c.Request.Context(), `
 			INSERT INTO attendance_proxy_application
 			(tenant_id, factory_name, employee_no, employee_name, apply_type, leave_type, start_time, end_time, hours, reason, applicant_name, feishu_instance_code, approval_status, applied_to_attendance, deleted)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,0)`,
 			tenantID, resolvedFactory, resolvedNo, resolvedName, applyType, leaveType,
-			st.In(loc).Format("2006-01-02 15:04:05"), et.In(loc).Format("2006-01-02 15:04:05"),
+			stStr, etStr,
 			hours, req.Reason, applicant, instCode)
+
+		if applyType == ProxyApplyLeave {
+			h.syncSingleLeaveToHrm(c.Request.Context(), tenantID, resolvedFactory, resolvedNo, resolvedName, leaveType, stStr, etStr, hours, req.Reason, instCode, 1, 0)
+		}
 
 		c.JSON(http.StatusOK, gin.H{
 			"code": 0,

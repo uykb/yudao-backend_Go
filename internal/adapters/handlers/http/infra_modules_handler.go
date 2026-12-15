@@ -191,7 +191,23 @@ func RecordAPIErrorLog(store *db.Store, entry APIErrorLogEntry) {
 	}
 }
 
-// ErrorLogMiddleware 轻量异常日志采集中间件（仅捕获 5xx / 403 / 异常写请求 / 外部回调异常，不记录常规 GET 访问）
+func isClientDisconnectErr(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, kw := range []string{
+		"http2: stream closed",
+		"context canceled",
+		"broken pipe",
+		"connection reset by peer",
+		"client disconnected",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrorLogMiddleware 轻量异常日志采集中间件（仅捕获 5xx / 403 / 已知业务路由异常写请求 / 外部回调异常，过滤公网扫描器探测与客户端断流）
 func ErrorLogMiddleware(store *db.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
@@ -208,10 +224,12 @@ func ErrorLogMiddleware(store *db.Store) gin.HandlerFunc {
 
 		status := c.Writer.Status()
 		isWebhookOrCallback := strings.Contains(path, "webhook") || strings.Contains(path, "hik-push")
+		isKnownAPIPath := strings.HasPrefix(path, "/admin-api/") || strings.HasPrefix(path, "/attendance/") || isWebhookOrCallback
+		hasActionableErr := len(c.Errors) > 0 && (status >= 500 || !isClientDisconnectErr(c.Errors.String()))
 		shouldRecord := status >= 500 ||
 			status == http.StatusForbidden ||
-			(status == http.StatusBadRequest && (c.Request.Method != http.MethodGet || isWebhookOrCallback)) ||
-			len(c.Errors) > 0
+			(status == http.StatusBadRequest && isKnownAPIPath && (c.Request.Method != http.MethodGet || isWebhookOrCallback)) ||
+			hasActionableErr
 		if !shouldRecord {
 			return
 		}
