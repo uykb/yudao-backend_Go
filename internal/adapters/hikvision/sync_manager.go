@@ -474,16 +474,25 @@ func (s *Service) PullPersonsFromHikvision(ctx context.Context, tenantID int64, 
 		FactoryName: fName,
 	}
 
+	rootDepartNo := ""
+	if cfg, _ := s.getRawConfigByFactory(ctx, tenantID, fCode); cfg != nil {
+		rootDepartNo = strings.TrimSpace(cfg.RootDepartNo)
+	}
+	if rootDepartNo == "" {
+		if root, dErr := s.DiscoverRootDepart(ctx, tenantID, fCode); dErr == nil && root != nil {
+			rootDepartNo = strings.TrimSpace(root.DepartNo)
+		}
+	}
+	if rootDepartNo == "" {
+		return nil, errors.New("未探测到海康根组织编号，请先执行根组织探测")
+	}
+
 	size := 100
 	for page := 1; page <= 50; page++ {
-		rawData, err := s.callHikAPI(ctx, tenantID, fCode, "POST", "/team/v1/person/page", map[string]interface{}{
-			"page": page,
-			"size": size,
-		}, true)
-		if err != nil && (strings.Contains(err.Error(), "405") || strings.Contains(err.Error(), "400021")) {
-			qPath := "/team/v1/person/page?page=" + strconv.Itoa(page) + "&size=" + url.QueryEscape(strconv.Itoa(size))
-			rawData, err = s.callHikAPI(ctx, tenantID, fCode, "GET", qPath, nil, true)
-		}
+		qPath := "/team/v1/person/page?departNo=" + url.QueryEscape(rootDepartNo) +
+			"&page=" + strconv.Itoa(page) +
+			"&size=" + strconv.Itoa(size)
+		rawData, err := s.callHikAPI(ctx, tenantID, fCode, "GET", qPath, nil, true)
 		if err != nil {
 			if page == 1 {
 				return nil, err
@@ -519,6 +528,9 @@ func (s *Service) PullPersonsFromHikvision(ctx context.Context, tenantID int64, 
 
 			departNo := getString(item, "departNo")
 			deptName := getString(item, "departName")
+			if deptName == "" {
+				deptName = getString(item, "pathName")
+			}
 			phone := getString(item, "phone")
 			if phone == "" {
 				phone = getString(item, "mobile")

@@ -79,7 +79,7 @@ func (s *Service) doHikHTTP(ctx context.Context, method, fullURL, appToken, user
 
 func (s *Service) exchangeUserToken(
 	ctx context.Context,
-	baseURL, appToken, appKey, userName, password, redirectURL string,
+	baseURL, appToken, appKey, userName, password, redirectURL, factoryCode string,
 	privKey *rsa.PrivateKey,
 ) (string, time.Duration, string) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -131,19 +131,33 @@ func (s *Service) exchangeUserToken(
 		return "", 0, "海康授权响应未返回有效授权码"
 	}
 
-	code2TokenURL := baseURL + "/auth/third/code2Token?code=" + url.QueryEscape(authCode)
-	tokRespBytes, err := s.doHikHTTP(ctx, http.MethodGet, code2TokenURL, appToken, "", nil)
-	if err != nil {
-		return "", 0, "换取 User-Access-Token 失败: " + err.Error()
-	}
-
+	rawQuery := "authCode=" + url.QueryEscape(authCode)
+	useEncQuery := strings.EqualFold(normalizeFactoryCode(factoryCode), "AOTOU") && privKey != nil
 	var tokEnv struct {
 		Code int             `json:"code"`
 		Msg  string          `json:"msg"`
 		Data json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(tokRespBytes, &tokEnv); err != nil {
-		return "", 0, "海康 User-Access-Token 响应解析失败"
+	for attempt := 0; attempt < 2; attempt++ {
+		code2TokenURL := baseURL + "/auth/third/code2Token?" + rawQuery
+		if useEncQuery && privKey != nil {
+			encQuery, encErr := RSAEncryptPrivateBase64(privKey, "authCode="+authCode)
+			if encErr == nil {
+				code2TokenURL = baseURL + "/auth/third/code2Token?querySecret=" + url.QueryEscape(encQuery)
+			}
+		}
+		tokRespBytes, err := s.doHikHTTP(ctx, http.MethodGet, code2TokenURL, appToken, "", nil)
+		if err != nil {
+			return "", 0, "换取 User-Access-Token 失败: " + err.Error()
+		}
+		if err := json.Unmarshal(tokRespBytes, &tokEnv); err != nil {
+			return "", 0, "海康 User-Access-Token 响应解析失败"
+		}
+		if tokEnv.Code == 400022 && privKey != nil && !useEncQuery {
+			useEncQuery = true
+			continue
+		}
+		break
 	}
 	if tokEnv.Code != 0 {
 		return "", 0, fmt.Sprintf("换取 User-Access-Token 失败: %s (code: %d)", tokEnv.Msg, tokEnv.Code)
@@ -163,14 +177,19 @@ func (s *Service) exchangeUserToken(
 	}
 
 	expiresIn := getInt(tokMap, "expiresIn", 0)
-	ttl := 90 * time.Minute
+	ttl := 12 * time.Hour
 	if expiresIn > 300 {
 		ttl = time.Duration(expiresIn)*time.Second - 5*time.Minute
+	} else if expiresIn >= 12 {
+		ttl = 12 * time.Hour
 	} else if expiresIn > 1 {
 		ttl = time.Duration(expiresIn-1) * time.Hour
 	}
-	if ttl < 5*time.Minute {
-		ttl = 30 * time.Minute
+	if ttl < 10*time.Minute {
+		ttl = 10 * time.Minute
+	}
+	if ttl > 24*time.Hour {
+		ttl = 24 * time.Hour
 	}
 	return userToken, ttl, ""
 }
@@ -208,7 +227,7 @@ func (s *Service) GetUserAccessToken(ctx context.Context, tenantID int64, factor
 	}
 	privKey := parseHikPrivateKey(cfg)
 	userToken, ttl, errMsg := s.exchangeUserToken(
-		ctx, baseURL, appToken, cfg.AppKey, cfg.AuthUsername, cfg.AuthPassword, cfg.AuthRedirectURL, privKey,
+		ctx, baseURL, appToken, cfg.AppKey, cfg.AuthUsername, cfg.AuthPassword, cfg.AuthRedirectURL, fCode, privKey,
 	)
 	if errMsg != "" || userToken == "" {
 		return "", cfg, errors.New(errMsg)
@@ -268,6 +287,17 @@ func (s *Service) callHikAPI(
 		fullURL := baseURL + path
 		privKey := parseHikPrivateKey(cfg)
 		useEncrypted := (strings.EqualFold(fCode, "AOTOU") || forceEncrypt) && privKey != nil
+		if method == http.MethodGet && useEncrypted && privKey != nil {
+			if idx := strings.Index(path, "?"); idx >= 0 {
+				basePath := path[:idx]
+				rawQuery := path[idx+1:]
+				if rawQuery != "" {
+					if encQuery, encErr := RSAEncryptPrivateBase64(privKey, rawQuery); encErr == nil {
+						fullURL = baseURL + basePath + "?querySecret=" + url.QueryEscape(encQuery)
+					}
+				}
+			}
+		}
 
 		var bodyBytes []byte
 		if payload != nil && method != http.MethodGet {

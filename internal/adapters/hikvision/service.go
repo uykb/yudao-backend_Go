@@ -496,7 +496,7 @@ func (s *Service) TestConnection(ctx context.Context, tenantID int64, req Config
 	userTokenOk := false
 	userTokenMsg := "未配置团队管理员账号/回调地址，跳过 User-Access-Token 检测"
 	if authUser != "" && authPwd != "" && authRedirect != "" {
-		uTok, _, uErr := s.exchangeUserToken(ctx, baseURL, appToken, appKey, authUser, authPwd, authRedirect, privKey)
+		uTok, _, uErr := s.exchangeUserToken(ctx, baseURL, appToken, appKey, authUser, authPwd, authRedirect, fCode, privKey)
 		if uErr == "" && uTok != "" {
 			userTokenOk = true
 			userTokenMsg = "User-Access-Token 授权成功（支持人员/组织/凭证同步）"

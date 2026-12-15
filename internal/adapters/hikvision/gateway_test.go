@@ -114,10 +114,13 @@ func TestHikGateway_UserTokenCacheRetryAndAOTOURSA(t *testing.T) {
 				"data": encryptWithPubBase64(t, &priv.PublicKey, `{"authCode":"code-`+string(rune('0'+n))+`"}`),
 			})
 		case "/auth/third/code2Token":
-			ut := "ut-fresh-" + strings.TrimPrefix(r.URL.Query().Get("code"), "code-")
+			if r.URL.Query().Get("querySecret") == "" {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 400022, "msg": "require querySecret"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
-				"data": encryptWithPubBase64(t, &priv.PublicKey, `{"userAccessToken":"`+ut+`","expiresIn":7200}`),
+				"data": encryptWithPubBase64(t, &priv.PublicKey, `{"userAccessToken":"ut-fresh-1","expiresIn":30}`),
 			})
 		case "/team/v1/depart/getDepartDetail":
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -189,9 +192,13 @@ func TestHikSyncLifecycle_CreateUpdateFailAndRevokeAndPull(t *testing.T) {
 				"data": map[string]interface{}{"authCode": "xh-code"},
 			})
 		case "/auth/third/code2Token":
+			if r.URL.Query().Get("authCode") != "xh-code" {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 100903, "msg": "bad authCode"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
-				"data": map[string]interface{}{"userAccessToken": "ut-xh", "expiresIn": 7200},
+				"data": map[string]interface{}{"userAccessToken": "ut-xh", "expiresIn": 30},
 			})
 		case "/team/v1/depart/getDepartDetail":
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -219,13 +226,15 @@ func TestHikSyncLifecycle_CreateUpdateFailAndRevokeAndPull(t *testing.T) {
 			revokedTypes = append(revokedTypes, int(body["type"].(float64)))
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "msg": "ok"})
 		case "/team/v1/person/page":
+			if r.Method != http.MethodGet || r.URL.Query().Get("departNo") != "BM_XH_ROOT" {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 400014, "msg": "missing departNo"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"code": 0,
-				"data": map[string]interface{}{
-					"list": []map[string]interface{}{
-						{"personNo": "P_1001", "personName": "张三", "jobNumber": "1001", "departNo": "BM_XH_WORK1", "cardNo": "C888999"},
-						{"personNo": "P_2002", "personName": "李四", "jobNumber": "2002", "departNo": "BM_XH_ROOT", "phone": "13900001111"},
-					},
+				"data": []map[string]interface{}{
+					{"personNo": "P_1001", "personName": "张三", "jobNumber": "1001", "departNo": "BM_XH_WORK1", "pathName": "吹瓶车间", "cardNo": "C888999"},
+					{"personNo": "P_2002", "personName": "李四", "jobNumber": "2002", "departNo": "BM_XH_ROOT", "pathName": "广州耀威", "phone": "13900001111"},
 				},
 			})
 		default:
