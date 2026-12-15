@@ -1272,14 +1272,12 @@ func (s *Service) ensureEmployee(
 		return existingNo
 	}
 
-	if strings.TrimSpace(deptName) == "" {
-		deptName = "耀威车间"
-	}
+	resolvedDeptID, resolvedDeptName := s.resolveSystemDeptForEmployee(ctx, tenantID, name, factoryName, deptName)
 	_, _ = s.store.ExecWrite(ctx, `
 		INSERT INTO attendance_employee
-		(tenant_id, employee_no, name, factory_name, dept_name, face_url, hik_person_no, sync_status, gender, status, entry_date, deleted)
-		VALUES (?,?,?,?,?,?,?,1,1,0,?,0)`,
-		tenantID, prefixedNo, name, factoryName, deptName, faceURL, personNo, curDate.In(s.loc).Format("2006-01-02"))
+		(tenant_id, employee_no, name, factory_name, dept_id, dept_name, face_url, hik_person_no, sync_status, gender, status, entry_date, deleted)
+		VALUES (?,?,?,?,?,?,?,?,1,1,0,?,0)`,
+		tenantID, prefixedNo, name, factoryName, resolvedDeptID, resolvedDeptName, faceURL, personNo, curDate.In(s.loc).Format("2006-01-02"))
 	return prefixedNo
 }
 

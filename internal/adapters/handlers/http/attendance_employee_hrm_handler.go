@@ -12,8 +12,152 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"yw-attendance-engine/internal/adapters/db"
+	"yw-attendance-engine/internal/adapters/hikvision"
 	"yw-attendance-engine/internal/domain/attendance"
 )
+
+func normalizeRemarkPost(remark string) string {
+	trimmed := strings.TrimSpace(remark)
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(trimmed, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	parts := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if t := strings.TrimSpace(ln); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, " / ")
+}
+
+func resolvePostNameFromRemark(remark string) string {
+	p := normalizeRemarkPost(remark)
+	if p == "" || hikvision.IsPlaceholderHikDeptName(p) {
+		return "车间员工"
+	}
+	return p
+}
+
+func normalizeInputPostToRemark(postInput string) (remark string, postName string) {
+	p := normalizeRemarkPost(postInput)
+	if p == "" || p == "车间员工" {
+		return "", "车间员工"
+	}
+	return p, p
+}
+
+func (h *AttendanceUIHandler) expandDeptDescendantIDs(ctx context.Context, tenantID, rootDeptID int64) []int64 {
+	if rootDeptID <= 0 {
+		return nil
+	}
+	rows, err := h.store.ReadDB.QueryContext(ctx, `
+		SELECT id, parent_id FROM system_dept
+		WHERE tenant_id = ? AND deleted = 0`, tenantID)
+	if err != nil {
+		return []int64{rootDeptID}
+	}
+	defer rows.Close()
+
+	children := make(map[int64][]int64)
+	for rows.Next() {
+		var id, parentID int64
+		if scanErr := rows.Scan(&id, &parentID); scanErr == nil {
+			children[parentID] = append(children[parentID], id)
+		}
+	}
+
+	seen := map[int64]bool{rootDeptID: true}
+	queue := []int64{rootDeptID}
+	res := []int64{rootDeptID}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, ch := range children[cur] {
+			if !seen[ch] {
+				seen[ch] = true
+				res = append(res, ch)
+				queue = append(queue, ch)
+			}
+		}
+	}
+	return res
+}
+
+func (h *AttendanceUIHandler) resolveDeptByIDOrFactory(ctx context.Context, tenantID, deptID int64, deptName, factoryName string) (int64, string) {
+	if deptID > 0 {
+		var name string
+		err := h.store.ReadDB.QueryRowContext(ctx, `
+			SELECT name FROM system_dept
+			WHERE id = ? AND tenant_id = ? AND deleted = 0
+			LIMIT 1`, deptID, tenantID).Scan(&name)
+		if err == nil && strings.TrimSpace(name) != "" {
+			return deptID, strings.TrimSpace(name)
+		}
+	}
+
+	cleanName := strings.TrimSpace(deptName)
+	if cleanName != "" && !hikvision.IsPlaceholderHikDeptName(cleanName) {
+		var foundID int64
+		var foundName string
+		err := h.store.ReadDB.QueryRowContext(ctx, `
+			SELECT id, name FROM system_dept
+			WHERE tenant_id = ? AND deleted = 0 AND name = ?
+			LIMIT 1`, tenantID, cleanName).Scan(&foundID, &foundName)
+		if err == nil && foundID > 0 {
+			return foundID, strings.TrimSpace(foundName)
+		}
+		return 0, cleanName
+	}
+
+	targetName := "新和生产部"
+	if strings.Contains(factoryName, "鳌头") {
+		targetName = "鳌头生产部"
+	}
+	var fallbackID int64
+	var fallbackName string
+	err := h.store.ReadDB.QueryRowContext(ctx, `
+		SELECT id, name FROM system_dept
+		WHERE tenant_id = ? AND deleted = 0 AND name = ?
+		LIMIT 1`, tenantID, targetName).Scan(&fallbackID, &fallbackName)
+	if err == nil && fallbackID > 0 {
+		return fallbackID, strings.TrimSpace(fallbackName)
+	}
+	return 0, targetName
+}
+
+func appendDeptIDInClause(where string, args []interface{}, col string, deptIDs []int64) (string, []interface{}) {
+	if len(deptIDs) == 0 {
+		return where, args
+	}
+	placeholders := strings.Repeat("?,", len(deptIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	where += fmt.Sprintf(" AND %s IN (%s)", col, placeholders)
+	for _, id := range deptIDs {
+		args = append(args, id)
+	}
+	return where, args
+}
+
+func dedupePositiveIDs(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= 500 {
+			break
+		}
+	}
+	return out
+}
 
 func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	tenantID := getTenantID(c)
@@ -34,52 +178,73 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 	factory := strings.TrimSpace(c.Query("factoryName"))
 	card := strings.TrimSpace(c.Query("cardNumber"))
 	statusStr := strings.TrimSpace(c.Query("status"))
+	deptIDParam, _ := strconv.ParseInt(strings.TrimSpace(c.Query("deptId")), 10, 64)
+	postQ := strings.TrimSpace(c.Query("postName"))
+	if postQ == "" {
+		postQ = strings.TrimSpace(c.Query("remark"))
+	}
 
-	where := "WHERE tenant_id = ? AND deleted = 0"
+	where := "WHERE e.tenant_id = ? AND e.deleted = 0"
 	args := []interface{}{tenantID}
 
 	if empNo != "" {
-		where += " AND (employee_no = ? OR employee_no = 'a' || ? OR employee_no = 'x' || ?)"
+		where += " AND (e.employee_no = ? OR e.employee_no = 'a' || ? OR e.employee_no = 'x' || ?)"
 		args = append(args, empNo, empNo, empNo)
 	}
 	if name != "" {
-		where += " AND name LIKE ?"
+		where += " AND e.name LIKE ?"
 		args = append(args, "%"+name+"%")
 	}
 	if factory != "" {
 		if strings.Contains(factory, "鳌头") {
-			where += " AND factory_name LIKE ?"
+			where += " AND e.factory_name LIKE ?"
 			args = append(args, "%鳌头%")
 		} else if strings.Contains(factory, "新和") {
-			where += " AND factory_name LIKE ?"
+			where += " AND e.factory_name LIKE ?"
 			args = append(args, "%新和%")
 		} else {
-			where += " AND factory_name = ?"
+			where += " AND e.factory_name = ?"
 			args = append(args, factory)
 		}
 	}
 	if card != "" {
-		where += " AND card_number LIKE ?"
+		where += " AND e.card_number LIKE ?"
 		args = append(args, "%"+card+"%")
 	}
 	if statusStr != "" {
 		if st, err := strconv.Atoi(statusStr); err == nil {
-			where += " AND status = ?"
+			where += " AND e.status = ?"
 			args = append(args, st)
+		}
+	}
+	if deptIDParam > 0 {
+		deptIDs := h.expandDeptDescendantIDs(c.Request.Context(), tenantID, deptIDParam)
+		where, args = appendDeptIDInClause(where, args, "COALESCE(e.dept_id,0)", deptIDs)
+	}
+	if postQ != "" {
+		if postQ == "车间员工" {
+			where += " AND (e.remark LIKE ? OR TRIM(COALESCE(e.remark,'')) = '')"
+			args = append(args, "%"+postQ+"%")
+		} else {
+			where += " AND e.remark LIKE ?"
+			args = append(args, "%"+postQ+"%")
 		}
 	}
 
 	var total int64
-	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_employee "+where, args...).Scan(&total)
+	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM attendance_employee e "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
-		SELECT id, employee_no, name, factory_name, COALESCE(dept_id,0), COALESCE(dept_name,''),
-		       COALESCE(card_number,''), COALESCE(face_id,''), COALESCE(face_url,''), COALESCE(hik_person_no,''),
-		       COALESCE(hik_depart_no,''), COALESCE(hik_face_synced,0), COALESCE(hik_card_synced,0),
-		       COALESCE(sync_status,0), COALESCE(sync_error,''), COALESCE(gender,1), COALESCE(mobile,''),
-		       COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
-		FROM attendance_employee %s
-		ORDER BY id DESC
+		SELECT e.id, e.employee_no, e.name, e.factory_name, COALESCE(e.dept_id,0),
+		       COALESCE(NULLIF(d.name,''), e.dept_name, ''),
+		       COALESCE(e.card_number,''), COALESCE(e.face_id,''), COALESCE(e.face_url,''), COALESCE(e.hik_person_no,''),
+		       COALESCE(e.hik_depart_no,''), COALESCE(e.hik_face_synced,0), COALESCE(e.hik_card_synced,0),
+		       COALESCE(e.sync_status,0), COALESCE(e.sync_error,''), COALESCE(e.gender,1), COALESCE(e.mobile,''),
+		       COALESCE(e.id_card,''), COALESCE(e.status,0), e.entry_date, COALESCE(e.remark,'')
+		FROM attendance_employee e
+		LEFT JOIN system_dept d ON e.dept_id = d.id AND d.deleted = 0
+		%s
+		ORDER BY e.id DESC
 		LIMIT ? OFFSET ?`, where)
 	args = append(args, pageSize, offset)
 
@@ -105,6 +270,7 @@ func (h *AttendanceUIHandler) PageEmployee(c *gin.Context) {
 				"factoryName":   fName,
 				"deptId":        deptID,
 				"deptName":      dName,
+				"postName":      resolvePostNameFromRemark(remark),
 				"cardNumber":    cardNo,
 				"faceId":        faceID,
 				"faceUrl":       faceURL,
@@ -161,24 +327,28 @@ func (h *AttendanceUIHandler) ListActiveEmployees(c *gin.Context) {
 func (h *AttendanceUIHandler) GetEmployee(c *gin.Context) {
 	tenantID := getTenantID(c)
 	id, _ := strconv.ParseInt(c.Query("id"), 10, 64)
+	var deptID int64
 	var eNo, name, fName, dName, card, faceID, faceURL, personNo, hikDeptNo, syncErr, mobile, idCard, remark string
 	var faceSynced, cardSynced, syncStatus, gender, status int
 	var entry db.NullLocalTime
 	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
-		SELECT employee_no, name, factory_name, COALESCE(dept_name,''), COALESCE(card_number,''),
-		       COALESCE(face_id,''), COALESCE(face_url,''), COALESCE(hik_person_no,''),
-		       COALESCE(hik_depart_no,''), COALESCE(hik_face_synced,0), COALESCE(hik_card_synced,0),
-		       COALESCE(sync_status,0), COALESCE(sync_error,''), COALESCE(gender,1),
-		       COALESCE(mobile,''), COALESCE(id_card,''), COALESCE(status,0), entry_date, COALESCE(remark,'')
-		FROM attendance_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(
-		&eNo, &name, &fName, &dName, &card, &faceID, &faceURL, &personNo,
+		SELECT e.employee_no, e.name, e.factory_name, COALESCE(e.dept_id,0), COALESCE(NULLIF(d.name,''), e.dept_name, ''), COALESCE(e.card_number,''),
+		       COALESCE(e.face_id,''), COALESCE(e.face_url,''), COALESCE(e.hik_person_no,''),
+		       COALESCE(e.hik_depart_no,''), COALESCE(e.hik_face_synced,0), COALESCE(e.hik_card_synced,0),
+		       COALESCE(e.sync_status,0), COALESCE(e.sync_error,''), COALESCE(e.gender,1),
+		       COALESCE(e.mobile,''), COALESCE(e.id_card,''), COALESCE(e.status,0), e.entry_date, COALESCE(e.remark,'')
+		FROM attendance_employee e
+		LEFT JOIN system_dept d ON e.dept_id = d.id AND d.deleted = 0
+		WHERE e.id = ? AND e.tenant_id = ? AND e.deleted = 0`, id, tenantID).Scan(
+		&eNo, &name, &fName, &deptID, &dName, &card, &faceID, &faceURL, &personNo,
 		&hikDeptNo, &faceSynced, &cardSynced, &syncStatus, &syncErr, &gender, &mobile, &idCard, &status, &entry, &remark)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": nil})
 		return
 	}
 	item := gin.H{
-		"id": id, "employeeNo": eNo, "name": name, "factoryName": fName, "deptName": dName,
+		"id": id, "employeeNo": eNo, "name": name, "factoryName": fName, "deptId": deptID, "deptName": dName,
+		"postName": resolvePostNameFromRemark(remark),
 		"cardNumber": card, "faceId": faceID, "faceUrl": faceURL, "hikPersonNo": personNo,
 		"hikDepartNo": hikDeptNo, "hikFaceSynced": faceSynced != 0, "hikCardSynced": cardSynced != 0,
 		"syncStatus": syncStatus, "syncError": syncErr, "gender": gender,
@@ -196,6 +366,7 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 		EmployeeNo  string `json:"employeeNo"`
 		Name        string `json:"name"`
 		FactoryName string `json:"factoryName"`
+		DeptID      int64  `json:"deptId"`
 		DeptName    string `json:"deptName"`
 		CardNumber  string `json:"cardNumber"`
 		FaceID      string `json:"faceId"`
@@ -238,15 +409,16 @@ func (h *AttendanceUIHandler) CreateEmployee(c *gin.Context) {
 	if strings.TrimSpace(req.EntryDate) != "" {
 		entryVal = strings.TrimSpace(req.EntryDate)
 	}
+	resolvedDeptID, resolvedDeptName := h.resolveDeptByIDOrFactory(c.Request.Context(), tenantID, req.DeptID, req.DeptName, req.FactoryName)
 
 	newID, err := h.store.WriteQueryRowInt64(c.Request.Context(), `
 		INSERT INTO attendance_employee
-		(tenant_id, employee_no, name, factory_name, dept_name, card_number, face_id, face_url,
+		(tenant_id, employee_no, name, factory_name, dept_id, dept_name, card_number, face_id, face_url,
 		 gender, mobile, id_card, status, entry_date, remark, deleted)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
 		RETURNING id`,
 		tenantID, formattedEmpNo, strings.TrimSpace(req.Name), req.FactoryName,
-		req.DeptName, req.CardNumber, req.FaceID, req.FaceURL, req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, req.Remark,
+		resolvedDeptID, resolvedDeptName, req.CardNumber, req.FaceID, req.FaceURL, req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, strings.TrimSpace(req.Remark),
 	)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
@@ -271,6 +443,7 @@ func (h *AttendanceUIHandler) UpdateEmployee(c *gin.Context) {
 		EmployeeNo  string `json:"employeeNo"`
 		Name        string `json:"name"`
 		FactoryName string `json:"factoryName"`
+		DeptID      int64  `json:"deptId"`
 		DeptName    string `json:"deptName"`
 		CardNumber  string `json:"cardNumber"`
 		FaceID      string `json:"faceId"`
@@ -302,13 +475,14 @@ func (h *AttendanceUIHandler) UpdateEmployee(c *gin.Context) {
 	if strings.TrimSpace(req.EntryDate) != "" {
 		entryVal = strings.TrimSpace(req.EntryDate)
 	}
+	resolvedDeptID, resolvedDeptName := h.resolveDeptByIDOrFactory(c.Request.Context(), tenantID, req.DeptID, req.DeptName, req.FactoryName)
 	_, err := h.store.ExecWrite(c.Request.Context(), `
 		UPDATE attendance_employee
-		SET employee_no=?, name=?, factory_name=?, dept_name=?, card_number=?, face_id=?, face_url=?,
+		SET employee_no=?, name=?, factory_name=?, dept_id=?, dept_name=?, card_number=?, face_id=?, face_url=?,
 		    gender=?, mobile=?, id_card=?, status=?, entry_date=?, remark=?, update_time=datetime('now', '+8 hours')
 		WHERE id=? AND tenant_id=? AND deleted=0`,
-		formattedEmpNo, req.Name, req.FactoryName, req.DeptName, req.CardNumber, req.FaceID, req.FaceURL,
-		req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, req.Remark, req.ID, tenantID)
+		formattedEmpNo, req.Name, req.FactoryName, resolvedDeptID, resolvedDeptName, req.CardNumber, req.FaceID, req.FaceURL,
+		req.Gender, req.Mobile, req.IDCard, req.Status, entryVal, strings.TrimSpace(req.Remark), req.ID, tenantID)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
 		return
@@ -461,11 +635,17 @@ func (h *AttendanceUIHandler) syncSingleEmployeeToHrm(ctx context.Context, tenan
 	var resolvedDeptID interface{}
 	if deptID.Valid && deptID.Int64 > 0 {
 		resolvedDeptID = deptID.Int64
+	} else {
+		fallbackDeptID, fallbackDeptName := h.resolveDeptByIDOrFactory(ctx, tenantID, 0, dName, fName)
+		if fallbackDeptID > 0 {
+			resolvedDeptID = fallbackDeptID
+			_, _ = h.store.ExecWrite(ctx, `
+				UPDATE attendance_employee SET dept_id = ?, dept_name = ?, update_time = datetime('now', '+8 hours')
+				WHERE id = ? AND tenant_id = ? AND COALESCE(dept_id,0) = 0`,
+				fallbackDeptID, fallbackDeptName, attEmpID, tenantID)
+		}
 	}
-	postName := dName
-	if strings.TrimSpace(postName) == "" {
-		postName = fName
-	}
+	postName := resolvePostNameFromRemark(remark)
 	entryStatus := 1 // 在职
 	if status == 1 {
 		entryStatus = 4 // 离职
@@ -636,6 +816,8 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 	if factory == "" {
 		factory = strings.TrimSpace(c.Query("workAddress"))
 	}
+	deptIDParam, _ := strconv.ParseInt(strings.TrimSpace(c.Query("deptId")), 10, 64)
+	postQ := strings.TrimSpace(c.Query("postName"))
 
 	where := "WHERE h.tenant_id = ? AND h.deleted = 0"
 	args := []interface{}{tenantID}
@@ -660,13 +842,26 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 			args = append(args, factory)
 		}
 	}
+	if deptIDParam > 0 {
+		deptIDs := h.expandDeptDescendantIDs(c.Request.Context(), tenantID, deptIDParam)
+		where, args = appendDeptIDInClause(where, args, "COALESCE(h.dept_id,0)", deptIDs)
+	}
+	if postQ != "" {
+		if postQ == "车间员工" {
+			where += " AND (h.post_name LIKE ? OR h.remark LIKE ? OR TRIM(COALESCE(h.post_name,'')) = '')"
+			args = append(args, "%"+postQ+"%", "%"+postQ+"%")
+		} else {
+			where += " AND (h.post_name LIKE ? OR h.remark LIKE ?)"
+			args = append(args, "%"+postQ+"%", "%"+postQ+"%")
+		}
+	}
 
 	var total int64
 	_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM hrm_employee h "+where, args...).Scan(&total)
 
 	query := fmt.Sprintf(`
 		SELECT h.id, h.name, COALESCE(h.job_number,''), COALESCE(h.dept_id,0),
-		       COALESCE(d.name, h.post_name, ''), COALESCE(h.post_name,''),
+		       COALESCE(d.name, ''), COALESCE(h.post_name,''),
 		       COALESCE(h.mobile,''), COALESCE(h.sex,1), COALESCE(h.entry_status,1),
 		       COALESCE(h.work_city,'广州'), COALESCE(h.work_address,''), h.entry_time, COALESCE(h.remark,'')
 		FROM hrm_employee h
@@ -695,6 +890,10 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 			if entryStatus == 4 {
 				uiStatus = 1 // 1=离职
 			}
+			resolvedPost := normalizeRemarkPost(postName)
+			if resolvedPost == "" || hikvision.IsPlaceholderHikDeptName(resolvedPost) {
+				resolvedPost = resolvePostNameFromRemark(remark)
+			}
 			item := gin.H{
 				"id":          id,
 				"name":        empName,
@@ -702,7 +901,7 @@ func (h *AttendanceUIHandler) PageHrmEmployee(c *gin.Context) {
 				"jobNumber":   jobNo,
 				"deptId":      deptID,
 				"deptName":    deptName,
-				"postName":    postName,
+				"postName":    resolvedPost,
 				"mobile":      mobile,
 				"gender":      sex,
 				"sex":         sex,
@@ -731,4 +930,278 @@ func nullIfBlank(s string) interface{} {
 		return nil
 	}
 	return strings.TrimSpace(s)
+}
+
+func (h *AttendanceUIHandler) lookupSystemDeptName(ctx context.Context, tenantID, deptID int64) (string, bool) {
+	if deptID <= 0 {
+		return "", false
+	}
+	var name string
+	err := h.store.ReadDB.QueryRowContext(ctx, `
+		SELECT name FROM system_dept WHERE id = ? AND tenant_id = ? AND deleted = 0 LIMIT 1`,
+		deptID, tenantID).Scan(&name)
+	if err != nil || strings.TrimSpace(name) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(name), true
+}
+
+// BatchUpdateAttendanceEmployeeOrg PUT /admin-api/attendance/employee/batch-update-org
+func (h *AttendanceUIHandler) BatchUpdateAttendanceEmployeeOrg(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		IDs        []int64 `json:"ids"`
+		UpdateDept bool    `json:"updateDept"`
+		DeptID     int64   `json:"deptId"`
+		UpdatePost bool    `json:"updatePost"`
+		PostName   string  `json:"postName"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误", "data": 0})
+		return
+	}
+	validIDs := dedupePositiveIDs(req.IDs)
+	if len(validIDs) == 0 || (!req.UpdateDept && !req.UpdatePost) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请选择员工并指定需要修改的部门或岗位", "data": 0})
+		return
+	}
+
+	var deptName string
+	if req.UpdateDept {
+		var ok bool
+		deptName, ok = h.lookupSystemDeptName(c.Request.Context(), tenantID, req.DeptID)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "所选部门不存在", "data": 0})
+			return
+		}
+	}
+	remarkVal, resolvedPost := normalizeInputPostToRemark(req.PostName)
+
+	var affected int64
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		for _, id := range validIDs {
+			var empNo string
+			if qErr := tx.QueryRowContext(c.Request.Context(), `
+				SELECT COALESCE(employee_no,'') FROM attendance_employee
+				WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(&empNo); qErr != nil {
+				continue
+			}
+			switch {
+			case req.UpdateDept && req.UpdatePost:
+				if _, e := tx.ExecContext(c.Request.Context(), `
+					UPDATE attendance_employee
+					SET dept_id = ?, dept_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, req.DeptID, deptName, remarkVal, id, tenantID); e != nil {
+					return e
+				}
+				if strings.TrimSpace(empNo) != "" {
+					if _, e := tx.ExecContext(c.Request.Context(), `
+						UPDATE hrm_employee
+						SET dept_id = ?, post_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+						WHERE tenant_id = ? AND deleted = 0 AND job_number = ?`, req.DeptID, resolvedPost, remarkVal, tenantID, empNo); e != nil {
+						return e
+					}
+				}
+			case req.UpdateDept:
+				if _, e := tx.ExecContext(c.Request.Context(), `
+					UPDATE attendance_employee
+					SET dept_id = ?, dept_name = ?, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, req.DeptID, deptName, id, tenantID); e != nil {
+					return e
+				}
+				if strings.TrimSpace(empNo) != "" {
+					if _, e := tx.ExecContext(c.Request.Context(), `
+						UPDATE hrm_employee
+						SET dept_id = ?, update_time = datetime('now', '+8 hours')
+						WHERE tenant_id = ? AND deleted = 0 AND job_number = ?`, req.DeptID, tenantID, empNo); e != nil {
+						return e
+					}
+				}
+			case req.UpdatePost:
+				if _, e := tx.ExecContext(c.Request.Context(), `
+					UPDATE attendance_employee
+					SET remark = ?, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, remarkVal, id, tenantID); e != nil {
+					return e
+				}
+				if strings.TrimSpace(empNo) != "" {
+					if _, e := tx.ExecContext(c.Request.Context(), `
+						UPDATE hrm_employee
+						SET post_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+						WHERE tenant_id = ? AND deleted = 0 AND job_number = ?`, resolvedPost, remarkVal, tenantID, empNo); e != nil {
+						return e
+					}
+				}
+			}
+			affected++
+		}
+		return nil
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": 0})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": affected})
+}
+
+// UpdateHrmEmployeeOrg PUT /admin-api/hrm/employee/update-org
+func (h *AttendanceUIHandler) UpdateHrmEmployeeOrg(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		ID       int64  `json:"id"`
+		DeptID   int64  `json:"deptId"`
+		PostName string `json:"postName"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ID <= 0 {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数 id 无效", "data": false})
+		return
+	}
+
+	var jobNo, workAddr string
+	err := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+		SELECT COALESCE(job_number,''), COALESCE(work_address,'')
+		FROM hrm_employee WHERE id = ? AND tenant_id = ? AND deleted = 0`,
+		req.ID, tenantID).Scan(&jobNo, &workAddr)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "员工档案不存在", "data": false})
+		return
+	}
+
+	var resolvedDeptID int64
+	var resolvedDeptName string
+	if req.DeptID > 0 {
+		var ok bool
+		resolvedDeptName, ok = h.lookupSystemDeptName(c.Request.Context(), tenantID, req.DeptID)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "所选部门不存在", "data": false})
+			return
+		}
+		resolvedDeptID = req.DeptID
+	} else {
+		resolvedDeptID, resolvedDeptName = h.resolveDeptByIDOrFactory(c.Request.Context(), tenantID, 0, "", workAddr)
+	}
+	remarkVal, resolvedPost := normalizeInputPostToRemark(req.PostName)
+
+	err = h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		if _, e := tx.ExecContext(c.Request.Context(), `
+			UPDATE hrm_employee
+			SET dept_id = ?, post_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+			WHERE id = ? AND tenant_id = ? AND deleted = 0`,
+			resolvedDeptID, resolvedPost, remarkVal, req.ID, tenantID); e != nil {
+			return e
+		}
+		if strings.TrimSpace(jobNo) != "" {
+			if _, e := tx.ExecContext(c.Request.Context(), `
+				UPDATE attendance_employee
+				SET dept_id = ?, dept_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+				WHERE tenant_id = ? AND deleted = 0 AND employee_no = ?`,
+				resolvedDeptID, resolvedDeptName, remarkVal, tenantID, jobNo); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": false})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+}
+
+// BatchUpdateHrmEmployeeOrg PUT /admin-api/hrm/employee/batch-update-org
+func (h *AttendanceUIHandler) BatchUpdateHrmEmployeeOrg(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		IDs        []int64 `json:"ids"`
+		UpdateDept bool    `json:"updateDept"`
+		DeptID     int64   `json:"deptId"`
+		UpdatePost bool    `json:"updatePost"`
+		PostName   string  `json:"postName"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误", "data": 0})
+		return
+	}
+	validIDs := dedupePositiveIDs(req.IDs)
+	if len(validIDs) == 0 || (!req.UpdateDept && !req.UpdatePost) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请选择员工并指定需要修改的部门或岗位", "data": 0})
+		return
+	}
+
+	var deptName string
+	if req.UpdateDept {
+		var ok bool
+		deptName, ok = h.lookupSystemDeptName(c.Request.Context(), tenantID, req.DeptID)
+		if !ok {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "所选部门不存在", "data": 0})
+			return
+		}
+	}
+	remarkVal, resolvedPost := normalizeInputPostToRemark(req.PostName)
+
+	var affected int64
+	err := h.store.WithWriteTx(c.Request.Context(), func(tx *sql.Tx) error {
+		for _, id := range validIDs {
+			var jobNo string
+			if qErr := tx.QueryRowContext(c.Request.Context(), `
+				SELECT COALESCE(job_number,'') FROM hrm_employee
+				WHERE id = ? AND tenant_id = ? AND deleted = 0`, id, tenantID).Scan(&jobNo); qErr != nil {
+				continue
+			}
+			switch {
+			case req.UpdateDept && req.UpdatePost:
+				if _, e := tx.ExecContext(c.Request.Context(), `
+					UPDATE hrm_employee
+					SET dept_id = ?, post_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, req.DeptID, resolvedPost, remarkVal, id, tenantID); e != nil {
+					return e
+				}
+				if strings.TrimSpace(jobNo) != "" {
+					if _, e := tx.ExecContext(c.Request.Context(), `
+						UPDATE attendance_employee
+						SET dept_id = ?, dept_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+						WHERE tenant_id = ? AND deleted = 0 AND employee_no = ?`, req.DeptID, deptName, remarkVal, tenantID, jobNo); e != nil {
+						return e
+					}
+				}
+			case req.UpdateDept:
+				if _, e := tx.ExecContext(c.Request.Context(), `
+					UPDATE hrm_employee
+					SET dept_id = ?, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, req.DeptID, id, tenantID); e != nil {
+					return e
+				}
+				if strings.TrimSpace(jobNo) != "" {
+					if _, e := tx.ExecContext(c.Request.Context(), `
+						UPDATE attendance_employee
+						SET dept_id = ?, dept_name = ?, update_time = datetime('now', '+8 hours')
+						WHERE tenant_id = ? AND deleted = 0 AND employee_no = ?`, req.DeptID, deptName, tenantID, jobNo); e != nil {
+						return e
+					}
+				}
+			case req.UpdatePost:
+				if _, e := tx.ExecContext(c.Request.Context(), `
+					UPDATE hrm_employee
+					SET post_name = ?, remark = ?, update_time = datetime('now', '+8 hours')
+					WHERE id = ? AND tenant_id = ? AND deleted = 0`, resolvedPost, remarkVal, id, tenantID); e != nil {
+					return e
+				}
+				if strings.TrimSpace(jobNo) != "" {
+					if _, e := tx.ExecContext(c.Request.Context(), `
+						UPDATE attendance_employee
+						SET remark = ?, update_time = datetime('now', '+8 hours')
+						WHERE tenant_id = ? AND deleted = 0 AND employee_no = ?`, remarkVal, tenantID, jobNo); e != nil {
+						return e
+					}
+				}
+			}
+			affected++
+		}
+		return nil
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": 0})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": affected})
 }

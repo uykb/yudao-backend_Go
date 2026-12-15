@@ -315,4 +315,14 @@ func TestHikSyncLifecycle_CreateUpdateFailAndRevokeAndPull(t *testing.T) {
 	if newEmpNo != "x2002" {
 		t.Fatalf("expected pulled XINHE employee_no x2002, got %s", newEmpNo)
 	}
+	var lisiDept string
+	_ = store.ReadDB.QueryRowContext(ctx, `SELECT COALESCE(dept_name,'') FROM attendance_employee WHERE employee_no = 'x2002' AND deleted = 0`).Scan(&lisiDept)
+	if lisiDept != "新和生产部" {
+		t.Fatalf("expected placeholder hik dept '广州耀威' to normalize to '新和生产部', got %q", lisiDept)
+	}
+	var zhangsanDept string
+	_ = store.ReadDB.QueryRowContext(ctx, `SELECT COALESCE(dept_name,'') FROM attendance_employee WHERE employee_no = 'x1001' AND deleted = 0`).Scan(&zhangsanDept)
+	if zhangsanDept != "吹瓶车间" {
+		t.Fatalf("expected existing meaningful dept '吹瓶车间' preserved, got %q", zhangsanDept)
+	}
 }

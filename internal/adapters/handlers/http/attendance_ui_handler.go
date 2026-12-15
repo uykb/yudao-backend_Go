@@ -82,6 +82,7 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 			emp.GET("/get", h.GetEmployee)
 			emp.POST("/create", h.CreateEmployee)
 			emp.PUT("/update", h.UpdateEmployee)
+			emp.PUT("/batch-update-org", h.BatchUpdateAttendanceEmployeeOrg)
 			emp.DELETE("/delete", h.DeleteEmployee)
 			emp.POST("/sync-hikvision", h.SyncEmployeeToHikvision)
 			emp.POST("/batch-sync-hikvision", h.BatchSyncEmployeeToHikvision)
@@ -135,6 +136,8 @@ func (h *AttendanceUIHandler) RegisterRoutes(r *gin.Engine) {
 	hrm := r.Group("/admin-api/hrm")
 	{
 		hrm.GET("/employee/page", h.PageHrmEmployee)
+		hrm.PUT("/employee/update-org", h.UpdateHrmEmployeeOrg)
+		hrm.PUT("/employee/batch-update-org", h.BatchUpdateHrmEmployeeOrg)
 		hrm.GET("/attendance/statistics/month-record-page", h.MonthRecordPage)
 		hrm.GET("/attendance/statistics/month-record-export-excel", h.ExportExcel)
 		hrm.GET("/attendance/clock/page", h.PageRawRecord)

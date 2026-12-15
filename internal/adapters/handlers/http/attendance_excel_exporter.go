@@ -13,6 +13,7 @@ import (
 	"github.com/xuri/excelize/v2"
 
 	"yw-attendance-engine/internal/adapters/db"
+	"yw-attendance-engine/internal/adapters/hikvision"
 )
 
 // ExportEmployee 导出考勤专用的员工基础信息
@@ -317,13 +318,15 @@ func initExcelStyles(f *excelize.File) (*ExcelStyles, error) {
 
 // cleanDeptName 清洗部门路径为车间职位名称
 func cleanDeptName(deptName string) string {
-	if deptName == "" {
+	if hikvision.IsPlaceholderHikDeptName(deptName) {
 		return "车间员工"
 	}
 	clean := strings.ReplaceAll(deptName, "广州耀威塑胶有限公司/", "")
 	clean = strings.ReplaceAll(clean, "广州耀威塑胶有限公司", "")
+	clean = strings.ReplaceAll(clean, "耀威的互联/", "")
+	clean = strings.ReplaceAll(clean, "耀威的互联", "")
 	clean = strings.TrimSpace(clean)
-	if clean == "" {
+	if clean == "" || hikvision.IsPlaceholderHikDeptName(clean) {
 		return "车间员工"
 	}
 	return clean

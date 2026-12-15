@@ -58,6 +58,118 @@ func (s *Service) ShouldAutoSyncEmployee(ctx context.Context, tenantID int64, fa
 		strings.TrimSpace(cfg.AuthRedirectURL) != ""
 }
 
+var hikPlaceholderDeptTokens = map[string]struct{}{
+	"广州耀威塑胶有限公司": {},
+	"耀威的互联":      {},
+	"广州耀威":       {},
+	"广州耀威包装有限公司": {},
+	"排班打卡":       {},
+	"耀威车间":       {},
+	"飞书打卡":       {},
+	"默认根组织":      {},
+	"默认空间":       {},
+	"未分组":        {},
+	"全部人员":       {},
+}
+
+// IsPlaceholderHikDeptName reports whether a Hikvision department path consists solely of placeholder/root tokens.
+func IsPlaceholderHikDeptName(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	parts := strings.Split(trimmed, "/")
+	hasNonEmpty := false
+	for _, p := range parts {
+		tok := strings.TrimSpace(p)
+		if tok == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if _, ok := hikPlaceholderDeptTokens[tok]; !ok {
+			return false
+		}
+	}
+	return hasNonEmpty
+}
+
+// ExtractMeaningfulHikDeptName strips Hikvision placeholder root segments and returns the meaningful sub-department name if any.
+func ExtractMeaningfulHikDeptName(raw string) string {
+	if IsPlaceholderHikDeptName(raw) {
+		return ""
+	}
+	parts := strings.Split(strings.TrimSpace(raw), "/")
+	meaningful := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tok := strings.TrimSpace(p)
+		if tok == "" {
+			continue
+		}
+		if _, ok := hikPlaceholderDeptTokens[tok]; ok {
+			continue
+		}
+		meaningful = append(meaningful, tok)
+	}
+	if len(meaningful) == 0 {
+		return ""
+	}
+	return meaningful[len(meaningful)-1]
+}
+
+func (s *Service) resolveSystemDeptForEmployee(ctx context.Context, tenantID int64, empName, factoryName, rawHikDept string) (int64, string) {
+	if s != nil && s.store != nil && s.store.ReadDB != nil {
+		// 1. 优先匹配飞书已同步用户的真实职能部门（排除两厂生产部避免跨厂区误匹配）
+		if nameTrim := strings.TrimSpace(empName); nameTrim != "" {
+			var deptID int64
+			var deptName string
+			err := s.store.ReadDB.QueryRowContext(ctx, `
+				SELECT d.id, d.name
+				FROM system_users u
+				JOIN system_dept d ON d.id = u.dept_id AND d.deleted = 0
+				WHERE u.tenant_id = ? AND u.deleted = 0
+				  AND TRIM(u.nickname) = TRIM(?)
+				  AND u.dept_id > 0
+				  AND d.name NOT IN ('新和生产部', '鳌头生产部')
+				ORDER BY u.id ASC LIMIT 1`, tenantID, nameTrim).Scan(&deptID, &deptName)
+			if err == nil && deptID > 0 && strings.TrimSpace(deptName) != "" {
+				return deptID, strings.TrimSpace(deptName)
+			}
+		}
+
+		// 2. 其次解析海康真实子部门名（非占位词）
+		if subName := ExtractMeaningfulHikDeptName(rawHikDept); subName != "" {
+			var deptID int64
+			var deptName string
+			err := s.store.ReadDB.QueryRowContext(ctx, `
+				SELECT id, name FROM system_dept
+				WHERE tenant_id = ? AND deleted = 0 AND name = ?
+				LIMIT 1`, tenantID, subName).Scan(&deptID, &deptName)
+			if err == nil && deptID > 0 {
+				return deptID, strings.TrimSpace(deptName)
+			}
+			return 0, subName
+		}
+	}
+
+	// 3. 默认按厂区归入「鳌头生产部」/「新和生产部」
+	targetName := "新和生产部"
+	if strings.Contains(factoryName, "鳌头") {
+		targetName = "鳌头生产部"
+	}
+	if s != nil && s.store != nil && s.store.ReadDB != nil {
+		var deptID int64
+		var deptName string
+		err := s.store.ReadDB.QueryRowContext(ctx, `
+			SELECT id, name FROM system_dept
+			WHERE tenant_id = ? AND deleted = 0 AND name = ?
+			LIMIT 1`, tenantID, targetName).Scan(&deptID, &deptName)
+		if err == nil && deptID > 0 {
+			return deptID, strings.TrimSpace(deptName)
+		}
+	}
+	return 0, targetName
+}
+
 // DiscoverRootDepart fetches root department metadata via GET /team/v1/depart/getDepartDetail
 // and saves root_depart_no / root_depart_name onto attendance_hikvision_config & attendance_hik_dept_mapping.
 func (s *Service) DiscoverRootDepart(ctx context.Context, tenantID int64, factoryCode string) (*HikDepartDTO, error) {
@@ -549,14 +661,14 @@ func (s *Service) PullPersonsFromHikvision(ctx context.Context, tenantID int64, 
 			}
 
 			formattedEmpNo := attendance.FormatFactoryEmployeeNo(attendance.StripFactoryPrefix(jobNo), fName)
-			var existingID int64
+			var existingID, curDeptID int64
 			var curCard, curFace, curMobile, curDept string
 			errFind := s.store.ReadDB.QueryRowContext(ctx, `
-				SELECT id, COALESCE(card_number,''), COALESCE(face_url,''), COALESCE(mobile,''), COALESCE(dept_name,'')
+				SELECT id, COALESCE(card_number,''), COALESCE(face_url,''), COALESCE(mobile,''), COALESCE(dept_id,0), COALESCE(dept_name,'')
 				FROM attendance_employee
 				WHERE tenant_id = ? AND deleted = 0
 				  AND ((hik_person_no != '' AND hik_person_no = ?) OR employee_no = ?)
-				LIMIT 1`, tenantID, personNo, formattedEmpNo).Scan(&existingID, &curCard, &curFace, &curMobile, &curDept)
+				LIMIT 1`, tenantID, personNo, formattedEmpNo).Scan(&existingID, &curCard, &curFace, &curMobile, &curDeptID, &curDept)
 
 			if errFind == nil && existingID > 0 {
 				res.Matched++
@@ -572,9 +684,10 @@ func (s *Service) PullPersonsFromHikvision(ctx context.Context, tenantID int64, 
 				if newMobile == "" && phone != "" {
 					newMobile = phone
 				}
+				newDeptID := curDeptID
 				newDept := curDept
-				if newDept == "" && deptName != "" {
-					newDept = deptName
+				if newDeptID == 0 && IsPlaceholderHikDeptName(newDept) {
+					newDeptID, newDept = s.resolveSystemDeptForEmployee(ctx, tenantID, name, fName, deptName)
 				}
 				faceFlag := 0
 				if newFace != "" {
@@ -586,17 +699,15 @@ func (s *Service) PullPersonsFromHikvision(ctx context.Context, tenantID int64, 
 				}
 				if _, uErr := s.store.ExecWrite(ctx, `
 					UPDATE attendance_employee
-					SET hik_person_no = ?, hik_depart_no = ?, card_number = ?, face_url = ?, mobile = ?, dept_name = ?,
+					SET hik_person_no = ?, hik_depart_no = ?, card_number = ?, face_url = ?, mobile = ?, dept_id = ?, dept_name = ?,
 					    hik_face_synced = ?, hik_card_synced = ?, sync_status = 1, sync_error = '',
 					    sync_time = datetime('now', '+8 hours'), update_time = datetime('now', '+8 hours')
 					WHERE id = ? AND tenant_id = ?`,
-					personNo, departNo, newCard, newFace, newMobile, newDept, faceFlag, cardFlag, existingID, tenantID); uErr == nil {
+					personNo, departNo, newCard, newFace, newMobile, newDeptID, newDept, faceFlag, cardFlag, existingID, tenantID); uErr == nil {
 					res.Updated++
 				}
 			} else if errFind == sql.ErrNoRows {
-				if deptName == "" {
-					deptName = "耀威车间"
-				}
+				resolvedDeptID, resolvedDeptName := s.resolveSystemDeptForEmployee(ctx, tenantID, name, fName, deptName)
 				faceFlag := 0
 				if faceURL != "" {
 					faceFlag = 1
@@ -607,11 +718,11 @@ func (s *Service) PullPersonsFromHikvision(ctx context.Context, tenantID int64, 
 				}
 				if _, insErr := s.store.ExecWrite(ctx, `
 					INSERT INTO attendance_employee
-					(tenant_id, employee_no, name, factory_name, dept_name, card_number, face_url,
+					(tenant_id, employee_no, name, factory_name, dept_id, dept_name, card_number, face_url,
 					 hik_person_no, hik_depart_no, hik_face_synced, hik_card_synced, sync_status, sync_time,
 					 gender, mobile, status, deleted)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now', '+8 hours'), ?, ?, 0, 0)`,
-					tenantID, formattedEmpNo, name, fName, deptName, cardNo, faceURL,
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now', '+8 hours'), ?, ?, 0, 0)`,
+					tenantID, formattedEmpNo, name, fName, resolvedDeptID, resolvedDeptName, cardNo, faceURL,
 					personNo, departNo, faceFlag, cardFlag, gender, phone); insErr == nil {
 					res.Inserted++
 				}
