@@ -75,10 +75,11 @@ func main() {
 	sysRepo := repositories.NewSQLiteSystemRepo(store)
 	sysHandler := httpAdapter.NewSystemHandler(sysRepo, hotCache)
 
-	// WebSocket 握手保活、BPM 流程网关、基础设施配置处理器
+	// WebSocket 握手保活、BPM 流程网关、基础设施配置、监控终端与 AI 安全闭环处理器
 	wsHandler := httpAdapter.NewWebSocketHandler(hotCache)
 	bpmHandler := httpAdapter.NewBPMHandler(store)
 	infraHandler := httpAdapter.NewInfraHandler(hotCache, store)
+	surveillanceHandler := httpAdapter.NewSurveillanceHandler(store, hotCache, wsHandler)
 
 	// 注册框架原生定时任务处理器（可在「基础设施 -> 定时任务」中可视化管理、启停、修改 Cron 及一键执行）
 	infraHandler.RegisterJobHandler("feishuWeeklyRankJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
@@ -122,6 +123,7 @@ func main() {
 		}
 		return fmt.Sprintf("检查飞书审批实例 %d 条，新同步/更新 %d 条，失败 %d 条", checked, synced, failed), nil
 	})
+	infraHandler.RegisterJobHandler("surveillanceOnlineRefreshJob", surveillanceHandler.RunOnlineRefreshJob)
 
 	// 4. 配置 Gin 路由引擎
 	gin.SetMode(gin.ReleaseMode)
@@ -141,6 +143,7 @@ func main() {
 	bpmHandler.RegisterRoutes(router)
 	approvalCenter.RegisterRoutes(router)
 	infraHandler.RegisterRoutes(router)
+	surveillanceHandler.RegisterRoutes(router)
 
 	// 4.1 移动端 /m 301 重定向 (替代 Caddy)
 	redirectMobile := func(c *gin.Context) {
@@ -173,6 +176,7 @@ func main() {
 	launchBG(func() { attUIHandler.StartFeishuDailyNotifier(schedulerCtx, hotCache) })
 	launchBG(func() { attUIHandler.StartWeeklyRankScheduler(schedulerCtx, hotCache) })
 	launchBG(func() { infraHandler.StartInfraJobScheduler(schedulerCtx) })
+	launchBG(func() { surveillanceHandler.Start(schedulerCtx) })
 
 	go func() {
 		log.Printf("[INFO] Yaowei Unified Core Engine listening on HTTP port %s (DB: %s)", cfg.Port, cfg.DBDriver)

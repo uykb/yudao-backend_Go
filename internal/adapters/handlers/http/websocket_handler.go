@@ -1,6 +1,7 @@
 package http
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"strings"
@@ -25,17 +26,22 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+type wsClient struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+}
+
 // WebSocketHandler 全局 WebSocket 适配处理器 (支持鉴权握手、心跳探活与实时通知)
 type WebSocketHandler struct {
 	cache   *db.HotCache
-	clients map[*websocket.Conn]bool
+	clients map[*websocket.Conn]*wsClient
 	mu      sync.RWMutex
 }
 
 func NewWebSocketHandler(cache *db.HotCache) *WebSocketHandler {
 	return &WebSocketHandler{
 		cache:   cache,
-		clients: make(map[*websocket.Conn]bool),
+		clients: make(map[*websocket.Conn]*wsClient),
 	}
 }
 
@@ -78,8 +84,9 @@ func (h *WebSocketHandler) HandleWebSocket(c *gin.Context) {
 		return
 	}
 
+	client := &wsClient{conn: conn}
 	h.mu.Lock()
-	h.clients[conn] = true
+	h.clients[conn] = client
 	h.mu.Unlock()
 
 	log.Printf("[INFO] WebSocket client connected (remote=%s)", conn.RemoteAddr())
@@ -113,10 +120,62 @@ func (h *WebSocketHandler) HandleWebSocket(c *gin.Context) {
 
 		// 针对前端心跳纯文本 'ping'，立即响应纯文本 'pong'
 		if messageType == websocket.TextMessage && string(message) == "ping" {
+			client.writeMu.Lock()
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.TextMessage, []byte("pong")); err != nil {
+			writeErr := conn.WriteMessage(websocket.TextMessage, []byte("pong"))
+			client.writeMu.Unlock()
+			if writeErr != nil {
 				break
 			}
+		}
+	}
+}
+
+// Broadcast 线程安全地向所有在线 WebSocket 客户端广播 JSON 消息 {"type": msgType, "content": contentStr}
+func (h *WebSocketHandler) Broadcast(msgType string, content any) {
+	if h == nil {
+		return
+	}
+	var contentStr string
+	switch v := content.(type) {
+	case string:
+		contentStr = v
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			log.Printf("[WARN] WebSocket broadcast marshal content failed: %v", err)
+			return
+		}
+		contentStr = string(b)
+	}
+	payload, err := json.Marshal(map[string]string{
+		"type":    msgType,
+		"content": contentStr,
+	})
+	if err != nil {
+		log.Printf("[WARN] WebSocket broadcast marshal envelope failed: %v", err)
+		return
+	}
+
+	h.mu.RLock()
+	targets := make([]*wsClient, 0, len(h.clients))
+	for _, c := range h.clients {
+		targets = append(targets, c)
+	}
+	h.mu.RUnlock()
+
+	for _, client := range targets {
+		client.writeMu.Lock()
+		_ = client.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		writeErr := client.conn.WriteMessage(websocket.TextMessage, payload)
+		client.writeMu.Unlock()
+		if writeErr != nil {
+			h.mu.Lock()
+			if cur, ok := h.clients[client.conn]; ok && cur == client {
+				delete(h.clients, client.conn)
+			}
+			h.mu.Unlock()
+			_ = client.conn.Close()
 		}
 	}
 }

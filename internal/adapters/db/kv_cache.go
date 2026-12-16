@@ -195,6 +195,63 @@ func (hc *HotCache) SetNX(ctx context.Context, key, val string, ttl time.Duratio
 	return inserted, nil
 }
 
+func (hc *HotCache) evictIfFullLocked(nowUnix int64) {
+	if len(hc.items) < 10000 {
+		return
+	}
+	for k, ent := range hc.items {
+		if ent.expireAt > 0 && ent.expireAt <= nowUnix {
+			delete(hc.items, k)
+		}
+	}
+	if len(hc.items) >= 10000 {
+		evicted := 0
+		for k, ent := range hc.items {
+			if !ent.persist {
+				delete(hc.items, k)
+				evicted++
+				if evicted >= 2000 {
+					break
+				}
+			}
+		}
+	}
+}
+
+// SetMemory stores a key-value pair in memory only (persist=false, zero disk I/O),
+// reusing the 10,000-entry eviction policy.
+func (hc *HotCache) SetMemory(key, val string, ttl time.Duration) {
+	nowUnix := time.Now().Unix()
+	exp := calcExpireAt(ttl)
+
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if _, exists := hc.items[key]; !exists {
+		hc.evictIfFullLocked(nowUnix)
+	}
+	hc.items[key] = cacheEntry{value: val, expireAt: exp, persist: false}
+}
+
+// GetMemory retrieves a non-expired value strictly from in-memory items without touching ReadDB.
+func (hc *HotCache) GetMemory(key string) (string, bool) {
+	nowUnix := time.Now().Unix()
+	hc.mu.RLock()
+	ent, ok := hc.items[key]
+	hc.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if ent.expireAt > 0 && ent.expireAt <= nowUnix {
+		hc.mu.Lock()
+		if latest, still := hc.items[key]; still && latest.expireAt > 0 && latest.expireAt <= nowUnix {
+			delete(hc.items, key)
+		}
+		hc.mu.Unlock()
+		return "", false
+	}
+	return ent.value, true
+}
+
 // SetNXMemory sets a key in memory only (zero disk I/O), ideal for high-frequency webhook replay dedup.
 func (hc *HotCache) SetNXMemory(key, val string, ttl time.Duration) bool {
 	nowUnix := time.Now().Unix()
@@ -205,25 +262,7 @@ func (hc *HotCache) SetNXMemory(key, val string, ttl time.Duration) bool {
 	if ent, ok := hc.items[key]; ok && (ent.expireAt == 0 || ent.expireAt > nowUnix) {
 		return false
 	}
-	if len(hc.items) >= 10000 {
-		for k, ent := range hc.items {
-			if ent.expireAt > 0 && ent.expireAt <= nowUnix {
-				delete(hc.items, k)
-			}
-		}
-		if len(hc.items) >= 10000 {
-			evicted := 0
-			for k, ent := range hc.items {
-				if !ent.persist {
-					delete(hc.items, k)
-					evicted++
-					if evicted >= 2000 {
-						break
-					}
-				}
-			}
-		}
-	}
+	hc.evictIfFullLocked(nowUnix)
 	hc.items[key] = cacheEntry{value: val, expireAt: exp, persist: false}
 	return true
 }

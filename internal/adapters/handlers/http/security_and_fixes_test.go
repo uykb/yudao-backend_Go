@@ -577,6 +577,8 @@ func TestFilterOutObsoleteMenus(t *testing.T) {
 		{ID: 10, ParentID: 2, Name: "配置管理", Type: 2, Path: "config", Component: "infra/config/index"},
 		{ID: 89, ParentID: 2, Name: "异常日志", Type: 2, Path: "api-error-log", Component: "infra/apiErrorLog/index"},
 		{ID: 13060, ParentID: 2, Name: "系统运行状态", Type: 2, Path: "monitor", Component: "infra/monitor/index"},
+		{ID: 13070, ParentID: 2, Name: "视频监控墙", Permission: "surveillance:camera:query", Type: 2, Path: "surveillance/wall", Component: "surveillance/wall/index"},
+		{ID: 13071, ParentID: 2, Name: "AI安全告警与配置", Permission: "surveillance:alert:query", Type: 2, Path: "surveillance/center", Component: "surveillance/center/index"},
 		{ID: 773, ParentID: 2, Name: "监控中心", Type: 1, Path: "monitors"},
 		{ID: 17, ParentID: 773, Name: "Redis 监控", Type: 2, Path: "redis", Component: "infra/redis/index"},
 		{ID: 19, ParentID: 2, Name: "代码生成", Type: 2, Path: "codegen", Component: "infra/codegen/index"},
@@ -609,8 +611,8 @@ func TestFilterOutObsoleteMenus(t *testing.T) {
 		kept[m.ID] = true
 	}
 
-	// Must keep real production menus (including 4 enabled infra modules)
-	for _, id := range []int64{1, 4, 2, 10, 14, 89, 95, 13060, 148, 149, 13050, 163, 166, 1476, 1477, 1478, 1509, 1524, 13000, 13001} {
+	// Must keep real production menus (including 4 enabled infra modules and surveillance menus)
+	for _, id := range []int64{1, 4, 2, 10, 14, 89, 95, 13060, 13070, 13071, 148, 149, 13050, 163, 166, 1476, 1477, 1478, 1509, 1524, 13000, 13001} {
 		require.True(t, kept[id], "expected production menu ID %d to be kept", id)
 	}
 	// Must remove obsolete and empty directory menus
