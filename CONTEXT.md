@@ -1,15 +1,15 @@
 # 耀威智能制造（自动考勤与业务协同系统） - 项目上下文基线 (Context Baseline)
 
-> 最后更新基线：`2026-12-15`（品牌名称 `sys.brand.name`：`耀威智能制造`；后端主线 `0e10d39`，前端主线 `bd146c3`）
+> 最后更新基线：`2026-12-16`（品牌名称 `sys.brand.name`：`耀威智能制造`；后端主线 `525a369`，前端主线 `2902f7d`）
 
 ## 1. 项目概述
-- **项目目标**：构建零外部中间件、极低内存占用的多厂区自动考勤与业务协同后端引擎（支持海康互联第一阶段深度整合：统一网关 / `User-Access-Token` / 组织部门映射 / 员工全生命周期下发销权与反向比对补齐、云端兜底补拉、双班倒跨天状态机核算、双 Sheet 企业级 Excel 导出、飞书定时推送/排行榜/销售日报/车间代请假全链路双向联动与撤回重算、通用模块化飞书审批流配置中心、完整 BPM 流程视图与 HRM 员工同步，并配套四大轻量基础设施模块：**系统运行状态**、**文件与图纸库**、**系统参数配置**、**异常与回调日志**及全链路鉴权/扫描降噪加固）。
+- **项目目标**：构建零外部中间件、极低内存占用的多厂区自动考勤、智能监控与业务协同后端引擎（支持海康互联第一阶段深度整合：统一网关 / `User-Access-Token` / 组织部门映射 / 员工全生命周期下发销权与反向比对补齐、云端兜底补拉、部门岗位标准化与花名册批量组织调整、双班倒跨天状态机核算、双 Sheet 企业级 Excel 导出、飞书定时推送/排行榜/销售日报/车间代请假全链路双向联动与撤回重算、通用模块化飞书审批流配置中心、完整 BPM 流程视图与 HRM 员工同步；新增「管理监控终端 + AI 安全告警闭环」无 GPU 阶段 MVP：统一 `SurveillanceProvider` 适配海康 iSC / MediaMTX / Mock 源、双厂 6 台超脑 NVR 台账与边缘 GPU 节点 Webhook 接入；配套四大轻量基础设施模块：**系统运行状态**、**文件与图纸库**、**系统参数配置**、**异常与回调日志**及全链路鉴权/扫描降噪/字典缓存加固）。
 - **核心技术栈与版本**：
   - **语言与运行时**：Go `1.26.0`（`CGO_ENABLED=0` 静态编译，`GOMEMLIMIT=20MiB`、`GOGC=50`）
-  - **Web 与路由框架**：`github.com/gin-gonic/gin v1.12.0` + `golang.org/x/crypto/acme/autocert`（原生 HTTPS/ACME 证书自动托管）
+  - **Web 与路由框架**：`github.com/gin-gonic/gin v1.12.0` + `golang.org/x/crypto/acme/autocert`（原生 HTTPS/ACME 证书自动托管）+ `gorilla/websocket`（`WebSocketHandler.Broadcast` 线程安全实时推送）
   - **嵌入式数据库**：`modernc.org/sqlite v1.64.0`（Pure-Go SQLite WAL 双连接池：`ReadDB` 4~6 只读连接 + `WriteDB` 单写连接 `_txlock=immediate` + Go `sync.Mutex` 写锁；`PRAGMA wal_autocheckpoint = 0`）
-  - **进程内热缓存（零 Redis）**：`HotCache`（并发安全内存 TTL 映射 + `sys_kv_cache` L2 持久化兜底，支撑登录态、防重放、海康 `App-Access-Token`/`User-Access-Token`、系统参数热缓存与定时任务防重锁）
-  - **异步削峰队列**：容量 `8192` 的内存带缓冲 channel（`queueCh`），双 Worker 消费并支持优雅停机 Drain 排空
+  - **进程内热缓存（零 Redis）**：`HotCache`（并发安全内存 TTL 映射 + `sys_kv_cache` L2 持久化兜底，另提供纯内存无盘写 `SetMemory`/`GetMemory`/`SetNXMemory`，支撑登录态、防重放、海康 Token、系统参数与字典 `simple-list` 缓存、监控 384 路在线态/边缘节点心跳/AI 告警冷却及定时任务防重锁）
+  - **异步削峰队列**：考勤专用 `8192` 容量 `queueCh`（双 Worker 消费 + 优雅停机 Drain）；AI 安全告警专用 `256` 容量 `aiAlertCh`（彻底隔离考勤主链路）
   - **灾备同步**：Litestream v0.5.20 每 10 秒增量同步 WAL 至 Cloudflare R2，提供一键 `restore.sh`
   - **报表导出**：`github.com/xuri/excelize/v2 v2.11.1`
   - **部署与日志**：`systemd` 托管单二进制服务 + `systemd-journald` 标准流日志
@@ -28,33 +28,37 @@
    - 监听 `:80`（ACME HTTP-01 验证 + 301 跳转 HTTPS）、`:443`（TLS >= 1.2 自动续期证书，服务域名 `crm.gzyaowei.cn`、`api.uykb.eu.org`）及 `:48080`（本机内网 HTTP）。
    - 直接托管 `/m/*` 移动端 301 重定向，经过全局中间件链：`Recovery` → `LoggerMiddleware` → `ErrorLogMiddleware(store)` → `CORSMiddleware` → `TenantMiddleware`（强制/默认租户 `tenant_id = 1`）→ `AuthMiddleware(hotCache, sysRepo)`（统一 Bearer Token 鉴权与白名单放行）。
 2. **嵌入式 SQLite 双连接池（`internal/adapters/db/sqlite.go` + `migrations/*.sql`）**：
-   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **33 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` 并扩展海康账号及员工凭证状态字段）、**11 个热查询复合索引**（`003_indexes_and_fixes.sql` 10 个 + `008_hikvision_deep_integration.sql` 1 个），并完成冗余菜单清理（`004_prune_obsolete_menus.sql`）、扁平 2 级 4 大业务域菜单重排（`006_menu_restructure.sql`）与历史 CRM 角色清理（`007_cleanup_crm_roles.sql`）。
-   - 幂等初始化默认白/夜班规则、5 条核心定时任务及动态菜单（包括挂接在 `审批与协同` `parent_id = 148` 下的 `飞书审批流配置` `id = 13050`，以及挂接在 `运维与平台` `parent_id = 2` 下的 `系统运行状态` `id = 13060`）。
+   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **39 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）及员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）。
+   - 幂等初始化默认白/夜班规则、6 条核心定时任务、双厂 6 台海康 `iDS-8664NX-i9/X` NVR 占位及待上线 `xinhe-gpu-01` 节点，并挂载动态菜单（`审批与协同` 下 `飞书审批流配置(13050)`；`运维与平台` `parent_id = 2` 下 `系统运行状态(13060)`、`视频监控墙(13070)`、`AI安全告警与配置(13071)`）。
    - **ReadDB** (`mode=ro&_query_only=on`, `MaxOpenConns=4..6`) 服务高频并发查询。
    - **WriteDB** (`_txlock=immediate`, `MaxOpenConns=1`, `writeMu sync.Mutex`, `wal_autocheckpoint=0`) 串行化写入，杜绝 `SQLITE_BUSY`，并将 WAL Checkpoint 控制权完全交由 Litestream。
    - 所有时间字段以 `Asia/Shanghai` 墙上时间文本 (`YYYY-MM-DD HH:MM:SS`) 存储，通过 `db.LocalTime` / `db.NullLocalTime` 扫码还原。
 3. **Go 核心引擎（`yw-attendance-engine`）**：
-   - **HTTP Handlers**：提供考勤台账、原始流水、月结封档、员工/HRM 同步、海康配置与第一阶段深度整合接口（含根部门发现、组织映射、批量下发/销权、人员反向补齐）、海康回调、飞书管理群推送/代请假与直接撤回、周榜/销售部日报、飞书组织架构下拉选项（`/admin-api/attendance/feishu/org-options`）、通用模块化飞书审批流配置中心（`feishu_approval_center.go`）、框架原生定时任务与基础设施四大运维模块（`infra_handler.go` / `infra_job_handler.go` / `infra_modules_handler.go`）、Excel 导出、系统鉴权/RBAC 及完整 BPM 审批详情/BPMN 流程图/任务撤回接口（`bpm_handler.go`）。
+   - **HTTP Handlers**：提供考勤台账、原始流水、月结封档、员工/HRM 同步与部门岗位批量规范化（含部门树/岗位筛选）、海康配置与第一阶段深度整合接口（含根部门发现、组织映射、批量下发/销权、人员反向补齐）、海康回调、飞书管理群推送/代请假与直接撤回、周榜/销售部日报、飞书组织架构下拉选项（`/admin-api/attendance/feishu/org-options`）、通用模块化飞书审批流配置中心（`feishu_approval_center.go`）、监控终端与 AI 安全告警闭环接口及边缘 Webhook 接入（`surveillance_handler.go`）、框架原生定时任务与基础设施四大运维模块（`infra_handler.go` / `infra_job_handler.go` / `infra_modules_handler.go`）、Excel 导出、系统鉴权/RBAC（含 `dict-data/simple-list` 内存+gzip 缓存）及完整 BPM 审批详情/BPMN 流程图/任务撤回接口（`bpm_handler.go`）。
    - **Feishu Approval & Webhook Adapter (`feishu/client.go` + `feishu_webhook.go` + `feishu_approval_center.go`)**：
      - 支持对**已存在**的飞书 API 审批定义执行带校验的就地覆写复用（`OverwriteApprovalDefinition` / `OverwriteGenericApprovalDefinition`）、事件订阅与反向结构导入；并支持对审批**实例**执行 `CancelApprovalInstance`（`POST /open-apis/approval/v4/instances/cancel`）。
      - 发起飞书代请假后立即同步 `hrm_attendance_leave`（状态 `1=审批中`）；通过 `DispatchFeishuApproval` + `RegisterModuleHandler` 模块化分发飞书审批回调事件（内置 `attendance_proxy`、`kingdee_erp`、`custom`），审批通过后自动回写 `attendance_leave_record` 并重算关联员工考勤汇总。
      - 支持从「代申请台账」与「请假与补卡」双入口直接撤回/撤销请假：尽力撤销飞书进行中实例、软删除 `attendance_leave_record`、保留 `hrm_attendance_leave` 记录为 `4=已取消` 并追加审计备注、自动触发考勤重算，并受月结封档锁账校验保护。
    - **Hikvision Adapter (`gateway.go` + `sync_manager.go` + `service.go` + `calibration.go` + `webhook_queue.go` + `crypto.go`)**：
-     - 完成第一阶段深度整合：统一网关封装（`App-Access-Token` + 基于 `code2Token` `authCode` 换取的 `User-Access-Token`）、鳌头厂区启用 `querySecret` RSA 加解密与 `person/page` `departNo` 对齐、厂区根部门自动发现与本地班组/部门映射表（`attendance_hik_dept_mapping`）、员工入离职生命周期同步 / 凭证注销（`revoke-hikvision`）与云端人员反向拉取比对补齐（`pull-persons`）。
+     - 完成第一阶段深度整合：统一网关封装（`App-Access-Token` + 基于 `code2Token` `authCode` 换取的 `User-Access-Token`）、鳌头厂区启用 `querySecret` RSA 加解密与 `person/page` `departNo` 对齐、厂区根部门自动发现与本地班组/部门映射表（`attendance_hik_dept_mapping`，屏蔽海康占位默认部门）、员工入离职生命周期同步 / 凭证注销（`revoke-hikvision`）与云端人员反向拉取比对补齐（`pull-persons`）。
      - 接收海康互联 Webhook 实时推送（`/hik-push`），经 256 KB 限流、Token 校验、事件时间戳窗与 `HotCache.SetNXMemory` 防重放后入队 `8192` 容量 channel 异步削峰，由双 Worker 消费并结合 3 秒防抖合并重算；优雅停机时自动排空队列 (`Shutdown`)；内置单设备自适应时钟偏差校准（保留 `raw_punch_time`）与后台云端补拉调度器（每 15 分钟自动拉取最近 1 天；启动后 5 秒补拉最近 3 天）。
-   - **Attendance Domain**：纯内存确定性状态机（`Calculator`）按员工 + 日期计算班次、迟到/早退分钟、半小时向上取整扣减、就餐时间重叠扣除及最终工时，并结合已批准请假记录（`attendance_leave_record`）自动标记 `StatusLeave (7)` 消除误判旷工。
+   - **Surveillance Domain & Adapters (`domain/surveillance/` + `adapters/surveillance/` + `surveillance_handler.go`)**：
+     - 统一 `SurveillanceProvider` 接口，实现 `ISecureCenterAdapter`（海康 iSC Artemis HMAC-SHA256 签名、`RewriteMediaWSSURL` 内网 `ws://` 安全改写为 `wss://media.gzyaowei.cn:8443/openUrl/...`、200 路分批在线巡检、分页同步、预览/回放/PTZ/抓拍）、`EdgeMediaMTXAdapter`（预留 License 溢出零授权扩容）与 `MockAdapter`（无 GPU/无现场网络离线联调）。
+     - 内置独立 256 容量 `aiAlertCh` 异步消费者、AI 安全规则与误报标注样本导出、无 GPU 模拟告警接口，以及支持 HMAC-SHA256 + 300s Nonce 防重放 + `HotCache` 冷却 + `is_backfill` 静默补传的 `/webhook/surveillance/*` 边缘接入点。
+   - **Attendance Domain**：纯内存确定性状态机（`Calculator`）按员工 + 日期计算班次、迟到/早退分钟、半小时向上取整扣减、就餐时间重叠扣除及最终工时，并结合已批准请假记录（`attendance_leave_record`）自动标记 `StatusLeave (7)` 消除误判旷工；`employee_no.go` 与 `attendance_employee_hrm_handler.go` 协同统一部门/岗位标准化校验。
    - **基础设施与原生定时任务调度器（`InfraHandler`：`infra_handler.go` + `infra_job_handler.go` + `infra_modules_handler.go`）**：
-     - 四大运维实用模块：`系统运行状态`（Go 运行时内存/Goroutine + SQLite WAL 体积与连接池 + HotCache 与异常待办统计）、`文件与图纸库`（本地安全存储 + `/admin-api/infra/file/static/:filename` 鉴权访问）、`系统参数配置`（含 `infra:cfg:` HotCache 热缓存，如打卡防抖秒数/导出最大天数/异常日志保留天数/系统品牌名称）、`异常与回调日志`（`ErrorLogMiddleware` 自动采集 5xx/403/已知业务写接口 400 及回调异常并支持处理/忽略与 Excel 导出；自动过滤非业务路径扫描器 `POST /`/`/wp-json/*` 400 探测及 `http2: stream closed`、`context canceled`、`broken pipe` 等客户端断流错误）。
-     - 兼容前端「运维与平台 → 定时任务」与「任务日志」，内置 Quartz 6 位 Cron 调度器与 `HotCache.SetNX` 分钟级防重触发，当前托管 **5 条**生产定时任务：
+     - 四大运维实用模块：`系统运行状态`、`文件与图纸库`（本地安全存储 + `/admin-api/infra/file/static/:filename` 鉴权访问）、`系统参数配置`（含 `infra:cfg:` HotCache 热缓存）、`异常与回调日志`（`ErrorLogMiddleware` 自动采集 5xx/403/已知业务写接口 400 及回调异常，支持单条/批量更新状态与 Excel 导出；自动过滤 `POST /`/`/wp-json/*`/CORS 预检探测及客户端断流噪声）。
+     - 兼容前端「运维与平台 → 定时任务」与「任务日志」，内置 Quartz 6 位 Cron 调度器与 `HotCache.SetNX` 分钟级防重触发，当前托管 **6 条**生产定时任务：
        1. `feishuWeeklyRankJob`（每周考勤排行榜推送）
        2. `feishuSalesReportDailySummaryJob`（销售部工作日报周一至周五 22:30 当日汇总，周末不触发）
        3. `feishuSalesReportMissingJob`（销售部工作日报周一至周六 08:00 未提交提醒，周日不触发）
        4. `attendanceDailyAnomalyNotifyJob`（车间管理群每日异常汇总）
        5. `feishuProxyApprovalSyncJob`（每 15 分钟飞书代请假/补卡状态兜底同步）
+       6. `surveillanceOnlineRefreshJob`（监控通道在线状态纯内存 `HotCache` 定时刷新，零写盘）
 4. **前端配套基线（`yudao-ui-admin-vue3-2026.07`，Vercel `main` 自动部署）**：
-   - 「耀威智能制造」品牌化登录页（简洁厂区协同文案与企业使命价值观）与工作台首页，全面落地 **Apple Liquid Glass 液态玻璃 + Dinggao 弹簧物理动效设计系统**（`src/styles/liquid-glass.scss` + `src/styles/var.css` 完整日间/夜间双主题语义色阶 + `BRAND_THEME_VERSION = 'yw-liquid-glass-v3'`：日间高饱和透光毛玻璃与 `#205faa` 钴蓝主色、夜间深色板岩钴蓝 `#0b1220`/`#111b2e`/`#4b8ef1`、分层级嵌套卡片/表格/分段控制器与高对比主次按钮）。
+   - 「耀威智能制造」品牌化登录页与工作台首页，全面落地 **Apple Liquid Glass 液态玻璃 + Dinggao 弹簧物理动效设计系统**（`src/styles/liquid-glass.scss` + `src/styles/var.css` 完整日间/夜间双主题语义色阶 + `BRAND_THEME_VERSION = 'yw-liquid-glass-v3'`）。
    - 扁平 2 级 **4 大业务域**菜单体系（`考勤与人事` / `审批与协同` / `运维与平台` / `组织与权限`），全量统一 `ep:*` 线性图标，标签栏图标与文字垂直水平居中对齐。
-   - 业务功能同步完善：「个人中心」移除失效社交绑定 404 标签并适配主题 Banner；「考勤核算台账」默认展示 `核算台账(日)` 并简化切换标签为 `核算台账(日)` / `算薪工时(月)`；「班次与设备配置」接入海康第一阶段深度配置、部门映射与反向比对 UI；「请假与补卡」及代申请台账补全来源标识与带撤回原因的桌面端/移动端「撤回」交互；全站 `<768px` / `<640px` 移动端响应式卡片视图兼容。
+   - 业务与监控功能：字典 `simple-list` 请求去重、异常日志批量操作、员工花名册部门树筛选/岗位展示与单/批量组织编辑、「班次与设备配置」接入海康第一阶段深度配置与映射、双入口请假「撤回」交互；新增 **`视频监控墙 (13070)`**（`src/views/surveillance/wall/index.vue` + 多协议播放器 `VideoPlayerTile.vue`，支持 1/4/9/16 宫格、轮巡、PTZ 停转保护、回放/抓拍及 `/infra/ws?token=${getAccessToken()}` 实时联动）与 **`AI安全告警与配置 (13071)`**（`src/views/surveillance/center/index.vue`，含模拟告警、误报标注、样本导出、AI 规则、6 台 NVR 台账与 `.env` 部署配置生成）；全站 `<768px` / `<640px` 移动端响应式兼容。
 5. **systemd + Litestream + systemd-journald**：
    - `yw-attendance.service` 守护单二进制运行，`litestream.service` 每 10 秒向 Cloudflare R2 同步增量 WAL，日志统一由 `journald` 采集检索。
 
@@ -82,7 +86,10 @@ yw-attendance-engine/
 │   ├── 005_infra_modules.sql                       # 第 30~32 张表 (infra_file/infra_config/infra_api_error_log) 与运维菜单
 │   ├── 006_menu_restructure.sql                    # 扁平 2 级 4 大业务域菜单重排与 ep:* 图标统一
 │   ├── 007_cleanup_crm_roles.sql                   # 历史冗余 CRM 角色与用户角色绑定清理
-│   └── 008_hikvision_deep_integration.sql          # 第 33 张表 attendance_hik_dept_mapping 及海康团队账号/凭证回执字段扩展
+│   ├── 008_hikvision_deep_integration.sql          # 第 33 张表 attendance_hik_dept_mapping 及海康团队账号/凭证回执字段扩展
+│   ├── 009_ignore_historical_scanner_error_logs.sql # 历史外网扫描探测异常日志忽略标记
+│   ├── 010_normalize_employee_dept_and_post.sql    # 员工部门、班组与岗位名称历史数据标准化
+│   └── 011_surveillance_mvp.sql                    # 第 34~39 张表 (surveillance_* 6张表)、6台 NVR/GPU 节点占位、菜单 13070/13071 与刷新任务
 ├── deploy/
 │   ├── litestream/
 │   │   ├── litestream.yml                          # 每 10s 增量同步至 Cloudflare R2 配置
@@ -95,16 +102,17 @@ yw-attendance-engine/
 ├── internal/
 │   ├── domain/
 │   │   ├── attendance/                             # 纯内存考勤领域模型、工号规范(employee_no_test.go)、班次规则、Calculator 状态机(calculator_test.go)与 Recalculate 服务
+│   │   ├── surveillance/                           # 监控终端与 AI 告警领域实体(entity.go)及统一 SurveillanceProvider 接口(port.go)
 │   │   └── system/                                 # 系统用户、部门、角色、菜单、字典实体
 │   └── adapters/
 │       ├── db/
 │       │   ├── sqlite.go                           # ReadDB / WriteDB 双连接池封装、PRAGMA 初始化、迁移执行与指标暴露
-│       │   ├── kv_cache.go                         # HotCache（内存 TTL + sys_kv_cache L2 持久化 + 过期清理 Sweeper）
+│       │   ├── kv_cache.go                         # HotCache（L1 内存 TTL + sys_kv_cache L2 持久化 + 纯内存 SetMemory/GetMemory/SetNXMemory）
 │       │   ├── time.go                             # Asia/Shanghai LocalTime / NullLocalTime SQLite Scanner
 │       │   └── sqlite_test.go                      # PRAGMA、只读池写拦截、LocalTime 及 HotCache 持久化单测
 │       ├── handlers/http/
 │       │   ├── attendance_ui_handler.go            # 路由注册、日汇总/HRM 请假与原始流水分页、重算触发（含月结锁账）、人工修正、班次配置
-│       │   ├── attendance_employee_hrm_handler.go  # 考勤员工 CRUD、批量同步/注销海康凭证、同步至 HRM (hrm_employee)
+│       │   ├── attendance_employee_hrm_handler.go  # 考勤员工 CRUD、批量同步/注销海康凭证、部门/岗位标准化与组织批量调整(employee_dept_post_test.go)、同步至 HRM
 │       │   ├── attendance_hikvision_handler.go     # 海康配置 CRUD、连通性测试、手动补拉、根部门/部门映射/人员反向拉取、设备重校准、hik-push 入队入口
 │       │   ├── attendance_month_close_handler.go   # 考勤财务式月结封档与反结账 + attendance_month_close_test.go
 │       │   ├── attendance_feishu_handler.go        # 飞书管理群异常推送、代请假/补卡双向联动、直接撤回 HRM 请假及飞书审批取消、组织架构下拉选项 + attendance_feishu_test.go
@@ -115,11 +123,18 @@ yw-attendance-engine/
 │       │   ├── feishu_webhook.go                   # 飞书审批事件回调验签与 DispatchFeishuApproval 统一分发
 │       │   ├── bpm_handler.go                      # 完整 BPM 流程实例、审批详情、BPMN 视图与任务撤回接口
 │       │   ├── infra_handler.go / infra_job_handler.go # /metrics Prometheus 探针、HotCache 状态、原生 infra_job 调度器 + infra_job_test.go
-│       │   ├── infra_modules_handler.go            # 文件与图纸库、参数配置、轻量异常日志采集 (ErrorLogMiddleware 含扫描与断流过滤) 与系统运行状态监控 + infra_modules_test.go
-│       │   ├── system_handler.go                   # RBAC 鉴权与系统管理（菜单过滤自动剔除 CRM 及冗余运维/系统节点）
-│       │   ├── websocket_handler.go / handler.go / middleware.go
+│       │   ├── infra_modules_handler.go            # 文件与图纸库、参数配置、轻量异常日志采集(含批量更新状态与扫描/断流过滤)与系统运行状态监控 + infra_modules_test.go
+│       │   ├── surveillance_handler.go             # 监控墙/NVR/AI 规则与误报飞轮/HMAC Webhook/256 容量 aiAlertCh 异步闭环 + surveillance_handler_test.go
+│       │   ├── system_handler.go                   # RBAC 鉴权、字典内存+gzip 缓存与菜单过滤(放行 13050/13060/13070/13071)
+│       │   ├── websocket_handler.go / handler.go / middleware.go # WebSocket 线程安全广播(wsClient)与全局中间件链
 │       │   ├── security_and_fixes_test.go          # 鉴权/CORS、月结保护、飞书防重放、文件上传、Cron、菜单过滤及四大运维模块单测
 │       │   └── attendance_sqlite_integration_test.go # HTTP + SQLite 端到端集成测试
+│       ├── surveillance/
+│       │   ├── isc_adapter.go                      # 海康 iSecure Center Artemis OpenAPI 客户端（HMAC-SHA256、200路巡检、预览/回放/PTZ/抓拍）
+│       │   ├── mediamtx_adapter.go                 # EdgeMediaMTXAdapter（预留 License 溢出 WebRTC/HLS 扩容）
+│       │   ├── mock_adapter.go                     # 离线联调用 MockAdapter（playerMode="mock"）
+│       │   ├── validator.go / factory.go           # WSS URL 安全改写校验、边缘 Webhook HMAC-SHA256 验签与工厂装配
+│       │   └── surveillance_test.go                # Artemis 签名、WSS 改写与 Webhook 验签单测
 │       ├── hikvision/
 │       │   ├── gateway.go                          # 海康互联统一网关（App/User-Access-Token 缓存与 code2Token、RSA 加解密对齐、REST 请求封装）+ gateway_test.go
 │       │   ├── sync_manager.go                     # 海康第一阶段深度同步（根部门发现、部门映射同步、人员下发/销权、云端人员分页拉取比对补齐）
@@ -150,11 +165,14 @@ yw-attendance-engine/
 - **核心 PRAGMA 基线**：
   - `WriteDB`: `journal_mode=WAL`、`synchronous=NORMAL`、`mmap_size=33554432` (32MiB)、`cache_size=-8000` (8MiB)、`wal_autocheckpoint=0`、`busy_timeout=10000`、`_txlock=immediate`、`SetMaxOpenConns(1)`
   - `ReadDB`: `mode=ro&_query_only=on`、`query_only(ON)`、`SetMaxOpenConns(4..6)`
-- **核心业务表（共 33 张：`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 + `005_infra_modules.sql` 3 张 + `008_hikvision_deep_integration.sql` 1 张；另含 `003_indexes_and_fixes.sql` 10 个与 `008` 1 个热查询复合索引）**：
+- **核心业务表（共 39 张：`001` 28 张 + `002_feishu_approval_center` 1 张 + `005_infra_modules` 3 张 + `008_hikvision` 1 张 + `011_surveillance_mvp` 6 张；另含 `003`/`008`/`011` 热查询与幂等索引）**：
   - **考勤与 HRM**：`attendance_employee`、`attendance_raw_record`、`attendance_daily_summary`、`attendance_shift_rule`、`attendance_hikvision_config`、`attendance_hik_dept_mapping`、`attendance_device`、`attendance_month_close`、`attendance_feishu_config`、`attendance_proxy_application`、`attendance_weekly_rank_config`、`attendance_leave_record`、`hrm_employee`、`hrm_attendance_leave`
+  - **监控与 AI 安全**：`surveillance_provider_config`、`surveillance_nvr`、`surveillance_camera`（无 `online_status` 盘字段）、`surveillance_ai_rule`、`surveillance_ai_alert`（纯元数据与 R2/MinIO URL，零 BLOB）、`surveillance_edge_node`
   - **系统 RBAC 与缓存**：`system_users`、`system_role`、`system_user_role`、`system_menu`、`system_role_menu`、`system_dept`、`system_post`、`system_dict_type`、`system_dict_data`、`system_feishu_app_config`、`sys_kv_cache`
   - **审批与调度**：`bpm_process_instance`、`bpm_task`、`feishu_approval_definition`、`infra_job`、`infra_job_log`
   - **基础设施与运维**：`infra_file`、`infra_config`、`infra_api_error_log`
+
+*(注：监控与 AI 安全识别架构设计 RFC 位于工作区根目录 `docs/camera-gateway-rfc.md` 与 `docs/camera-ai-safety-rfc.md`。)*
 
 ### HotCache Key 规范（替代原 Redis）
 
@@ -169,14 +187,18 @@ yw-attendance-engine/
 | `attendance:feishu:weekly_rank:<tenantID>:<fromDate>` | 内存 + `sys_kv_cache` (`SetNX`) | 7 天 | 飞书每周考勤排行榜防重复推送锁 |
 | `infra:job:run:<jobID>:<YYYYMMDDHHMM>` | 内存 + `sys_kv_cache` (`SetNX`) | 90 秒 | 原生定时任务分钟级防重触发锁 |
 | `infra:cfg:<configKey>` | 内存 | 5 分钟 | 系统参数配置（`infra_config`）按 Key 读取热缓存 |
+| `surv:cam_online:<cameraIndexCode>` | 纯内存 (`SetMemory`) | 10 分钟 | 监控通道实时在线状态与最近巡检时间（零写盘） |
+| `surv:edge_hb:<nodeID>` | 纯内存 (`SetMemory`) | 120 秒 | 边缘 GPU 推理节点在线态与显存/FPS/队列遥测 |
+| `surv:cooldown:<tenantID>:<camCode>:<rule>` | 纯内存 (`SetNXMemory`) | `cooldown_seconds` | AI 安全告警通道+规则防刷屏冷却锁（补传跳过） |
+| `surv:wh_nonce:<tenantID>:<nodeID>:<nonce>` | 纯内存 (`SetNXMemory`) | 300 秒 | 边缘 Webhook `X-YW-Nonce` 防重放锁定 |
 
-### 生产菜单域结构（`006_menu_restructure.sql` 扁平 2 级）
+### 生产菜单域结构（`006_menu_restructure.sql` + `011_surveillance_mvp.sql` 扁平 2 级）
 
 | 顶级业务域 (menu_id) | 二级菜单与 `menu_id` | 核心前端路由/说明 |
 | :--- | :--- | :--- |
 | **考勤与人事** (`1476`) | `考勤核算台账(1524)`、`打卡流水日志(1510)`、`请假与补卡(1521)`、`员工花名册(1478)`、`班次与设备配置(1520)` | `/hrm/attendance/{month,clock,leave,config}`、`/hrm/employee/list` |
 | **审批与协同** (`148`) | `待办审批(166)`、`发起申请(753)`、`我的申请(164)`、`已办记录(167)`、`飞书审批流配置(13050)` | `/bpm/task/{todo,create,my,done}`、`/bpm/manager/feishu-approval-flow` |
-| **运维与平台** (`2`) | `系统运行状态(13060)`、`定时任务(14)`、`文件与图纸库(95)`、`异常与回调日志(89)`、`系统参数配置(10)` | `/infra/{monitor,job,file,api-error-log,config}` |
+| **运维与平台** (`2`) | `系统运行状态(13060)`、`定时任务(14)`、`文件与图纸库(95)`、`异常与回调日志(89)`、`系统参数配置(10)`、`视频监控墙(13070)`、`AI安全告警与配置(13071)` | `/infra/{monitor,job,file,api-error-log,config}`、`/infra/surveillance/{wall,center}` |
 | **组织与权限** (`1`) | `部门管理(7)`、`岗位管理(8)`、`用户管理(4)`、`角色管理(5)`、`字典管理(9)`、`菜单管理(6)` | `/system/{dept,post,user,role,dict,menu}` |
 
 ---
@@ -184,9 +206,13 @@ yw-attendance-engine/
 ## 5. 核心 API 与业务逻辑
 
 - **API 路由兼容与新增能力**：
-  - 基础探针与系统接口：`/health`（含内存与 SQLite 池/PRAGMA 状态）、`/metrics`、`/admin-api/attendance/**`、`/admin-api/hrm/**`、`/admin-api/system/**`、`/admin-api/bpm/**`、`/admin-api/infra/**`、`/hik-push`、`/webhook/feishu`。
+  - 基础探针与系统接口：`/health`（含内存与 SQLite 池/PRAGMA 状态）、`/metrics`、`/admin-api/attendance/**`、`/admin-api/hrm/**`、`/admin-api/system/**`（含内存+gzip 缓存 `dict-data/simple-list` 与菜单树）、`/admin-api/bpm/**`、`/admin-api/infra/**`、`/admin-api/surveillance/**`、`/hik-push`、`/webhook/feishu`、`/webhook/surveillance/*`。
+  - **员工部门/岗位规范化与批量组织接口**：员工花名册列表/详情/保存支持标准化部门名称与岗位显示，提供部门树筛选及单/批量组织部门岗位更新接口（拦截非法的海康占位部门名称）。
   - **海康互联深度整合接口**：`/admin-api/attendance/hikvision-config/{discover-root-depart,dept-mappings,dept-mappings/save,dept-mappings/create-hik,pull-persons}` 与 `/admin-api/attendance/employee/{batch-sync-hikvision,revoke-hikvision}`，实现 `User-Access-Token` 鉴权、部门树映射、批量下发/注销门禁凭证及反向同步比对。
-  - **基础设施与运维模块**：`/admin-api/infra/monitor/status`、`/admin-api/infra/file/{upload,static/:filename,page,create,delete,delete-list}`、`/admin-api/infra/config/{get-value-by-key,page,get,create,update,delete,delete-list,export-excel}`、`/admin-api/infra/api-error-log/{page,update-status,export-excel}`；全站接入 `AuthMiddleware`（Bearer 鉴权与白名单隔离）及 `ErrorLogMiddleware`（自动捕获 5xx/403/已知业务写接口 400 与回调异常，自动过滤外网扫描探测与客户端断流噪声）。
+  - **管理监控终端与 AI 安全告警闭环接口**：
+    - `/admin-api/surveillance/{overview,provider/*,nvr/*,camera/*,stream/*,ptz/control,ai/rule/*,ai/alert/*,edge-node/*}`：覆盖概览看板、接入源连通性测试、6 台 NVR/摄像头台账、预览/回放/PTZ/抓拍、AI 规则、告警台账/误报标注/样本导出/模拟告警及边缘 `.env` 部署配置生成（全接口密钥 AES 加密存储、`****` 脱敏保留、飞书 Webhook SSRF 校验）。
+    - `/webhook/surveillance/{ai-alert,edge-heartbeat}`：无需登录拦截但强制校验 `HMAC-SHA256` + `X-YW-Timestamp`（`±300s`）+ `X-YW-Nonce`（`300s` 防重放），仅写纯内存热缓存与事件元数据 URL。
+  - **基础设施与运维模块**：`/admin-api/infra/monitor/status`、`/admin-api/infra/file/{upload,static/:filename,page,create,delete,delete-list}`、`/admin-api/infra/config/{get-value-by-key,page,get,create,update,delete,delete-list,export-excel}`、`/admin-api/infra/api-error-log/{page,update-status,batch-update-status,export-excel}`；全站接入 `AuthMiddleware` 及 `ErrorLogMiddleware`（自动捕获 5xx/403/已知业务写接口 400 与回调异常，过滤扫描探测与断流噪声）。
   - **模块化飞书审批流配置中心**：`/admin-api/bpm/feishu-approval/{presets,list,get,save,delete,import-from-feishu,publish,subscribe}`，支持 `attendance_proxy` / `kingdee_erp` / `custom` 模块、从飞书反向导入控件结构、API 字段对齐映射（含 `fieldList` 明细数组如 `FEntity[].FMaterialId`）与插件式回调分发（`DispatchFeishuApproval`）。
   - **飞书组织与车间人员选项**：`/admin-api/attendance/feishu/org-options`（返回已同步部门及主管 `leaderOpenId`、飞书员工与车间在职员工名册）。
   - **BPM 详情与任务流转**：`/admin-api/bpm/process-instance/{get-approval-detail,get-bpmn-model-view,get-print-data,get-next-approval-nodes,get-form-fields-permission,cancel-by-admin}`、`/admin-api/bpm/task/{list-by-process-instance-id,withdraw}`。
@@ -235,11 +261,11 @@ yw-attendance-engine/
 
 ## 7. 后续开发指南 (Dev Guidelines)
 
-1. **Schema 变更与菜单兼容**：在 `migrations/` 增量新增 SQL 文件（使用 `INTEGER` 布尔与 `Asia/Shanghai` 文本时间，保留 `tenant_id`、`deleted` 软删字段），确保幂等兼容旧库启动升级；注意 `ensureAttendanceFeishuSchema()` 需保持菜单 `13050`（飞书审批流配置）挂接在 `parent_id = 148`、`path = 'manager/feishu-approval-flow'` 下，避免重启回退至废弃目录 `149`。
-2. **Domain / Repository 层与测试覆盖**：纯内存领域计算放在 `internal/domain/`；SQL 读写在 `internal/adapters/repositories/` 与 `handlers/http/` 严格区分 `store.ReadDB` 与 `store.WithWriteTx` / `store.ExecWrite` / `store.WriteQueryRowInt64`，日期字段使用 `db.LocalTime` / `db.NullLocalTime`；新增鉴权、菜单或运维接口需同步补充 `security_and_fixes_test.go` 与集成测试验证。
+1. **Schema 变更与菜单兼容**：在 `migrations/` 增量新增 SQL 文件（使用 `INTEGER` 布尔与 `Asia/Shanghai` 文本时间，保留 `tenant_id`、`deleted` 软删字段），确保幂等兼容旧库启动升级；注意 `ensureAttendanceFeishuSchema()` 需保持菜单 `13050` 挂接在 `parent_id = 148`、`path = 'manager/feishu-approval-flow'`；`运维与平台` 下新菜单（`13060`、`13070`、`13071`）须同步写入 `system_handler.go` `isObsoleteMenu` 白名单，且严禁使用 `iot`/`ai`/`im`/`mp`/`cms` 前缀或 `monitors` 路径。
+2. **Domain / Repository 层与测试覆盖**：纯内存领域计算放在 `internal/domain/`；SQL 读写严格区分 `store.ReadDB` 与 `store.WithWriteTx` / `store.ExecWrite` / `store.WriteQueryRowInt64`，日期字段使用 `db.LocalTime` / `db.NullLocalTime`；新增鉴权、菜单或运维接口需同步补充 `security_and_fixes_test.go` 与集成测试验证。
 3. **工程红线与注意事项**：
    - **严禁通过 API 新建飞书审批定义**：绝不允许调用空 `approval_code` 的 `POST /open-apis/approval/v4/approvals`。仅允许对**已存在**的 API 模版通过 `OverwriteApprovalDefinition` / `OverwriteGenericApprovalDefinition` 执行「先 `GET` 校验存在 → 显式传 `approval_code` 覆写 → 校验返回 `approval_code == targetCode`」的安全就地覆写；同步遵守已验证的飞书 v4 协议细节（`config.can_update_process: true`；POST `form_content` 用 `"value"`，GET 返回 `"option"` / `"children"`）。
    - **金蝶 WebAPI 审核约束**：调用金蝶审核接口必须强制传递 `"IsVerifyProcInst": "false"`（配置中心 `kingdee_erp` 模块已由服务端强制锁定）。
-   - **密钥安全**：严禁在源码、日志或数据库中硬编码、明文打印或明文保存飞书 `app_secret`、海康 `app_secret`/`auth_password`、Webhook URL、金蝶密钥及 Cloudflare R2 凭证（DB 必须经 AES 加解密，R2 凭证仅存于权限 `600` 的 `.env`）。
-   - **全链路请求头与工号规范**：所有非白名单内部 API 均需携带 `tenant-id: 1` 请求头；海康等外部实体工号入库/查询务必经过 `FormatFactoryEmployeeNo` 处理。
-   - **WAL Checkpoint 隔离**：`WriteDB` 必须保持 `PRAGMA wal_autocheckpoint = 0`，严禁在应用代码中手动执行 `PRAGMA wal_checkpoint`，以免破坏 Litestream WAL 复制链。
+   - **密钥安全**：严禁在源码、日志或数据库中硬编码、明文打印或明文保存飞书 `app_secret`、海康 `app_secret`/`auth_password`、iSC/Edge `webhook_secret`、Webhook URL、金蝶密钥及 Cloudflare R2 凭证（DB 必须经 AES 加解密，R2 凭证仅存于权限 `600` 的 `.env`）。
+   - **全链路请求头与工号/WS 规范**：所有非白名单内部 API 均需携带 `tenant-id: 1` 请求头；海康等外部实体工号入库/查询务必经过 `FormatFactoryEmployeeNo` 处理；前端连接 `/infra/ws` 必须传递 `getAccessToken()`（严禁误传 `getRefreshToken()`）。
+   - **WAL Checkpoint 与零 BLOB / 零高频写盘隔离**：`WriteDB` 必须保持 `PRAGMA wal_autocheckpoint = 0`，严禁在应用代码中手动执行 `PRAGMA wal_checkpoint`；监控 384 路在线状态与边缘 GPU 心跳**仅允许驻留纯内存 `HotCache.SetMemory`**，证据图/视频仅存 URL 严禁写入 SQLite BLOB 亦严禁经过 `GOMEMLIMIT=20MiB` Go 进程中转字节流。
