@@ -37,14 +37,14 @@ func (h *AttendanceUIHandler) ensureAttendanceFeishuSchema() {
 	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "feishu_instance_code", "TEXT NOT NULL DEFAULT ''")
 	_ = h.store.EnsureColumn(ctx, "attendance_leave_record", "reason", "TEXT NOT NULL DEFAULT ''")
 
-	// 确保审批与协同下存在可见的「飞书审批流配置」菜单 (id=13050)，并赋权给拥有 148/149 权限的角色
+	// 确保审批与协同下存在可见的「飞书审批流」菜单 (id=13050)，并赋权给拥有 148/149 权限的角色
 	_, _ = h.store.ExecWrite(ctx, `
 		INSERT INTO system_menu (
 			id, name, permission, type, sort, parent_id, path, icon,
 			component, component_name, status, visible, keep_alive, always_show, deleted
 		)
 		SELECT
-			13050, '飞书审批流配置', 'attendance:feishu:config', 2, 5, 148, 'manager/feishu-approval-flow', 'ep:connection',
+			13050, '飞书审批流', 'attendance:feishu:config', 2, 5, 148, 'manager/feishu-approval-flow', 'ep:connection',
 			'attendance/config/feishuFlow', 'FeishuApprovalFlowConfig', 0, 1, 1, 1, 0
 		WHERE EXISTS (SELECT 1 FROM system_menu WHERE id = 148 AND deleted = 0)
 		ON CONFLICT (id) DO UPDATE SET

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"yw-attendance-engine/internal/adapters/repositories"
 	"yw-attendance-engine/internal/domain/attendance"
 	"yw-attendance-engine/internal/domain/system"
+	"yw-attendance-engine/migrations"
 )
 
 type securityTestEnv struct {
@@ -575,10 +577,10 @@ func TestFilterOutObsoleteMenus(t *testing.T) {
 		{ID: 14, ParentID: 2, Name: "定时任务", Type: 2, Path: "job", Component: "infra/job/index"},
 		{ID: 95, ParentID: 2, Name: "文件管理", Type: 2, Path: "file", Component: "infra/file/index"},
 		{ID: 10, ParentID: 2, Name: "配置管理", Type: 2, Path: "config", Component: "infra/config/index"},
-		{ID: 89, ParentID: 2, Name: "异常日志", Type: 2, Path: "api-error-log", Component: "infra/apiErrorLog/index"},
+		{ID: 89, ParentID: 2, Name: "异常回调日志", Type: 2, Path: "api-error-log", Component: "infra/apiErrorLog/index"},
 		{ID: 13060, ParentID: 2, Name: "系统运行状态", Type: 2, Path: "monitor", Component: "infra/monitor/index"},
 		{ID: 13070, ParentID: 2, Name: "视频监控墙", Permission: "surveillance:camera:query", Type: 2, Path: "surveillance/wall", Component: "surveillance/wall/index"},
-		{ID: 13071, ParentID: 2, Name: "AI安全告警与配置", Permission: "surveillance:alert:query", Type: 2, Path: "surveillance/center", Component: "surveillance/center/index"},
+		{ID: 13071, ParentID: 2, Name: "AI告警配置", Permission: "surveillance:alert:query", Type: 2, Path: "surveillance/center", Component: "surveillance/center/index"},
 		{ID: 773, ParentID: 2, Name: "监控中心", Type: 1, Path: "monitors"},
 		{ID: 17, ParentID: 773, Name: "Redis 监控", Type: 2, Path: "redis", Component: "infra/redis/index"},
 		{ID: 19, ParentID: 2, Name: "代码生成", Type: 2, Path: "codegen", Component: "infra/codegen/index"},
@@ -587,7 +589,7 @@ func TestFilterOutObsoleteMenus(t *testing.T) {
 
 		{ID: 148, ParentID: 0, Name: "工作流程", Type: 1, Path: "/bpm"},
 		{ID: 149, ParentID: 148, Name: "流程管理", Type: 1, Path: "manager"},
-		{ID: 13050, ParentID: 149, Name: "飞书审批流配置", Type: 2, Path: "feishu-approval-flow", Component: "attendance/config/feishuFlow"},
+		{ID: 13050, ParentID: 149, Name: "飞书审批流", Type: 2, Path: "feishu-approval-flow", Component: "attendance/config/feishuFlow"},
 		{ID: 168, ParentID: 149, Name: "用户分组", Type: 2, Path: "user-group", Component: "bpm/group/index"},
 		{ID: 163, ParentID: 148, Name: "审批中心", Type: 2, Path: "task"},
 		{ID: 166, ParentID: 163, Name: "待办任务", Type: 2, Path: "todo", Component: "bpm/task/todo/index"},
@@ -773,4 +775,46 @@ func TestInfraModules_FileConfigErrorLogMonitor(t *testing.T) {
 	require.NotEmpty(t, monResp.Data.Runtime.GoVersion)
 	require.Greater(t, monResp.Data.Runtime.Goroutines, 0)
 	require.Equal(t, "wal", monResp.Data.SQLite.JournalMode)
+}
+
+func TestSimplifyMenuNamesMigrationAndSchema(t *testing.T) {
+	env := setupSecurityTestEnv(t)
+	ctx := context.Background()
+
+	// Seed legacy menu rows that exist in production DB prior to 012 migration
+	_, err := env.store.ExecWrite(ctx, `
+		INSERT OR REPLACE INTO system_menu (id, name, permission, type, sort, parent_id, path, icon, component, component_name, status, visible, keep_alive, always_show, deleted)
+		VALUES
+			(148, '审批与协同', '', 1, 20, 0, '/bpm', 'ep:stamp', '', '', 0, 1, 1, 1, 0),
+			(13050, '飞书审批流配置', 'attendance:feishu:config', 2, 5, 148, 'manager/feishu-approval-flow', 'ep:connection', 'attendance/config/feishuFlow', 'FeishuApprovalFlowConfig', 0, 1, 1, 1, 0),
+			(1520, '班次与设备配置', 'attendance:config:query', 2, 5, 1476, 'attendance/config', 'ep:setting', 'attendance/config/index', 'AttendanceConfig', 0, 1, 1, 1, 0),
+			(89, '异常与回调日志', 'infra:api-error-log:query', 2, 4, 2, 'api-error-log', 'ep:warning', 'infra/apiErrorLog/index', 'InfraApiErrorLog', 0, 1, 1, 1, 0)
+	`)
+	require.NoError(t, err)
+
+	sqlBytes, err := fs.ReadFile(migrations.FS, "012_simplify_menu_names.sql")
+	require.NoError(t, err)
+
+	// Execute twice to verify idempotency
+	for i := 0; i < 2; i++ {
+		_, err = env.store.ExecWrite(ctx, string(sqlBytes))
+		require.NoError(t, err)
+	}
+
+	// Verify startup schema ensure does not revert 13050 back to '飞书审批流配置'
+	attUI := &AttendanceUIHandler{store: env.store}
+	attUI.ensureAttendanceFeishuSchema()
+
+	expected := map[int64]string{
+		13050: "飞书审批流",
+		1520:  "班次与设备",
+		13071: "AI告警配置",
+		89:    "异常回调日志",
+	}
+	for id, wantName := range expected {
+		var gotName string
+		err := env.store.ReadDB.QueryRowContext(ctx, `SELECT name FROM system_menu WHERE id = ?`, id).Scan(&gotName)
+		require.NoError(t, err, "query menu id %d", id)
+		require.Equal(t, wantName, gotName, "menu id %d name after migration", id)
+	}
 }
