@@ -1,8 +1,10 @@
 package http
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -14,6 +16,7 @@ import (
 
 	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/adapters/hikvision"
+	"yw-attendance-engine/internal/domain/attendance"
 )
 
 // ExportEmployee 导出考勤专用的员工基础信息
@@ -354,26 +357,343 @@ func getChineseWeekday(weekday time.Weekday) string {
 	}
 }
 
+type leaveTimeInterval struct {
+	start time.Time
+	end   time.Time
+}
+
+func parseExporterClockOnDate(date time.Time, timeStr string, loc *time.Location) time.Time {
+	t, err := time.ParseInLocation("15:04:05", timeStr, loc)
+	if err != nil {
+		t, _ = time.ParseInLocation("15:04", timeStr, loc)
+	}
+	y, m, d := date.In(loc).Date()
+	return time.Date(y, m, d, t.Hour(), t.Minute(), t.Second(), 0, loc)
+}
+
+func normalizeExporterFactoryName(factoryName string) string {
+	if strings.Contains(factoryName, "鳌头") {
+		return "鳌头厂区"
+	}
+	return "新和厂区"
+}
+
+func isSameExporterDay(a, b time.Time, loc *time.Location) bool {
+	ay, am, ad := a.In(loc).Date()
+	by, bm, bd := b.In(loc).Date()
+	return ay == by && am == bm && ad == bd
+}
+
+// resolveExporterShiftRules 加载当前租户班次规则（失败或未配置时回退默认白/夜班规则）
+func resolveExporterShiftRules(ctx context.Context, store *db.Store, tenantID int64) (attendance.ShiftRule, attendance.ShiftRule) {
+	dayRule := attendance.DefaultDayShiftRule
+	nightRule := attendance.DefaultNightShiftRule
+	if store == nil || store.ReadDB == nil {
+		return dayRule, nightRule
+	}
+
+	rows, err := store.ReadDB.QueryContext(ctx, `
+		SELECT shift_code, shift_name, start_time, end_time, is_cross_day,
+		       late_tolerance_minutes, early_tolerance_minutes, standard_work_hours
+		FROM attendance_shift_rule
+		WHERE tenant_id = ? AND deleted = 0`, tenantID)
+	if err != nil {
+		return dayRule, nightRule
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var code, name, start, end string
+		var crossDay int
+		var lateTol, earlyTol int
+		var stdHours float64
+		if err := rows.Scan(&code, &name, &start, &end, &crossDay, &lateTol, &earlyTol, &stdHours); err == nil {
+			if code == string(attendance.ShiftDay) {
+				dayRule.ShiftName = name
+				dayRule.StartTime = start
+				dayRule.EndTime = end
+				dayRule.IsCrossDay = crossDay != 0
+				dayRule.LateTolerance = lateTol
+				dayRule.EarlyTolerance = earlyTol
+				dayRule.StandardWorkHours = stdHours
+			} else if code == string(attendance.ShiftNight) {
+				nightRule.ShiftName = name
+				nightRule.StartTime = start
+				nightRule.EndTime = end
+				nightRule.IsCrossDay = crossDay != 0
+				nightRule.LateTolerance = lateTol
+				nightRule.EarlyTolerance = earlyTol
+				nightRule.StandardWorkHours = stdHours
+			}
+		}
+	}
+	return dayRule, nightRule
+}
+
+// loadApprovedLeaveMap 查询导出区间内已审批通过的请假记录，按标准化工号与厂区索引
+func loadApprovedLeaveMap(
+	ctx context.Context,
+	store *db.Store,
+	tenantID int64,
+	startDate, endDate time.Time,
+	loc *time.Location,
+) map[string][]attendance.LeaveRecord {
+	leaveMap := make(map[string][]attendance.LeaveRecord)
+	if store == nil || store.ReadDB == nil {
+		return leaveMap
+	}
+
+	rows, err := store.ReadDB.QueryContext(ctx, `
+		SELECT COALESCE(employee_no,''), COALESCE(factory_name,'新和厂区'), start_time, end_time, COALESCE(leave_hours,0)
+		FROM attendance_leave_record
+		WHERE tenant_id = ? AND deleted = 0 AND approval_status = 1
+		  AND end_time >= ? AND start_time <= ?`,
+		tenantID,
+		startDate.In(loc).Format("2006-01-02 00:00:00"),
+		endDate.AddDate(0, 0, 1).In(loc).Format("2006-01-02 23:59:59"))
+	if err != nil {
+		return leaveMap
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var empNo, fName string
+		var st, et db.LocalTime
+		var hrs float64
+		if err := rows.Scan(&empNo, &fName, &st, &et, &hrs); err == nil {
+			fac := normalizeExporterFactoryName(fName)
+			normEmpNo := attendance.FormatFactoryEmployeeNo(empNo, fac)
+			rec := attendance.LeaveRecord{
+				EmployeeNo:  normEmpNo,
+				FactoryName: fac,
+				StartTime:   st.Time,
+				EndTime:     et.Time,
+				LeaveHours:  hrs,
+			}
+			facKey := fmt.Sprintf("%s_%s", normEmpNo, fac)
+			leaveMap[facKey] = append(leaveMap[facKey], rec)
+			if empNo != "" && empNo != normEmpNo {
+				rawKey := fmt.Sprintf("%s_%s", empNo, fac)
+				leaveMap[rawKey] = append(leaveMap[rawKey], rec)
+			}
+			if normEmpNo != "" {
+				leaveMap[normEmpNo] = append(leaveMap[normEmpNo], rec)
+			}
+		}
+	}
+	return leaveMap
+}
+
+func computeShiftLeaveDuration(
+	d time.Time,
+	empLeaves []attendance.LeaveRecord,
+	rule attendance.ShiftRule,
+	isNight bool,
+	loc *time.Location,
+) (float64, float64, bool) {
+	shiftStart := parseExporterClockOnDate(d, rule.StartTime, loc)
+	endBase := d
+	if rule.IsCrossDay || isNight {
+		endBase = d.AddDate(0, 0, 1)
+	}
+	shiftEnd := parseExporterClockOnDate(endBase, rule.EndTime, loc)
+	if !shiftEnd.After(shiftStart) {
+		shiftEnd = parseExporterClockOnDate(d.AddDate(0, 0, 1), rule.EndTime, loc)
+	}
+
+	var clipped []leaveTimeInterval
+	for _, lv := range empLeaves {
+		lvStart := lv.StartTime.In(loc)
+		lvEnd := lv.EndTime.In(loc)
+		if lvStart.Equal(lvEnd) {
+			if isSameExporterDay(lvStart, d, loc) {
+				std := rule.StandardWorkHours
+				if std <= 0 {
+					if isNight {
+						std = 11.5
+					} else {
+						std = 11.0
+					}
+				}
+				return std, std, true
+			}
+			continue
+		}
+		if lvEnd.Before(lvStart) {
+			continue
+		}
+		cs := lvStart
+		if shiftStart.After(cs) {
+			cs = shiftStart
+		}
+		ce := lvEnd
+		if shiftEnd.Before(ce) {
+			ce = shiftEnd
+		}
+		if ce.After(cs) {
+			clipped = append(clipped, leaveTimeInterval{start: cs, end: ce})
+		}
+	}
+	if len(clipped) == 0 {
+		return 0, 0, false
+	}
+
+	sort.Slice(clipped, func(i, j int) bool {
+		if clipped[i].start.Equal(clipped[j].start) {
+			return clipped[i].end.Before(clipped[j].end)
+		}
+		return clipped[i].start.Before(clipped[j].start)
+	})
+	merged := []leaveTimeInterval{clipped[0]}
+	for _, iv := range clipped[1:] {
+		last := &merged[len(merged)-1]
+		if !iv.start.After(last.end) {
+			if iv.end.After(last.end) {
+				last.end = iv.end
+			}
+		} else {
+			merged = append(merged, iv)
+		}
+	}
+
+	mealBreaks := rule.MealBreaks
+	if len(mealBreaks) == 0 {
+		if isNight {
+			mealBreaks = attendance.DefaultNightShiftRule.MealBreaks
+		} else {
+			mealBreaks = attendance.DefaultDayShiftRule.MealBreaks
+		}
+	}
+
+	var totalLeaveDur time.Duration
+	for _, iv := range merged {
+		segDur := iv.end.Sub(iv.start)
+		for _, mb := range mealBreaks {
+			mBase := d
+			if mb.IsNextDay {
+				mBase = d.AddDate(0, 0, 1)
+			}
+			mStart := parseExporterClockOnDate(mBase, mb.StartTime, loc)
+			mEnd := parseExporterClockOnDate(mBase, mb.EndTime, loc)
+			ovStart := iv.start
+			if mStart.After(ovStart) {
+				ovStart = mStart
+			}
+			ovEnd := iv.end
+			if mEnd.Before(ovEnd) {
+				ovEnd = mEnd
+			}
+			if ovEnd.After(ovStart) {
+				segDur -= ovEnd.Sub(ovStart)
+			}
+		}
+		if segDur > 0 {
+			totalLeaveDur += segDur
+		}
+	}
+
+	leaveHours := math.Round(totalLeaveDur.Hours()*10) / 10
+	if leaveHours <= 0 {
+		return 0, 0, false
+	}
+
+	stdHours := rule.StandardWorkHours
+	if stdHours <= 0 {
+		if isNight {
+			stdHours = 11.5
+		} else {
+			stdHours = 11.0
+		}
+	}
+	return leaveHours, stdHours, true
+}
+
+// resolveDailyLeaveLabel 计算当日请假标识：全天返回"假"，时段请假返回"假XH"（X 为剔除就餐后的剩余可出勤/实出勤工时）
+func resolveDailyLeaveLabel(
+	d time.Time,
+	s *ExportDailySummary,
+	empLeaves []attendance.LeaveRecord,
+	dayRule, nightRule attendance.ShiftRule,
+	loc *time.Location,
+) (string, bool) {
+	if len(empLeaves) == 0 {
+		return "", false
+	}
+	if loc == nil {
+		loc = db.ShanghaiLoc()
+	}
+
+	var leaveHours, stdHours float64
+	var ok bool
+
+	if s != nil && strings.EqualFold(s.ShiftCode, string(attendance.ShiftNight)) {
+		leaveHours, stdHours, ok = computeShiftLeaveDuration(d, empLeaves, nightRule, true, loc)
+	} else {
+		leaveHours, stdHours, ok = computeShiftLeaveDuration(d, empLeaves, dayRule, false, loc)
+		if !ok && (s == nil || (!s.ClockInTime.Valid && !s.ClockOutTime.Valid)) {
+			leaveHours, stdHours, ok = computeShiftLeaveDuration(d, empLeaves, nightRule, true, loc)
+		}
+	}
+
+	if !ok {
+		return "", false
+	}
+	if leaveHours >= stdHours-1e-9 {
+		return "假", true
+	}
+
+	remainHours := math.Round((stdHours-leaveHours)*10) / 10
+	if remainHours <= 0 {
+		return "假", true
+	}
+	return "假" + strconv.FormatFloat(remainHours, 'f', -1, 64) + "H", true
+}
+
 // calculateCellShiftText 核心状态映射计算
-func calculateCellShiftText(emp *ExportEmployee, d time.Time, s *ExportDailySummary, isWeekend bool) string {
-	if s == nil {
-		if emp.EntryDate != nil && d.Before(*emp.EntryDate) {
+func calculateCellShiftText(
+	emp *ExportEmployee,
+	d time.Time,
+	s *ExportDailySummary,
+	isWeekend bool,
+	empLeaves []attendance.LeaveRecord,
+	dayRule, nightRule attendance.ShiftRule,
+	loc *time.Location,
+) string {
+	if loc == nil {
+		loc = db.ShanghaiLoc()
+	}
+	dayStart := time.Date(d.In(loc).Year(), d.In(loc).Month(), d.In(loc).Day(), 0, 0, 0, 0, loc)
+	if emp.EntryDate != nil {
+		ed := emp.EntryDate.In(loc)
+		entryDayStart := time.Date(ed.Year(), ed.Month(), ed.Day(), 0, 0, 0, 0, loc)
+		if dayStart.Before(entryDayStart) {
 			return "" // 未入职
 		}
-		return "假" // 全年无休，无打卡记录全部显示“假”
+	}
+
+	if leaveLabel, ok := resolveDailyLeaveLabel(d, s, empLeaves, dayRule, nightRule, loc); ok {
+		return leaveLabel
+	}
+
+	if s == nil {
+		return "旷" // 无打卡且未输入请假，标注“旷”
 	}
 
 	// 入职日期特殊显示（若有需要，保留入职标记）
-	if emp.EntryDate != nil && emp.EntryDate.Year() == d.Year() && emp.EntryDate.Month() == d.Month() && emp.EntryDate.Day() == d.Day() {
+	if emp.EntryDate != nil && isSameExporterDay(*emp.EntryDate, d, loc) {
 		if !s.ClockInTime.Valid && !s.ClockOutTime.Valid {
-			return fmt.Sprintf("%d月%d日入职", int(d.Month()), d.Day())
+			return fmt.Sprintf("%d月%d日入职", int(d.In(loc).Month()), d.In(loc).Day())
 		}
 	}
 
 	status := s.Status
-	// 6: 旷工, 7: 请假, 8: 休息
-	if status == 6 || status == 7 || status == 8 {
+	// 7: 请假（无请假单但人工修改或旧数据标记为请假）
+	if status == 7 {
 		return "假"
+	}
+	// 6: 旷工, 8: 休息（未请假的无出勤记录统一标注“旷”）
+	if status == 6 || status == 8 {
+		return "旷"
 	}
 	if status == 4 {
 		return "缺上班卡"
@@ -452,6 +772,9 @@ func renderEmployeeSection(
 	dateList []time.Time,
 	employeeList []*ExportEmployee,
 	summaryMap map[string]*ExportDailySummary,
+	leaveMap map[string][]attendance.LeaveRecord,
+	dayRule, nightRule attendance.ShiftRule,
+	loc *time.Location,
 	isResignedSection bool,
 	factoryTag string,
 ) int {
@@ -610,22 +933,29 @@ func renderEmployeeSection(
 
 			dayCell := fmt.Sprintf("%s%d", colLetter, rNum)
 
-			fac := emp.FactoryName
-			if fac == "" {
-				fac = "新和厂区"
-			}
-			if strings.Contains(fac, "鳌头") {
-				fac = "鳌头厂区"
-			} else {
-				fac = "新和厂区"
-			}
+			fac := normalizeExporterFactoryName(emp.FactoryName)
 			sumKey := fmt.Sprintf("%s_%s_%s", emp.EmployeeNo, fac, d.Format("2006-01-02"))
 			s := summaryMap[sumKey]
 			if s == nil {
 				s = summaryMap[fmt.Sprintf("%s_%s", emp.EmployeeNo, d.Format("2006-01-02"))]
 			}
 
-			cellText := calculateCellShiftText(emp, d, s, isWeekend)
+			var empLeaves []attendance.LeaveRecord
+			if len(leaveMap) > 0 {
+				normEmpNo := attendance.FormatFactoryEmployeeNo(emp.EmployeeNo, fac)
+				empLeaves = leaveMap[fmt.Sprintf("%s_%s", normEmpNo, fac)]
+				if len(empLeaves) == 0 && emp.EmployeeNo != "" {
+					empLeaves = leaveMap[fmt.Sprintf("%s_%s", emp.EmployeeNo, fac)]
+				}
+				if len(empLeaves) == 0 && normEmpNo != "" {
+					empLeaves = leaveMap[normEmpNo]
+				}
+				if len(empLeaves) == 0 && emp.EmployeeNo != "" {
+					empLeaves = leaveMap[emp.EmployeeNo]
+				}
+			}
+
+			cellText := calculateCellShiftText(emp, d, s, isWeekend, empLeaves, dayRule, nightRule, loc)
 			_ = f.SetCellValue(sheet, dayCell, cellText)
 			if isWeekend {
 				_ = f.SetCellStyle(sheet, dayCell, dayCell, styles.DataWeekendStyle)
@@ -1383,10 +1713,13 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 	_ = f.SetColWidth(matrixSheetTitle, cEntry, cEntry, 13.0)
 	_ = f.SetColWidth(matrixSheetTitle, cMissIn, cMissIn, 10.0)
 
+	dayRule, nightRule := resolveExporterShiftRules(c.Request.Context(), h.store, tenantID)
+	leaveMap := loadApprovedLeaveMap(c.Request.Context(), h.store, tenantID, startDate, endDate, loc)
+
 	currentRowIndex := 1
 	currentRowIndex = renderEmployeeSection(
 		f, matrixSheetTitle, styles, currentRowIndex,
-		"在职人员", startDate, endDate, dateList, allActive, summaryMap, false, factoryTag,
+		"在职人员", startDate, endDate, dateList, allActive, summaryMap, leaveMap, dayRule, nightRule, loc, false, factoryTag,
 	)
 
 	// 离职人员部分 (若有)
@@ -1404,7 +1737,7 @@ func (h *AttendanceUIHandler) ExportAttendanceMatrixExcel(c *gin.Context) {
 
 		currentRowIndex = renderEmployeeSection(
 			f, matrixSheetTitle, styles, currentRowIndex,
-			"离职人员", startDate, endDate, dateList, allResigned, summaryMap, true, factoryTag,
+			"离职人员", startDate, endDate, dateList, allResigned, summaryMap, leaveMap, dayRule, nightRule, loc, true, factoryTag,
 		)
 	}
 
