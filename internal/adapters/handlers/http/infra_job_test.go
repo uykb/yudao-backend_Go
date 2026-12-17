@@ -1,11 +1,13 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"yw-attendance-engine/internal/adapters/db"
 	"yw-attendance-engine/internal/adapters/feishu"
 )
 
@@ -191,5 +193,56 @@ func TestSalesReportSummaryAndMissingCards(t *testing.T) {
 	}
 	if !strings.Contains(missCard, "昨日未提交汇报人员名单") || !strings.Contains(missCard, "王五") {
 		t.Fatalf("missing card missing expected content: %s", missCard)
+	}
+}
+
+func TestInfraJobManualTriggerContextPropagation(t *testing.T) {
+	infra := NewInfraHandler(nil, nil)
+	var observed []bool
+	infra.RegisterJobHandler("manualFlagProbeJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		observed = append(observed, IsInfraJobManualTrigger(ctx))
+		return "ok", nil
+	})
+
+	infra.executeInfraJob(context.Background(), 9991, "manualFlagProbeJob", "{}")
+	infra.executeInfraJob(WithInfraJobManualTrigger(context.Background()), 9992, "manualFlagProbeJob", "{}")
+
+	if len(observed) != 2 || observed[0] || !observed[1] {
+		t.Fatalf("expected [false, true], got %v", observed)
+	}
+	if IsInfraJobManualTrigger(nil) {
+		t.Fatal("expected nil context not to be marked manual")
+	}
+}
+
+func TestWeeklyRankDedupSkipMessageAndForceBypass(t *testing.T) {
+	loc := db.ShanghaiLoc()
+	fromDate, _ := getLastWeekDateRange(time.Now().In(loc))
+	dedupKey := "attendance:feishu:weekly_rank:1:" + fromDate
+
+	cache := db.NewHotCache(nil)
+	cache.SetMemory(dedupKey, "1", time.Hour)
+
+	h := &AttendanceUIHandler{}
+	cfg := weeklyRankConfig{
+		TenantID:       1,
+		Enabled:        true,
+		RoleID:         "role-1",
+		OperatorUserID: "op-1",
+		ChatID:         "oc_test",
+	}
+
+	msg, err := h.runWeeklyRankingPushWithConfig(context.Background(), cache, 1, cfg, false)
+	if err != nil {
+		t.Fatalf("expected skip without error when force=false, got err: %v", err)
+	}
+	if !strings.Contains(msg, "命中 7 天防重锁") || !strings.Contains(msg, fromDate) {
+		t.Fatalf("expected descriptive skip message, got %q", msg)
+	}
+
+	// force=true must bypass the dedup lock and proceed to loadFeishuAppCredentials (which fails cleanly on nil store).
+	msgForce, errForce := h.runWeeklyRankingPushWithConfig(context.Background(), cache, 1, cfg, true)
+	if errForce == nil {
+		t.Fatalf("expected force=true to bypass dedup and reach credential check, got msg=%q", msgForce)
 	}
 }

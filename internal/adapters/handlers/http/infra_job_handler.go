@@ -30,6 +30,25 @@ const (
 // InfraJobFunc defines a runnable Go scheduled job handler.
 type InfraJobFunc func(ctx context.Context, tenantID int64, handlerParam string) (string, error)
 
+type infraJobManualTriggerKey struct{}
+
+// WithInfraJobManualTrigger marks a job execution context as manually triggered (e.g. "执行一次").
+func WithInfraJobManualTrigger(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, infraJobManualTriggerKey{}, true)
+}
+
+// IsInfraJobManualTrigger reports whether the job execution context came from a manual trigger.
+func IsInfraJobManualTrigger(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(infraJobManualTriggerKey{}).(bool)
+	return v
+}
+
 type infraJobRegistry struct {
 	mu          sync.RWMutex
 	handlers    map[string]InfraJobFunc
@@ -464,7 +483,11 @@ func (h *InfraHandler) executeInfraJob(ctx context.Context, jobID int64, handler
 			resultMsg = fmt.Sprintf("未注册的任务处理器: %s", handlerName)
 			return
 		}
-		runCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		baseCtx := context.Background()
+		if ctx != nil {
+			baseCtx = context.WithoutCancel(ctx)
+		}
+		runCtx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 		msg, err := fn(runCtx, 1, handlerParam)
 		cancel()
 		if err != nil {
@@ -776,7 +799,7 @@ func (h *InfraHandler) TriggerInfraJob(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 404, "msg": "未找到定时任务", "data": false})
 		return
 	}
-	go h.executeInfraJob(context.Background(), id, hName, hParam)
+	go h.executeInfraJob(WithInfraJobManualTrigger(context.Background()), id, hName, hParam)
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "已触发异步执行，请在任务日志中查看结果", "data": true})
 }
 

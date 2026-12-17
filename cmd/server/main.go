@@ -83,7 +83,8 @@ func main() {
 
 	// 注册框架原生定时任务处理器（可在「基础设施 -> 定时任务」中可视化管理、启停、修改 Cron 及一键执行）
 	infraHandler.RegisterJobHandler("feishuWeeklyRankJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
-		return attUIHandler.RunWeeklyRankingPushWithParam(ctx, hotCache, tenantID, param, false)
+		force := httpAdapter.IsInfraJobManualTrigger(ctx)
+		return attUIHandler.RunWeeklyRankingPushWithParam(ctx, hotCache, tenantID, param, force)
 	})
 	infraHandler.RegisterJobHandler("feishuSalesReportDailySummaryJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
 		return attUIHandler.RunSalesReportDailySummary(ctx, tenantID, param)
@@ -109,7 +110,7 @@ func main() {
 		}
 		loc := db.ShanghaiLoc()
 		yesterday := time.Now().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
-		cnt, err := attUIHandler.SendAnomalySummaryWithWebhook(ctx, hotCache, tenantID, factory, yesterday, p.WebhookURL, false)
+		cnt, err := attUIHandler.SendAnomalySummaryWithWebhook(ctx, hotCache, tenantID, factory, yesterday, p.WebhookURL, httpAdapter.IsInfraJobManualTrigger(ctx))
 		if err != nil {
 			return "", err
 		}

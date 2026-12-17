@@ -455,7 +455,7 @@ func (h *AttendanceUIHandler) RunWeeklyRankingPush(
 ) (string, error) {
 	cfg := h.loadWeeklyRankConfig(ctx, tenantID)
 	if !force && !cfg.Enabled {
-		return "", nil
+		return "每周考勤排行榜未启用，跳过自动推送；如需测试请点击「执行一次」", nil
 	}
 	return h.runWeeklyRankingPushWithConfig(ctx, cache, tenantID, cfg, force)
 }
@@ -481,7 +481,7 @@ func (h *AttendanceUIHandler) runWeeklyRankingPushWithConfig(
 	if !force && cache != nil {
 		ok, rErr := cache.SetNX(ctx, dedupKey, "1", 7*24*time.Hour)
 		if rErr == nil && !ok {
-			return "", nil
+			return fmt.Sprintf("上周 (%s~%s) 排行榜已推送过（命中 7 天防重锁），跳过自动推送；如需重推请点击「执行一次」", fromDate, toDate), nil
 		}
 		if rErr == nil && ok {
 			acquiredDedup = true
