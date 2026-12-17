@@ -58,6 +58,95 @@ func TestMatchQuartzCronAndNextTimes(t *testing.T) {
 		next[1].Format("2006-01-02 15:04") != "2026-12-21 08:00" {
 		t.Fatalf("unexpected next times: %v", next)
 	}
+
+	// 4. Every Sunday 22:30: "0 30 22 ? * SUN"
+	if !matchQuartzCron("0 30 22 ? * SUN", sun2230) {
+		t.Fatal("expected Sun 22:30 to match '0 30 22 ? * SUN'")
+	}
+	if matchQuartzCron("0 30 22 ? * SUN", sat2230) || matchQuartzCron("0 30 22 ? * SUN", mon2230) || matchQuartzCron("0 30 22 ? * SUN", sun0800) {
+		t.Fatal("expected Sat/Mon 22:30 and Sun 08:00 NOT to match '0 30 22 ? * SUN'")
+	}
+
+	// 5. Last day of month 22:30: "0 30 22 L * ?"
+	lastDayMatches := []time.Time{
+		time.Date(2026, 1, 31, 22, 30, 0, 0, loc),
+		time.Date(2026, 2, 28, 22, 30, 0, 0, loc),
+		time.Date(2028, 2, 29, 22, 30, 0, 0, loc), // leap year
+		time.Date(2026, 4, 30, 22, 30, 0, 0, loc),
+		time.Date(2026, 12, 31, 22, 30, 0, 0, loc),
+	}
+	for _, tm := range lastDayMatches {
+		if !matchQuartzCron("0 30 22 L * ?", tm) {
+			t.Fatalf("expected %s to match '0 30 22 L * ?'", tm.Format("2006-01-02 15:04"))
+		}
+	}
+	lastDayRejects := []time.Time{
+		time.Date(2028, 2, 28, 22, 30, 0, 0, loc),
+		time.Date(2026, 4, 29, 22, 30, 0, 0, loc),
+		time.Date(2026, 12, 30, 22, 30, 0, 0, loc),
+	}
+	for _, tm := range lastDayRejects {
+		if matchQuartzCron("0 30 22 L * ?", tm) {
+			t.Fatalf("expected %s NOT to match '0 30 22 L * ?'", tm.Format("2006-01-02 15:04"))
+		}
+	}
+
+	// 6. L-1 at 09:00: "0 0 9 L-1 * ?"
+	lMinus1Matches := []time.Time{
+		time.Date(2026, 4, 29, 9, 0, 0, 0, loc),
+		time.Date(2026, 2, 27, 9, 0, 0, 0, loc),
+		time.Date(2028, 2, 28, 9, 0, 0, 0, loc),
+	}
+	for _, tm := range lMinus1Matches {
+		if !matchQuartzCron("0 0 9 L-1 * ?", tm) {
+			t.Fatalf("expected %s to match '0 0 9 L-1 * ?'", tm.Format("2006-01-02 15:04"))
+		}
+	}
+	lMinus1Rejects := []time.Time{
+		time.Date(2026, 4, 30, 9, 0, 0, 0, loc),
+		time.Date(2026, 2, 28, 9, 0, 0, 0, loc),
+		time.Date(2028, 2, 29, 9, 0, 0, 0, loc),
+	}
+	for _, tm := range lMinus1Rejects {
+		if matchQuartzCron("0 0 9 L-1 * ?", tm) {
+			t.Fatalf("expected %s NOT to match '0 0 9 L-1 * ?'", tm.Format("2006-01-02 15:04"))
+		}
+	}
+
+	// 7. computeNextCronTimes for monthly L schedule
+	monthlyStart := time.Date(2026, 12, 17, 15, 0, 0, 0, loc)
+	monthlyNext := computeNextCronTimes("0 30 22 L * ?", monthlyStart, 5)
+	wantMonthly := []string{
+		"2026-12-31 22:30",
+		"2027-01-31 22:30",
+		"2027-02-28 22:30",
+		"2027-03-31 22:30",
+		"2027-04-30 22:30",
+	}
+	if len(monthlyNext) != len(wantMonthly) {
+		t.Fatalf("expected %d monthly next times, got %d: %v", len(wantMonthly), len(monthlyNext), monthlyNext)
+	}
+	for i, w := range wantMonthly {
+		if got := monthlyNext[i].Format("2006-01-02 15:04"); got != w {
+			t.Fatalf("monthlyNext[%d]: got %s, want %s", i, got, w)
+		}
+	}
+
+	// 8. Leap-year computeNextCronTimes for monthly L schedule
+	leapStart := time.Date(2028, 1, 31, 23, 0, 0, 0, loc)
+	leapNext := computeNextCronTimes("0 30 22 L * ?", leapStart, 2)
+	wantLeap := []string{
+		"2028-02-29 22:30",
+		"2028-03-31 22:30",
+	}
+	if len(leapNext) != len(wantLeap) {
+		t.Fatalf("expected %d leap next times, got %d: %v", len(wantLeap), len(leapNext), leapNext)
+	}
+	for i, w := range wantLeap {
+		if got := leapNext[i].Format("2006-01-02 15:04"); got != w {
+			t.Fatalf("leapNext[%d]: got %s, want %s", i, got, w)
+		}
+	}
 }
 
 func TestSalesReportSummaryAndMissingCards(t *testing.T) {

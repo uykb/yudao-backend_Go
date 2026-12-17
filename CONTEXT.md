@@ -28,8 +28,8 @@
    - 监听 `:80`（ACME HTTP-01 验证 + 301 跳转 HTTPS）、`:443`（TLS >= 1.2 自动续期证书，服务域名 `crm.gzyaowei.cn`、`api.uykb.eu.org`）及 `:48080`（本机内网 HTTP）。
    - 直接托管 `/m/*` 移动端 301 重定向，经过全局中间件链：`Recovery` → `LoggerMiddleware` → `ErrorLogMiddleware(store)` → `CORSMiddleware` → `TenantMiddleware`（强制/默认租户 `tenant_id = 1`）→ `AuthMiddleware(hotCache, sysRepo)`（统一 Bearer Token 鉴权与白名单放行）。
 2. **嵌入式 SQLite 双连接池（`internal/adapters/db/sqlite.go` + `migrations/*.sql`）**：
-   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **39 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）、员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）及 4 项生产菜单名称简化（`012_simplify_menu_names.sql`）。
-   - 幂等初始化默认白/夜班规则、6 条核心定时任务、双厂 6 台海康 `iDS-8664NX-i9/X` NVR 占位及待上线 `xinhe-gpu-01` 节点，并挂载动态菜单（`审批与协同` 下 `飞书审批流(13050)`；`运维与平台` `parent_id = 2` 下 `系统运行状态(13060)`、`视频监控墙(13070)`、`AI告警配置(13071)`）。
+   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **39 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）、员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）、4 项生产菜单名称简化（`012_simplify_menu_names.sql`）及销售部周/月汇报汇总任务迁移（`013_sales_report_weekly_monthly_jobs.sql`）。
+   - 幂等初始化默认白/夜班规则、8 条核心定时任务、双厂 6 台海康 `iDS-8664NX-i9/X` NVR 占位及待上线 `xinhe-gpu-01` 节点，并挂载动态菜单（`审批与协同` 下 `飞书审批流(13050)`；`运维与平台` `parent_id = 2` 下 `系统运行状态(13060)`、`视频监控墙(13070)`、`AI告警配置(13071)`）。
    - **ReadDB** (`mode=ro&_query_only=on`, `MaxOpenConns=4..6`) 服务高频并发查询。
    - **WriteDB** (`_txlock=immediate`, `MaxOpenConns=1`, `writeMu sync.Mutex`, `wal_autocheckpoint=0`) 串行化写入，杜绝 `SQLITE_BUSY`，并将 WAL Checkpoint 控制权完全交由 Litestream。
    - 所有时间字段以 `Asia/Shanghai` 墙上时间文本 (`YYYY-MM-DD HH:MM:SS`) 存储，通过 `db.LocalTime` / `db.NullLocalTime` 扫码还原。
@@ -48,13 +48,15 @@
    - **Attendance Domain**：纯内存确定性状态机（`Calculator`）按员工 + 日期计算班次、迟到/早退分钟、半小时向上取整扣减、就餐时间重叠扣除及最终工时，并结合已批准请假记录（`attendance_leave_record`）自动标记 `StatusLeave (7)` 消除误判旷工；`employee_no.go` 与 `attendance_employee_hrm_handler.go` 协同统一部门/岗位标准化校验。
    - **基础设施与原生定时任务调度器（`InfraHandler`：`infra_handler.go` + `infra_job_handler.go` + `infra_modules_handler.go`）**：
      - 四大运维实用模块：`系统运行状态`、`文件与图纸库`（本地安全存储 + `/admin-api/infra/file/static/:filename` 鉴权访问）、`系统参数配置`（含 `infra:cfg:` HotCache 热缓存）、`异常回调日志`（`ErrorLogMiddleware` 自动采集 5xx/403/已知业务写接口 400 及回调异常，支持单条/批量更新状态与 Excel 导出；自动过滤 `POST /`/`/wp-json/*`/CORS 预检探测及客户端断流噪声）。
-     - 兼容前端「运维与平台 → 定时任务」与「任务日志」，内置 Quartz 6 位 Cron 调度器与 `HotCache.SetNX` 分钟级防重触发，当前托管 **6 条**生产定时任务：
+     - 兼容前端「运维与平台 → 定时任务」与「任务日志」，内置 Quartz 6 位 Cron 调度器（支持日字段 `L` / `L-n` 月末表达式）与 `HotCache.SetNX` 分钟级防重触发，当前托管 **8 条**生产定时任务：
        1. `feishuWeeklyRankJob`（每周考勤排行榜推送）
        2. `feishuSalesReportDailySummaryJob`（销售部工作日报周一至周五 22:30 当日汇总，周末不触发）
        3. `feishuSalesReportMissingJob`（销售部工作日报周一至周六 08:00 未提交提醒，周日不触发）
-       4. `attendanceDailyAnomalyNotifyJob`（车间管理群每日异常汇总）
-       5. `feishuProxyApprovalSyncJob`（每 15 分钟飞书代请假/补卡状态兜底同步）
-       6. `surveillanceOnlineRefreshJob`（监控通道在线状态纯内存 `HotCache` 定时刷新，零写盘）
+       4. `feishuSalesReportWeeklySummaryJob`（销售部工作日报每周日 22:30 当周汇报统计，Cron `0 30 22 ? * SUN`）
+       5. `feishuSalesReportMonthlySummaryJob`（销售部工作日报每月最后一天 22:30 当月汇报统计，Cron `0 30 22 L * ?`）
+       6. `attendanceDailyAnomalyNotifyJob`（车间管理群每日异常汇总）
+       7. `feishuProxyApprovalSyncJob`（每 15 分钟飞书代请假/补卡状态兜底同步）
+       8. `surveillanceOnlineRefreshJob`（监控通道在线状态纯内存 `HotCache` 定时刷新，零写盘）
 4. **前端配套基线（`yudao-ui-admin-vue3-2026.07`，Vercel `main` 自动部署）**：
    - 「耀威智能制造」品牌化登录页与工作台首页，完整保留 **Apple Liquid Glass 液态玻璃 + Dinggao 弹簧物理动效设计系统**（`src/styles/liquid-glass.scss` + `src/styles/var.css` + `src/styles/theme.scss`）；登录页移除左栏长句副标；首页工作台采用紧凑中性色玻璃页头 + 单行 5 项核心指标条（移除蓝色渐变背景、欢迎标语、厂区绿点及重复 KPI 卡片）。
    - 侧边栏流体布局动画与导航体系：实现 `--sidebar-transition`（`280ms` 临界阻尼曲线）侧栏/顶栏/主内容区同帧同步过渡、`32px` 图标零偏移中轴对齐、文字透明度+位移渐入（禁用 `ElMenu` 默认 `collapseTransition` 并锁定子菜单展开箭头防重叠）；扁平 2 级 **4 大业务域**菜单体系（`考勤与人事` / `审批与协同` / `运维与平台` / `组织与权限`），全量统一 `ep:*` 线性图标，标签栏图标与文字垂直水平居中对齐。
@@ -91,7 +93,8 @@ yw-attendance-engine/
 │   ├── 009_ignore_historical_scanner_error_logs.sql # 历史外网扫描探测异常日志忽略标记
 │   ├── 010_normalize_employee_dept_and_post.sql    # 员工部门、班组与岗位名称历史数据标准化
 │   ├── 011_surveillance_mvp.sql                    # 第 34~39 张表 (surveillance_* 6张表)、6台 NVR/GPU 节点占位、菜单 13070/13071 与刷新任务
-│   └── 012_simplify_menu_names.sql                 # 简化 4 项生产菜单名称（飞书审批流/班次与设备/AI告警配置/异常回调日志）
+│   ├── 012_simplify_menu_names.sql                 # 简化 4 项生产菜单名称（飞书审批流/班次与设备/AI告警配置/异常回调日志）
+│   └── 013_sales_report_weekly_monthly_jobs.sql    # 幂等初始化销售部工作日报周报/月报汇总定时任务（status=2）
 ├── deploy/
 │   ├── litestream/
 │   │   ├── litestream.yml                          # 每 10s 增量同步至 Cloudflare R2 配置
@@ -121,7 +124,7 @@ yw-attendance-engine/
 │       │   ├── attendance_weekly_rank_handler.go   # 飞书上周考勤排行榜 + attendance_weekly_rank_test.go
 │       │   ├── attendance_excel_exporter.go        # 考勤双 Sheet 企业级 Excel 导出（Sheet 1 月表含全天假/时段假XH/旷标识）+ attendance_excel_exporter_test.go
 │       │   ├── feishu_approval_center.go           # 模块化飞书审批流配置中心 CRUD、反向导入、就地发布、订阅与插件路由 + feishu_approval_center_test.go
-│       │   ├── feishu_report_job.go                # 飞书汇报「销售部工作日报」推送任务（MON-FRI 22:30 / MON-SAT 08:00）
+│       │   ├── feishu_report_job.go                # 飞书汇报「销售部工作日报」推送任务（MON-FRI 22:30 / MON-SAT 08:00 / 周日 22:30 周报 / 月末 22:30 月报）
 │       │   ├── feishu_webhook.go                   # 飞书审批事件回调验签与 DispatchFeishuApproval 统一分发
 │       │   ├── bpm_handler.go                      # 完整 BPM 流程实例、审批详情、BPMN 视图与任务撤回接口
 │       │   ├── infra_handler.go / infra_job_handler.go # /metrics Prometheus 探针、HotCache 状态、原生 infra_job 调度器 + infra_job_test.go

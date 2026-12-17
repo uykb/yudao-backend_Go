@@ -64,7 +64,8 @@ yw-attendance-engine/
 ├── migrations/
 │   ├── embed.go                               # embed.FS 内嵌 SQL 迁移脚本
 │   ├── 001_init.sql                           # 28 张 SQLite 表与索引定义（Asia/Shanghai 墙上时间文本）
-│   └── 002_seed_defaults.sql                  # 默认白/夜班规则与 4 条预置飞书定时任务种子
+│   ├── 002_seed_defaults.sql                  # 默认白/夜班规则与 4 条预置飞书定时任务种子
+│   └── 013_sales_report_weekly_monthly_jobs.sql # 销售部工作日报周报/月报汇总定时任务迁移（status=2）
 ├── deploy/
 │   ├── litestream/
 │   │   ├── litestream.yml                     # Litestream v0.5 配置（每 10s 增量同步至 Cloudflare R2）
@@ -101,7 +102,7 @@ yw-attendance-engine/
 2. **海康互联实时推送与自适应时钟校准 (`hikvision`)**：
    - 支持 `/hik-push` 实时事件接收、单设备 `AUTO/MANUAL/NONE` 时钟偏差自动修正（保留 `raw_punch_time`）及每 15 分钟云端补偿拉取。
 3. **原生定时任务与飞书协同推送 (`infra_job` / `feishu`)**：
-   - 兼容前端「基础设施 → 定时任务」，内置 Quartz 6 位 Cron 调度器，预置 **飞书上周考勤排行榜**、**销售部工作日报 周一至周五 22:30 当日汇总**、**销售部日报 周一至周六 08:00 未提交提醒**、**车间管理群每日异常汇总**，以及领班代申请与审批事件回调同步。
+   - 兼容前端「基础设施 → 定时任务」，内置 Quartz 6 位 Cron 调度器（支持日字段 `L` / `L-n` 月末表达式），预置 **飞书上周考勤排行榜**、**销售部工作日报 周一至周五 22:30 当日汇总**、**销售部日报 周一至周六 08:00 未提交提醒**、**销售部日报每周日 22:30 当周汇报统计（`feishuSalesReportWeeklySummaryJob`）**、**销售部日报每月最后一天 22:30 当月汇报统计（`feishuSalesReportMonthlySummaryJob`，Cron `0 30 22 L * ?`）**、**车间管理群每日异常汇总**，以及领班代申请与审批事件回调同步。
 4. **系统鉴权、BPM 与监控 (`system` / `bpm` / `infra`)**：
    - 提供登录会话、动态菜单树（自动过滤 CRM 菜单）、角色/部门/字典管理、`HotCache` 监控、`/health` 运行时与 SQLite PRAGMA 探针以及 Prometheus `/metrics`。
 

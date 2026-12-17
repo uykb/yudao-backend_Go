@@ -226,3 +226,59 @@ func TestBuildGenericApprovalPayload_KingdeeAndConvertBack(t *testing.T) {
 	require.Equal(t, "fieldList", rebuilt[1].Type)
 	require.Len(t, rebuilt[1].Children, 2)
 }
+
+func TestReportSplitTimeWindows(t *testing.T) {
+	const day = int64(86400)
+	const maxWin = 7 * day
+
+	// 1. Single day: [00:00:00, 23:59:59] -> 1 chunk
+	single := splitReportTimeWindows(1700000000, 1700000000+day-1, maxWin)
+	require.Equal(t, [][2]int64{{1700000000, 1700000000 + day - 1}}, single)
+
+	// 2. Exact 7 days: [Day1 00:00:00, Day7 23:59:59] -> 1 chunk
+	base := int64(1700000000)
+	week := splitReportTimeWindows(base, base+7*day-1, maxWin)
+	require.Equal(t, [][2]int64{{base, base + 7*day - 1}}, week)
+
+	// 3. 31-day month: [Day1 00:00:00, Day31 23:59:59] -> 5 contiguous non-overlapping chunks (7+7+7+7+3 days)
+	monthEnd := base + 31*day - 1
+	month := splitReportTimeWindows(base, monthEnd, maxWin)
+	require.Len(t, month, 5)
+	require.Equal(t, base, month[0][0])
+	require.Equal(t, monthEnd, month[4][1])
+	for i := range month {
+		require.LessOrEqual(t, month[i][1]-month[i][0]+1, maxWin)
+		if i > 0 {
+			require.Equal(t, month[i-1][1]+1, month[i][0], "windows must be contiguous and non-overlapping")
+		}
+	}
+
+	// 4. Invalid / inverted range -> empty
+	require.Empty(t, splitReportTimeWindows(base+100, base, maxWin))
+	require.Empty(t, splitReportTimeWindows(10, -1, maxWin))
+
+	// 5. Equal start and end -> 1 point window
+	require.Equal(t, [][2]int64{{base, base}}, splitReportTimeWindows(base, base, maxWin))
+}
+
+func TestReportDedupTasks(t *testing.T) {
+	require.Nil(t, dedupReportTasks(nil))
+	require.Nil(t, dedupReportTasks([]ReportTask{}))
+
+	tasks := []ReportTask{
+		{TaskID: "t1", FromUserID: "u1", FromUserName: "张三", CommitTime: 100},
+		{TaskID: "t1", FromUserID: "u1", FromUserName: "张三", CommitTime: 100}, // duplicate TaskID
+		{TaskID: "", FromUserID: "u2", FromUserName: "李四", CommitTime: 200},
+		{TaskID: "", FromUserID: "u2", FromUserName: "李四", CommitTime: 200}, // duplicate fallback key
+		{TaskID: "", FromUserID: "u2", FromUserName: "李四", CommitTime: 201}, // different CommitTime
+		{TaskID: "t2", FromUserID: "u1", FromUserName: "张三", CommitTime: 100}, // different TaskID
+	}
+
+	got := dedupReportTasks(tasks)
+	require.Len(t, got, 4)
+	require.Equal(t, "t1", got[0].TaskID)
+	require.Equal(t, "u2", got[1].FromUserID)
+	require.Equal(t, int64(200), got[1].CommitTime)
+	require.Equal(t, int64(201), got[2].CommitTime)
+	require.Equal(t, "t2", got[3].TaskID)
+}

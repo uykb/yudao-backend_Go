@@ -2100,67 +2100,127 @@ type ReportTask struct {
 	Contents       []ReportTaskContent `json:"contents"`
 }
 
+const defaultReportQueryWindowSeconds int64 = 7 * 86400
+
+// splitReportTimeWindows 将 [startUnix, endUnix] 拆分为连续不重叠的时间窗口，
+// 每个窗口跨度不超过 maxWindowSeconds（下一窗口从 prevEnd + 1 开始）。
+func splitReportTimeWindows(startUnix, endUnix int64, maxWindowSeconds int64) [][2]int64 {
+	if endUnix < startUnix {
+		return nil
+	}
+	if maxWindowSeconds <= 0 {
+		maxWindowSeconds = defaultReportQueryWindowSeconds
+	}
+	var windows [][2]int64
+	for cur := startUnix; cur <= endUnix; {
+		winEnd := cur + maxWindowSeconds - 1
+		if winEnd > endUnix || winEnd < cur {
+			winEnd = endUnix
+		}
+		windows = append(windows, [2]int64{cur, winEnd})
+		if winEnd == endUnix {
+			break
+		}
+		cur = winEnd + 1
+	}
+	return windows
+}
+
+// dedupReportTasks 按 TaskID（非空优先）或 FromUserID|CommitTime 对汇报任务去重并保留原始顺序。
+func dedupReportTasks(tasks []ReportTask) []ReportTask {
+	if len(tasks) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	out := make([]ReportTask, 0, len(tasks))
+	for _, t := range tasks {
+		key := strings.TrimSpace(t.TaskID)
+		if key != "" {
+			key = "id:" + key
+		} else {
+			key = fmt.Sprintf("u:%s|%d", strings.TrimSpace(t.FromUserID), t.CommitTime)
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
 // QueryReportTasks 分页查询飞书汇报已提交任务 (POST /open-apis/report/v1/tasks/query)
+// 按 7 天窗口切分时间范围并去重，支持跨周/跨月长周期查询。
 func (c *Client) QueryReportTasks(ctx context.Context, ruleID string, commitStartUnix, commitEndUnix int64) ([]ReportTask, error) {
+	windows := splitReportTimeWindows(commitStartUnix, commitEndUnix, defaultReportQueryWindowSeconds)
+	if len(windows) == 0 {
+		return nil, nil
+	}
 	token, err := c.getTenantAccessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var allTasks []ReportTask
-	pageToken := ""
+	trimmedRuleID := strings.TrimSpace(ruleID)
 
-	for page := 0; page < 50; page++ {
-		payload := map[string]interface{}{
-			"commit_start_time": commitStartUnix,
-			"commit_end_time":   commitEndUnix,
-			"page_token":        pageToken,
-			"page_size":         20,
-		}
-		if rid := strings.TrimSpace(ruleID); rid != "" {
-			payload["rule_id"] = rid
-		}
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return nil, err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-			"https://open.feishu.cn/open-apis/report/v1/tasks/query?user_id_type=user_id",
-			bytes.NewReader(raw))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	for _, w := range windows {
+		pageToken := ""
+		for page := 0; page < 200; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			payload := map[string]interface{}{
+				"commit_start_time": w[0],
+				"commit_end_time":   w[1],
+				"page_token":        pageToken,
+				"page_size":         20,
+			}
+			if trimmedRuleID != "" {
+				payload["rule_id"] = trimmedRuleID
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+				"https://open.feishu.cn/open-apis/report/v1/tasks/query?user_id_type=user_id",
+				bytes.NewReader(raw))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
-		resp, err := c.client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+			resp, err := c.client.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
 
-		var parsed struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-			Data struct {
-				Items     []ReportTask `json:"items"`
-				HasMore   bool         `json:"has_more"`
-				PageToken string       `json:"page_token"`
-			} `json:"data"`
+			var parsed struct {
+				Code int    `json:"code"`
+				Msg  string `json:"msg"`
+				Data struct {
+					Items     []ReportTask `json:"items"`
+					HasMore   bool         `json:"has_more"`
+					PageToken string       `json:"page_token"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				return nil, fmt.Errorf("decode report tasks failed: %w", err)
+			}
+			if parsed.Code != 0 {
+				return nil, fmt.Errorf("feishu report tasks api error [%d]: %s", parsed.Code, parsed.Msg)
+			}
+			allTasks = append(allTasks, parsed.Data.Items...)
+			if !parsed.Data.HasMore || parsed.Data.PageToken == "" {
+				break
+			}
+			pageToken = parsed.Data.PageToken
 		}
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, fmt.Errorf("decode report tasks failed: %w", err)
-		}
-		if parsed.Code != 0 {
-			return nil, fmt.Errorf("feishu report tasks api error [%d]: %s", parsed.Code, parsed.Msg)
-		}
-		allTasks = append(allTasks, parsed.Data.Items...)
-		if !parsed.Data.HasMore || parsed.Data.PageToken == "" {
-			break
-		}
-		pageToken = parsed.Data.PageToken
 	}
-	return allTasks, nil
+	return dedupReportTasks(allTasks), nil
 }
 
 // SimpleUser 简化飞书用户（用于汇报应交人员展开）

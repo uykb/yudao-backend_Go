@@ -91,6 +91,12 @@ func main() {
 	infraHandler.RegisterJobHandler("feishuSalesReportMissingJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
 		return attUIHandler.RunSalesReportMissingNotify(ctx, tenantID, param)
 	})
+	infraHandler.RegisterJobHandler("feishuSalesReportWeeklySummaryJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		return attUIHandler.RunSalesReportWeeklySummary(ctx, tenantID, param)
+	})
+	infraHandler.RegisterJobHandler("feishuSalesReportMonthlySummaryJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
+		return attUIHandler.RunSalesReportMonthlySummary(ctx, tenantID, param)
+	})
 	infraHandler.RegisterJobHandler("attendanceDailyAnomalyNotifyJob", func(ctx context.Context, tenantID int64, param string) (string, error) {
 		var p struct {
 			FactoryName string `json:"factoryName"`

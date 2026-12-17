@@ -123,41 +123,63 @@ func (h *InfraHandler) ensureInfraJobSchema() {
 	defer cancel()
 
 	// Seed default built-in scheduled jobs idempotently (default status=2 STOP until user verifies chatId and enables).
-	seeds := []struct {
-		name, handlerName, handlerParam, cron string
-	}{
-		{
-			name:         "飞书上周考勤排行榜推送",
-			handlerName:  "feishuWeeklyRankJob",
-			handlerParam: `{"roleId":"dxd17vadaxy1ro9","operatorUserId":"7b6f547g","webhookUrl":"","punchHourStart":6,"punchHourEnd":8}`,
-			cron:         "0 0 8 ? * MON",
-		},
-		{
-			name:         "销售部工作日报-22:30当日汇总",
-			handlerName:  "feishuSalesReportDailySummaryJob",
-			handlerParam: `{"ruleName":"销售部工作日报","webhookUrl":""}`,
-			cron:         "0 30 22 ? * MON-FRI",
-		},
-		{
-			name:         "销售部工作日报-次日8点未提交提醒",
-			handlerName:  "feishuSalesReportMissingJob",
-			handlerParam: `{"ruleName":"销售部工作日报","webhookUrl":""}`,
-			cron:         "0 0 8 ? * TUE-SAT",
-		},
-		{
-			name:         "车间管理群每日考勤异常汇总",
-			handlerName:  "attendanceDailyAnomalyNotifyJob",
-			handlerParam: `{"factoryName":"新和厂区","webhookUrl":""}`,
-			cron:         "0 30 9 * * ?",
-		},
-		{
-			name:         "飞书代员工请假审批同步兜底",
-			handlerName:  "feishuProxyApprovalSyncJob",
-			handlerParam: `{"days":3}`,
-			cron:         "0 */15 * * * ?",
-		},
-	}
+	const defaultSalesReportParam = `{"ruleName":"销售部工作日报","webhookUrl":""}`
 	_ = h.store.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		salesReportParam := defaultSalesReportParam
+		var existingDailyParam string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(handler_param, '') FROM infra_job
+			WHERE handler_name = 'feishuSalesReportDailySummaryJob' AND deleted = 0 AND TRIM(handler_param) != ''
+			LIMIT 1`).Scan(&existingDailyParam); err == nil && strings.TrimSpace(existingDailyParam) != "" {
+			salesReportParam = existingDailyParam
+		}
+
+		seeds := []struct {
+			name, handlerName, handlerParam, cron string
+		}{
+			{
+				name:         "飞书上周考勤排行榜推送",
+				handlerName:  "feishuWeeklyRankJob",
+				handlerParam: `{"roleId":"dxd17vadaxy1ro9","operatorUserId":"7b6f547g","webhookUrl":"","punchHourStart":6,"punchHourEnd":8}`,
+				cron:         "0 0 8 ? * MON",
+			},
+			{
+				name:         "销售部工作日报-22:30当日汇总",
+				handlerName:  "feishuSalesReportDailySummaryJob",
+				handlerParam: defaultSalesReportParam,
+				cron:         "0 30 22 ? * MON-FRI",
+			},
+			{
+				name:         "销售部工作日报-次日8点未提交提醒",
+				handlerName:  "feishuSalesReportMissingJob",
+				handlerParam: defaultSalesReportParam,
+				cron:         "0 0 8 ? * TUE-SAT",
+			},
+			{
+				name:         "销售部工作日报-周报汇总",
+				handlerName:  "feishuSalesReportWeeklySummaryJob",
+				handlerParam: salesReportParam,
+				cron:         "0 30 22 ? * SUN",
+			},
+			{
+				name:         "销售部工作日报-月报汇总",
+				handlerName:  "feishuSalesReportMonthlySummaryJob",
+				handlerParam: salesReportParam,
+				cron:         "0 30 22 L * ?",
+			},
+			{
+				name:         "车间管理群每日考勤异常汇总",
+				handlerName:  "attendanceDailyAnomalyNotifyJob",
+				handlerParam: `{"factoryName":"新和厂区","webhookUrl":""}`,
+				cron:         "0 30 9 * * ?",
+			},
+			{
+				name:         "飞书代员工请假审批同步兜底",
+				handlerName:  "feishuProxyApprovalSyncJob",
+				handlerParam: `{"days":3}`,
+				cron:         "0 */15 * * * ?",
+			},
+		}
 		for _, s := range seeds {
 			initStatus := 2
 			if s.handlerName == "feishuProxyApprovalSyncJob" {
@@ -266,19 +288,93 @@ func isValidCronExpr(expr string) bool {
 	return len(fields) == 5 || len(fields) == 6 || len(fields) == 7
 }
 
+func daysInMonth(year int, month time.Month) int {
+	return time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
+}
+
+// matchQuartzDomField matches a Quartz day-of-month field (including L and L-n).
+func matchQuartzDomField(field string, t time.Time) bool {
+	f := strings.ToUpper(strings.TrimSpace(field))
+	if f == "*" || f == "?" || f == "" {
+		return true
+	}
+	lastDay := daysInMonth(t.Year(), t.Month())
+	for _, part := range strings.Split(f, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if part == "L" {
+			if t.Day() == lastDay {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(part, "L-") {
+			if n, err := strconv.Atoi(strings.TrimSpace(part[2:])); err == nil && n >= 0 {
+				target := lastDay - n
+				if target >= 1 && t.Day() == target {
+					return true
+				}
+			}
+			continue
+		}
+		if matchQuartzField(part, t.Day(), 1, 31, nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseQuartzCronFields(expr string) (minF, hourF, domF, monF, dowF string, isFiveField, ok bool) {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	switch len(fields) {
+	case 5:
+		return fields[0], fields[1], fields[2], fields[3], fields[4], true, true
+	case 6, 7:
+		return fields[1], fields[2], fields[3], fields[4], fields[5], false, true
+	default:
+		return "", "", "", "", "", false, false
+	}
+}
+
+func matchQuartzDowField(field string, isFiveField bool, t time.Time) bool {
+	if isFiveField {
+		wd := int(t.Weekday()) // 0=SUN .. 6=SAT
+		if matchQuartzField(field, wd, 0, 7, unixWeekdayAliases) {
+			return true
+		}
+		if wd == 0 {
+			return matchQuartzField(field, 7, 0, 7, unixWeekdayAliases)
+		}
+		return false
+	}
+	// Quartz day-of-week: 1=SUN, 2=MON, ..., 7=SAT
+	quartzDOW := int(t.Weekday()) + 1
+	return matchQuartzField(field, quartzDOW, 1, 7, quartzWeekdayAliases)
+}
+
+func matchQuartzCronDay(domF, dowF string, isFiveField bool, t time.Time) bool {
+	domWild := domF == "*" || domF == "?"
+	dowWild := dowF == "*" || dowF == "?"
+
+	if !domWild && !dowWild {
+		return matchQuartzDomField(domF, t) || matchQuartzDowField(dowF, isFiveField, t)
+	}
+	if !domWild && !matchQuartzDomField(domF, t) {
+		return false
+	}
+	if !dowWild && !matchQuartzDowField(dowF, isFiveField, t) {
+		return false
+	}
+	return true
+}
+
 // matchQuartzCron checks whether time t matches a 6-field (sec min hour dom month dow) or 5-field cron expression.
 // Matching is evaluated at minute granularity (seconds field ignored for minute-level scheduler ticks).
 func matchQuartzCron(expr string, t time.Time) bool {
-	fields := strings.Fields(strings.TrimSpace(expr))
-	var minF, hourF, domF, monF, dowF string
-	isFiveField := false
-	switch len(fields) {
-	case 5:
-		isFiveField = true
-		minF, hourF, domF, monF, dowF = fields[0], fields[1], fields[2], fields[3], fields[4]
-	case 6, 7:
-		minF, hourF, domF, monF, dowF = fields[1], fields[2], fields[3], fields[4], fields[5]
-	default:
+	minF, hourF, domF, monF, dowF, isFiveField, ok := parseQuartzCronFields(expr)
+	if !ok {
 		return false
 	}
 
@@ -292,40 +388,13 @@ func matchQuartzCron(expr string, t time.Time) bool {
 		return false
 	}
 
-	matchDOW := func(field string) bool {
-		if isFiveField {
-			wd := int(t.Weekday()) // 0=SUN .. 6=SAT
-			if matchQuartzField(field, wd, 0, 7, unixWeekdayAliases) {
-				return true
-			}
-			if wd == 0 {
-				return matchQuartzField(field, 7, 0, 7, unixWeekdayAliases)
-			}
-			return false
-		}
-		// Quartz day-of-week: 1=SUN, 2=MON, ..., 7=SAT
-		quartzDOW := int(t.Weekday()) + 1
-		return matchQuartzField(field, quartzDOW, 1, 7, quartzWeekdayAliases)
-	}
-
-	domWild := domF == "*" || domF == "?"
-	dowWild := dowF == "*" || dowF == "?"
-
-	if !domWild && !dowWild {
-		return matchQuartzField(domF, t.Day(), 1, 31, nil) || matchDOW(dowF)
-	}
-	if !domWild && !matchQuartzField(domF, t.Day(), 1, 31, nil) {
-		return false
-	}
-	if !dowWild && !matchDOW(dowF) {
-		return false
-	}
-	return true
+	return matchQuartzCronDay(domF, dowF, isFiveField, t)
 }
 
-// computeNextCronTimes scans forward minute-by-minute (capped at 60 days & max 20 items) to find the next N firing times.
+// computeNextCronTimes scans forward (jumping across unmatched months/days/hours, capped at 2 years & max 20 items) to find the next N firing times.
 func computeNextCronTimes(expr string, from time.Time, count int) []time.Time {
-	if !isValidCronExpr(expr) {
+	minF, hourF, domF, monF, dowF, isFiveField, ok := parseQuartzCronFields(expr)
+	if !ok {
 		return nil
 	}
 	if count <= 0 {
@@ -334,10 +403,22 @@ func computeNextCronTimes(expr string, from time.Time, count int) []time.Time {
 		count = 20
 	}
 	cursor := time.Date(from.Year(), from.Month(), from.Day(), from.Hour(), from.Minute(), 0, 0, from.Location()).Add(time.Minute)
-	limit := cursor.Add(60 * 24 * time.Hour)
+	limit := cursor.AddDate(2, 0, 0)
 	var out []time.Time
 	for !cursor.After(limit) && len(out) < count {
-		if matchQuartzCron(expr, cursor) {
+		if !matchQuartzField(monF, int(cursor.Month()), 1, 12, nil) {
+			cursor = time.Date(cursor.Year(), cursor.Month()+1, 1, 0, 0, 0, 0, cursor.Location())
+			continue
+		}
+		if !matchQuartzCronDay(domF, dowF, isFiveField, cursor) {
+			cursor = time.Date(cursor.Year(), cursor.Month(), cursor.Day()+1, 0, 0, 0, 0, cursor.Location())
+			continue
+		}
+		if !matchQuartzField(hourF, cursor.Hour(), 0, 23, nil) {
+			cursor = time.Date(cursor.Year(), cursor.Month(), cursor.Day(), cursor.Hour()+1, 0, 0, 0, cursor.Location())
+			continue
+		}
+		if matchQuartzField(minF, cursor.Minute(), 0, 59, nil) {
 			out = append(out, cursor)
 		}
 		cursor = cursor.Add(time.Minute)
