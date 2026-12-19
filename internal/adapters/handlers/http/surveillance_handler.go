@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -583,6 +584,7 @@ func (h *SurveillanceHandler) ListNVRs(c *gin.Context) {
 			&item.ChannelCapacity, &item.ActiveChannels, &item.Status, &item.Remark,
 			&item.CreateTime, &item.UpdateTime,
 		); err == nil {
+			item.OnlineStatus, item.OnlineCheckedAt = h.readNVROnlineFromCache(item.NVRCode)
 			list = append(list, item)
 		}
 	}
@@ -777,9 +779,82 @@ func (h *SurveillanceHandler) GetCameraTree(c *gin.Context) {
 	}
 	defer rows.Close()
 
+	// Load hierarchical regions from surveillance_region (read-only).
+	type dbRegion struct {
+		ProviderID int64
+		RegionCode string
+		RegionName string
+		ParentCode string
+		RegionPath string
+		Factory    string
+		Sort       int
+	}
+	regionByProvider := make(map[string]dbRegion)
+	regionByCode := make(map[string]dbRegion)
+	regWhere := "WHERE tenant_id = ? AND deleted = 0"
+	regArgs := []any{tenantID}
+	if pidStr := strings.TrimSpace(c.Query("providerId")); pidStr != "" {
+		if pid, err := strconv.ParseInt(pidStr, 10, 64); err == nil && pid > 0 {
+			regWhere += " AND provider_id = ?"
+			regArgs = append(regArgs, pid)
+		}
+	}
+	if regRows, rErr := h.store.ReadDB.QueryContext(c.Request.Context(), fmt.Sprintf(`
+		SELECT provider_id, region_code, region_name, parent_code, region_path, factory_code, sort
+		FROM surveillance_region %s
+		ORDER BY sort ASC, id ASC`, regWhere), regArgs...); rErr == nil {
+		for regRows.Next() {
+			var r dbRegion
+			if regRows.Scan(&r.ProviderID, &r.RegionCode, &r.RegionName, &r.ParentCode, &r.RegionPath, &r.Factory, &r.Sort) == nil {
+				r.RegionCode = strings.TrimSpace(r.RegionCode)
+				r.RegionName = strings.TrimSpace(r.RegionName)
+				r.ParentCode = strings.TrimSpace(r.ParentCode)
+				if r.RegionCode == "" {
+					continue
+				}
+				regionByProvider[fmt.Sprintf("%d::%s", r.ProviderID, r.RegionCode)] = r
+				if _, exists := regionByCode[r.RegionCode]; !exists {
+					regionByCode[r.RegionCode] = r
+				}
+			}
+		}
+		_ = regRows.Close()
+	}
+
+	lookupRegion := func(providerID int64, code string) (dbRegion, bool) {
+		c := strings.TrimSpace(code)
+		if c == "" {
+			return dbRegion{}, false
+		}
+		if r, ok := regionByProvider[fmt.Sprintf("%d::%s", providerID, c)]; ok {
+			return r, true
+		}
+		r, ok := regionByCode[c]
+		return r, ok
+	}
+
 	factoryMap := make(map[string]*domain.CameraTreeNode)
-	regionMap := make(map[string]*domain.CameraTreeNode)
+	regionNodeMap := make(map[string]*domain.CameraTreeNode)
 	factoryOrder := make([]string, 0)
+
+	ensureFactoryNode := func(fc string) *domain.CameraTreeNode {
+		if fNode, ok := factoryMap[fc]; ok {
+			return fNode
+		}
+		fLabel := "新和厂区"
+		if fc == "AOTOU" {
+			fLabel = "鳌头厂区"
+		}
+		fNode := &domain.CameraTreeNode{
+			Key:         "factory:" + fc,
+			Label:       fLabel,
+			NodeType:    "factory",
+			FactoryCode: fc,
+		}
+		factoryMap[fc] = fNode
+		factoryOrder = append(factoryOrder, fc)
+		return fNode
+	}
 
 	for rows.Next() {
 		cam, scanErr := scanCameraRow(rows)
@@ -789,39 +864,77 @@ func (h *SurveillanceHandler) GetCameraTree(c *gin.Context) {
 		cam.OnlineStatus, cam.OnlineCheckedAt = h.readCameraOnlineFromCache(cam.CameraIndexCode)
 
 		fc := normalizeSurvFactoryCode(cam.FactoryCode, "XINHE")
-		fNode, ok := factoryMap[fc]
-		if !ok {
-			fLabel := "新和厂区"
-			if fc == "AOTOU" {
-				fLabel = "鳌头厂区"
-			}
-			fNode = &domain.CameraTreeNode{
-				Key:         "factory:" + fc,
-				Label:       fLabel,
-				NodeType:    "factory",
-				FactoryCode: fc,
-			}
-			factoryMap[fc] = fNode
-			factoryOrder = append(factoryOrder, fc)
-		}
+		fNode := ensureFactoryNode(fc)
 
+		var targetRegionNode *domain.CameraTreeNode
 		regName := strings.TrimSpace(cam.RegionName)
-		if regName == "" {
-			regName = "默认车间区域"
-		}
-		regKey := fc + "::" + regName
-		rNode, ok := regionMap[regKey]
-		if !ok {
-			rNode = &domain.CameraTreeNode{
-				Key:         "region:" + regKey,
-				Label:       regName,
-				NodeType:    "region",
-				FactoryCode: fc,
-				RegionCode:  cam.RegionCode,
-				RegionName:  regName,
+
+		if startReg, found := lookupRegion(cam.ProviderID, cam.RegionCode); found {
+			// Walk parent chain upwards with cycle protection.
+			var chain []dbRegion
+			visited := make(map[string]bool)
+			cur := startReg
+			for {
+				if cur.RegionCode == "" || visited[cur.RegionCode] {
+					break
+				}
+				visited[cur.RegionCode] = true
+				chain = append(chain, cur)
+				pCode := strings.TrimSpace(cur.ParentCode)
+				if pCode == "" || pCode == cur.RegionCode || pCode == "-1" {
+					break
+				}
+				parent, ok := lookupRegion(cam.ProviderID, pCode)
+				if !ok {
+					break
+				}
+				cur = parent
 			}
-			regionMap[regKey] = rNode
-			fNode.Children = append(fNode.Children, rNode)
+			// Build top-down from root-most region under factory node.
+			parentNode := fNode
+			for i := len(chain) - 1; i >= 0; i-- {
+				r := chain[i]
+				label := firstNonEmptyStr(r.RegionName, r.RegionCode)
+				nKey := fc + "::code::" + r.RegionCode
+				rNode, exists := regionNodeMap[nKey]
+				if !exists {
+					rNode = &domain.CameraTreeNode{
+						Key:         "region:" + nKey,
+						Label:       label,
+						NodeType:    "region",
+						FactoryCode: fc,
+						RegionCode:  r.RegionCode,
+						RegionName:  label,
+					}
+					regionNodeMap[nKey] = rNode
+					parentNode.Children = append(parentNode.Children, rNode)
+				}
+				parentNode = rNode
+			}
+			targetRegionNode = parentNode
+			if regName == "" {
+				regName = targetRegionNode.RegionName
+			}
+		} else {
+			// Fallback: 2-level grouping by regionName.
+			if regName == "" {
+				regName = "默认车间区域"
+			}
+			regKey := fc + "::" + regName
+			rNode, ok := regionNodeMap[regKey]
+			if !ok {
+				rNode = &domain.CameraTreeNode{
+					Key:         "region:" + regKey,
+					Label:       regName,
+					NodeType:    "region",
+					FactoryCode: fc,
+					RegionCode:  cam.RegionCode,
+					RegionName:  regName,
+				}
+				regionNodeMap[regKey] = rNode
+				fNode.Children = append(fNode.Children, rNode)
+			}
+			targetRegionNode = rNode
 		}
 
 		camCopy := cam
@@ -840,22 +953,25 @@ func (h *SurveillanceHandler) GetCameraTree(c *gin.Context) {
 			OnlineCount: cOnline,
 			Camera:      &camCopy,
 		}
-		rNode.Children = append(rNode.Children, cNode)
-		rNode.TotalCount++
-		rNode.OnlineCount += cOnline
-		fNode.TotalCount++
-		fNode.OnlineCount += cOnline
+		targetRegionNode.Children = append(targetRegionNode.Children, cNode)
 	}
 
 	sort.SliceStable(factoryOrder, func(i, j int) bool {
 		if factoryOrder[i] == "XINHE" && factoryOrder[j] != "XINHE" {
 			return true
 		}
+		if factoryOrder[j] == "XINHE" && factoryOrder[i] != "XINHE" {
+			return false
+		}
 		return factoryOrder[i] < factoryOrder[j]
 	})
 	tree := make([]*domain.CameraTreeNode, 0, len(factoryOrder))
 	for _, fc := range factoryOrder {
-		tree = append(tree, factoryMap[fc])
+		fNode := factoryMap[fc]
+		rollupCameraTreeCounts(fNode)
+		if fNode.TotalCount > 0 {
+			tree = append(tree, fNode)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": tree})
 }
@@ -968,17 +1084,126 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 
 	syncCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
+	operator := getOperatorName(c)
+
+	// 1. Best-effort sync hierarchical regions into surveillance_region.
+	regionsSynced := 0
+	if regions, regErr := provider.ListRegions(syncCtx); regErr == nil && len(regions) > 0 {
+		if txErr := h.store.WithWriteTx(syncCtx, func(tx *sql.Tx) error {
+			for idx, r := range regions {
+				rCode := strings.TrimSpace(r.RegionCode)
+				if rCode == "" {
+					continue
+				}
+				_, execErr := tx.ExecContext(syncCtx, `
+					INSERT INTO surveillance_region (
+						provider_id, region_code, region_name, parent_code, region_path,
+						factory_code, sort, tenant_id, creator, updater, deleted
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+					ON CONFLICT(tenant_id, provider_id, region_code) WHERE deleted = 0 DO UPDATE SET
+						region_name = excluded.region_name,
+						parent_code = excluded.parent_code,
+						region_path = CASE WHEN excluded.region_path != '' THEN excluded.region_path ELSE surveillance_region.region_path END,
+						factory_code = excluded.factory_code,
+						sort = excluded.sort,
+						updater = excluded.updater,
+						update_time = datetime('now', '+8 hours')`,
+					cfg.ID, rCode, firstNonEmptyStr(r.RegionName, rCode), strings.TrimSpace(r.ParentCode),
+					strings.TrimSpace(r.RegionPath), normalizeSurvFactoryCode(r.FactoryCode, "XINHE"),
+					idx+1, tenantID, operator, operator)
+				if execErr != nil {
+					return execErr
+				}
+				regionsSynced++
+			}
+			return nil
+		}); txErr != nil {
+			log.Printf("[WARN] surveillance region sync failed (providerId=%d): %v", cfg.ID, txErr)
+		}
+	}
+
+	// 2. Best-effort sync encode devices (NVRs) preserving manual remark & channel_capacity.
+	nvrsSynced := 0
+	if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
+		if devs, devErr := ext.SyncEncodeDevices(syncCtx); devErr == nil && len(devs) > 0 {
+			if txErr := h.store.WithWriteTx(syncCtx, func(tx *sql.Tx) error {
+				for _, d := range devs {
+					nvrCode := strings.TrimSpace(d.NVRCode)
+					if nvrCode == "" {
+						continue
+					}
+					port := d.Port
+					if port <= 0 {
+						port = 8000
+					}
+					proto := firstNonEmptyStr(d.AccessProtocol, "sdk8000")
+					chCap := d.ChannelCapacity
+					if chCap <= 0 {
+						chCap = 64
+					}
+					model := firstNonEmptyStr(d.DeviceModel, "iDS-8664NX-i9/X")
+					_, execErr := tx.ExecContext(syncCtx, `
+						INSERT INTO surveillance_nvr (
+							provider_id, nvr_code, nvr_name, factory_code, device_model,
+							ip_address, port, access_protocol, channel_capacity, active_channels,
+							status, remark, tenant_id, creator, updater, deleted
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, 0)
+						ON CONFLICT(tenant_id, nvr_code) WHERE deleted = 0 DO UPDATE SET
+							provider_id = excluded.provider_id,
+							nvr_name = excluded.nvr_name,
+							factory_code = excluded.factory_code,
+							device_model = CASE WHEN excluded.device_model != '' THEN excluded.device_model ELSE surveillance_nvr.device_model END,
+							ip_address = CASE WHEN excluded.ip_address != '' THEN excluded.ip_address ELSE surveillance_nvr.ip_address END,
+							port = CASE WHEN excluded.port > 0 THEN excluded.port ELSE surveillance_nvr.port END,
+							access_protocol = CASE WHEN excluded.access_protocol != '' THEN excluded.access_protocol ELSE surveillance_nvr.access_protocol END,
+							active_channels = CASE WHEN excluded.active_channels > 0 THEN excluded.active_channels ELSE surveillance_nvr.active_channels END,
+							updater = excluded.updater,
+							update_time = datetime('now', '+8 hours')`,
+						cfg.ID, nvrCode, firstNonEmptyStr(d.NVRName, nvrCode),
+						normalizeSurvFactoryCode(d.FactoryCode, "XINHE"), model,
+						strings.TrimSpace(d.IPAddress), port, proto, chCap, d.ActiveChannels,
+						tenantID, operator, operator)
+					if execErr != nil {
+						return execErr
+					}
+					nvrsSynced++
+				}
+				return nil
+			}); txErr != nil {
+				log.Printf("[WARN] surveillance NVR sync failed (providerId=%d): %v", cfg.ID, txErr)
+			}
+		}
+	}
+
+	// Build nvr_code -> nvr_id lookup from ReadDB after NVR sync commit.
+	nvrIDByCode := make(map[string]int64)
+	if nRows, nErr := h.store.ReadDB.QueryContext(syncCtx, `
+		SELECT id, nvr_code FROM surveillance_nvr WHERE tenant_id = ? AND deleted = 0`, tenantID); nErr == nil {
+		for nRows.Next() {
+			var nid int64
+			var ncode string
+			if nRows.Scan(&nid, &ncode) == nil && strings.TrimSpace(ncode) != "" {
+				nvrIDByCode[strings.TrimSpace(ncode)] = nid
+			}
+		}
+		_ = nRows.Close()
+	}
+
 	cams, err := provider.SyncCameras(syncCtx)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "同步摄像头失败: " + err.Error(), "data": nil})
 		return
 	}
 
-	operator := getOperatorName(c)
 	err = h.store.WithWriteTx(syncCtx, func(tx *sql.Tx) error {
 		for _, cam := range cams {
 			if strings.TrimSpace(cam.CameraIndexCode) == "" {
 				continue
+			}
+			nvrCode := strings.TrimSpace(cam.NVRCode)
+			nvrID := cam.NVRID
+			if nvrID <= 0 && nvrCode != "" {
+				nvrID = nvrIDByCode[nvrCode]
 			}
 			_, txErr := tx.ExecContext(syncCtx, `
 				INSERT INTO surveillance_camera (
@@ -987,6 +1212,7 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 					install_location, enabled, sort, remark, tenant_id, creator, updater, deleted
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 				ON CONFLICT(tenant_id, provider_id, camera_index_code) WHERE deleted = 0 DO UPDATE SET
+					nvr_id = CASE WHEN excluded.nvr_id > 0 THEN excluded.nvr_id ELSE surveillance_camera.nvr_id END,
 					nvr_code = CASE WHEN excluded.nvr_code != '' THEN excluded.nvr_code ELSE surveillance_camera.nvr_code END,
 					factory_code = excluded.factory_code,
 					region_code = excluded.region_code,
@@ -999,7 +1225,7 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 					sort = excluded.sort,
 					updater = excluded.updater,
 					update_time = datetime('now', '+8 hours')`,
-				cfg.ID, cam.NVRID, cam.NVRCode, normalizeSurvFactoryCode(cam.FactoryCode, "XINHE"),
+				cfg.ID, nvrID, nvrCode, normalizeSurvFactoryCode(cam.FactoryCode, "XINHE"),
 				cam.RegionCode, cam.RegionName, cam.CameraIndexCode, cam.CameraName,
 				cam.ChannelNo, cam.Capability, boolToInt(cam.PTZSupported), cam.InstallLocation,
 				boolToInt(cam.Enabled), cam.Sort, cam.Remark, tenantID, operator, operator)
@@ -1019,12 +1245,14 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 		"code": 0,
 		"msg":  "success",
 		"data": gin.H{
-			"syncedCount":  len(cams),
-			"providerId":   cfg.ID,
-			"providerCode": cfg.ProviderCode,
-			"checkedCount": checked,
-			"onlineCount":  online,
-			"offlineCount": offline,
+			"syncedCount":   len(cams),
+			"regionsSynced": regionsSynced,
+			"nvrsSynced":    nvrsSynced,
+			"providerId":    cfg.ID,
+			"providerCode":  cfg.ProviderCode,
+			"checkedCount":  checked,
+			"onlineCount":   online,
+			"offlineCount":  offline,
 		},
 	})
 }
@@ -1102,6 +1330,47 @@ func (h *SurveillanceHandler) refreshCameraOnlineForTenant(ctx context.Context, 
 		}
 	}
 
+	// Best-effort refresh NVR (encode device) online statuses into HotCache memory only.
+	nvrWhere := "WHERE tenant_id = ? AND deleted = 0"
+	nvrArgs := []any{tenantID}
+	if providerID > 0 {
+		nvrWhere += " AND provider_id = ?"
+		nvrArgs = append(nvrArgs, providerID)
+	}
+	if nvrRows, nErr := h.store.ReadDB.QueryContext(ctx, `
+		SELECT provider_id, nvr_code FROM surveillance_nvr `+nvrWhere, nvrArgs...); nErr == nil {
+		nvrGrouped := make(map[int64][]string)
+		for nvrRows.Next() {
+			var pid int64
+			var nCode string
+			if nvrRows.Scan(&pid, &nCode) == nil && strings.TrimSpace(nCode) != "" {
+				nvrGrouped[pid] = append(nvrGrouped[pid], strings.TrimSpace(nCode))
+			}
+		}
+		_ = nvrRows.Close()
+		for pid, nCodes := range nvrGrouped {
+			_, provider, buildErr := h.buildProviderByID(ctx, tenantID, pid)
+			if buildErr != nil {
+				continue
+			}
+			ext, ok := provider.(domain.SurveillanceExtendedProvider)
+			if !ok {
+				continue
+			}
+			if nStatusMap, err := ext.GetEncodeDeviceOnlineStatus(ctx, nCodes); err == nil {
+				for _, nCode := range nCodes {
+					st := 0
+					if v, found := nStatusMap[nCode]; found && v == 1 {
+						st = 1
+					}
+					h.writeNVROnlineToCache(nCode, st, nowStr)
+				}
+			} else {
+				log.Printf("[WARN] surveillance NVR online status refresh failed (providerId=%d): %v", pid, err)
+			}
+		}
+	}
+
 	if h.wsHandler != nil && checked > 0 {
 		h.wsHandler.Broadcast("SURVEILLANCE_ONLINE_STATUS", gin.H{
 			"checkedCount": checked,
@@ -1123,6 +1392,7 @@ func (h *SurveillanceHandler) GetPreviewStream(c *gin.Context) {
 		CameraIndexCode string `json:"cameraIndexCode"`
 		StreamType      int    `json:"streamType"`
 		Protocol        string `json:"protocol"`
+		RouteMode       string `json:"routeMode"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
@@ -1140,7 +1410,16 @@ func (h *SurveillanceHandler) GetPreviewStream(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
 		return
 	}
-	streamRes, err := provider.GetPreviewStream(c.Request.Context(), code, req.StreamType, req.Protocol)
+	var streamRes *domain.StreamURLResult
+	if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
+		streamRes, err = ext.GetPreviewStreamWithOptions(c.Request.Context(), code, domain.PreviewOptions{
+			StreamType: req.StreamType,
+			Protocol:   req.Protocol,
+			RouteMode:  req.RouteMode,
+		})
+	} else {
+		streamRes, err = provider.GetPreviewStream(c.Request.Context(), code, req.StreamType, req.Protocol)
+	}
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -1162,6 +1441,9 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 		BeginTime       string `json:"beginTime"`
 		EndTime         string `json:"endTime"`
 		Protocol        string `json:"protocol"`
+		RecordLocation  *int   `json:"recordLocation"`
+		LockType        *int   `json:"lockType"`
+		RouteMode       string `json:"routeMode"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
@@ -1189,7 +1471,17 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
 		return
 	}
-	streamRes, err := provider.GetPlaybackStream(c.Request.Context(), code, begin, end, req.Protocol)
+	var streamRes *domain.StreamURLResult
+	if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
+		streamRes, err = ext.GetPlaybackStreamWithOptions(c.Request.Context(), code, begin, end, domain.PlaybackOptions{
+			Protocol:       req.Protocol,
+			RecordLocation: req.RecordLocation,
+			LockType:       req.LockType,
+			RouteMode:      req.RouteMode,
+		})
+	} else {
+		streamRes, err = provider.GetPlaybackStream(c.Request.Context(), code, begin, end, req.Protocol)
+	}
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
@@ -1250,7 +1542,84 @@ func (h *SurveillanceHandler) CaptureSnapshot(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 		return
 	}
+	// Proxy http/https snapshot into local upload dir + infra_file metadata row (zero SQLite BLOB).
+	imgLower := strings.ToLower(strings.TrimSpace(snap.ImageURL))
+	if strings.HasPrefix(imgLower, "http://") || strings.HasPrefix(imgLower, "https://") {
+		if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
+			if imgBytes, contentType, dlErr := ext.DownloadSnapshotBytes(c.Request.Context(), snap.ImageURL); dlErr == nil && len(imgBytes) > 0 {
+				if proxiedURL, saveErr := h.saveSnapshotToInfraFile(c, code, imgBytes, contentType); saveErr == nil && proxiedURL != "" {
+					snap.ImageURL = proxiedURL
+				} else if saveErr != nil {
+					log.Printf("[WARN] surveillance snapshot save failed (camera=%s): %v", code, saveErr)
+				}
+			} else if dlErr != nil {
+				log.Printf("[WARN] surveillance snapshot proxy download failed (camera=%s): %v", code, dlErr)
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": snap})
+}
+
+func (h *SurveillanceHandler) uploadBaseDir() string {
+	if dir := strings.TrimSpace(os.Getenv("UPLOAD_DIR")); dir != "" {
+		return dir
+	}
+	if h.store != nil && strings.TrimSpace(h.store.DBPath) != "" {
+		return filepath.Join(filepath.Dir(h.store.DBPath), "uploads")
+	}
+	return filepath.Join(os.TempDir(), "yw-attendance-uploads")
+}
+
+func snapshotExtFromContentType(contentType string) string {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	switch {
+	case strings.Contains(ct, "png"):
+		return ".png"
+	case strings.Contains(ct, "webp"):
+		return ".webp"
+	default:
+		return ".jpg"
+	}
+}
+
+func (h *SurveillanceHandler) saveSnapshotToInfraFile(c *gin.Context, cameraCode string, data []byte, contentType string) (string, error) {
+	ext := snapshotExtFromContentType(contentType)
+	if strings.TrimSpace(contentType) == "" {
+		contentType = "image/jpeg"
+	}
+	storedName := fmt.Sprintf("snap_%s_%s%s", time.Now().In(db.ShanghaiLoc()).Format("20060102150405"), randomShortHex(8), ext)
+	dir := h.uploadBaseDir()
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return "", err
+	}
+	dstPath := filepath.Join(dir, storedName)
+	if err := os.WriteFile(dstPath, data, 0640); err != nil {
+		return "", err
+	}
+
+	relPath := "/admin-api/infra/file/static/" + storedName
+	fileURL := relPath
+	if pub := strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"); pub != "" {
+		fileURL = pub + relPath
+	} else if c.Request.Host != "" {
+		scheme := "http"
+		if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		fileURL = scheme + "://" + c.Request.Host + relPath
+	}
+
+	if h.store != nil {
+		origName := fmt.Sprintf("snapshot_%s%s", cameraCode, ext)
+		if _, err := h.store.ExecWrite(c.Request.Context(), `
+			INSERT INTO infra_file (config_id, name, path, url, type, size, creator, deleted)
+			VALUES (0, ?, ?, ?, ?, ?, ?, 0)`,
+			origName, storedName, fileURL, contentType, int64(len(data)), getOperatorName(c)); err != nil {
+			_ = os.Remove(dstPath)
+			return "", err
+		}
+	}
+	return fileURL, nil
 }
 
 // --- AI Rules ---
@@ -2539,6 +2908,62 @@ func (h *SurveillanceHandler) writeCameraOnlineToCache(cameraIndexCode string, s
 		return
 	}
 	h.cache.SetMemory("surv:cam_online:"+strings.TrimSpace(cameraIndexCode), string(b), survOnlineCacheTTL)
+}
+
+func (h *SurveillanceHandler) readNVROnlineFromCache(nvrCode string) (int, string) {
+	if h.cache == nil || strings.TrimSpace(nvrCode) == "" {
+		return -1, ""
+	}
+	raw, ok := h.cache.GetMemory("surv:nvr_online:" + strings.TrimSpace(nvrCode))
+	if !ok {
+		return -1, ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "1" {
+		return 1, ""
+	}
+	if trimmed == "0" {
+		return 0, ""
+	}
+	var st cachedOnlineState
+	if err := json.Unmarshal([]byte(trimmed), &st); err == nil {
+		return st.Status, st.CheckedAt
+	}
+	return -1, ""
+}
+
+func (h *SurveillanceHandler) writeNVROnlineToCache(nvrCode string, status int, checkedAt string) {
+	if h.cache == nil || strings.TrimSpace(nvrCode) == "" {
+		return
+	}
+	b, err := json.Marshal(cachedOnlineState{Status: status, CheckedAt: checkedAt})
+	if err != nil {
+		return
+	}
+	h.cache.SetMemory("surv:nvr_online:"+strings.TrimSpace(nvrCode), string(b), survOnlineCacheTTL)
+}
+
+func rollupCameraTreeCounts(node *domain.CameraTreeNode) (int, int) {
+	if node == nil {
+		return 0, 0
+	}
+	if node.NodeType == "camera" {
+		return node.TotalCount, node.OnlineCount
+	}
+	total, online := 0, 0
+	kept := node.Children[:0]
+	for _, child := range node.Children {
+		ct, co := rollupCameraTreeCounts(child)
+		if ct > 0 {
+			kept = append(kept, child)
+			total += ct
+			online += co
+		}
+	}
+	node.Children = kept
+	node.TotalCount = total
+	node.OnlineCount = online
+	return total, online
 }
 
 func (h *SurveillanceHandler) readEdgeHeartbeatFromCache(nodeID string) (bool, string, map[string]any) {

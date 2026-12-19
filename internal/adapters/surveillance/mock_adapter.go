@@ -134,6 +134,9 @@ func (m *MockAdapter) GetPlaybackStream(_ context.Context, cameraIndexCode strin
 		return nil, fmt.Errorf("cameraIndexCode is required")
 	}
 	loc := db.ShanghaiLoc()
+	bLocal := beginTime.In(loc)
+	eLocal := endTime.In(loc)
+	mid := bLocal.Add(eLocal.Sub(bLocal) / 2)
 	expiresAt := time.Now().Add(4 * time.Minute).In(loc).Format("2006-01-02 15:04:05")
 	return &domain.StreamURLResult{
 		CameraIndexCode: code,
@@ -142,12 +145,34 @@ func (m *MockAdapter) GetPlaybackStream(_ context.Context, cameraIndexCode strin
 		Protocol:        "mock",
 		URL: fmt.Sprintf("mock://playback/%s?begin=%s&end=%s",
 			code,
-			beginTime.In(loc).Format("20060102T150405"),
-			endTime.In(loc).Format("20060102T150405"),
+			bLocal.Format("20060102T150405"),
+			eLocal.Format("20060102T150405"),
 		),
-		StreamType:    0,
-		ExpiresAt:     expiresAt,
-		RenewAfterSec: 240,
+		StreamType:     0,
+		ExpiresAt:      expiresAt,
+		RenewAfterSec:  240,
+		BeginTime:      bLocal.Format("2006-01-02 15:04:05"),
+		EndTime:        eLocal.Format("2006-01-02 15:04:05"),
+		BeginUTC:       beginTime.UTC().Format("2006-01-02T15:04:05Z"),
+		EndUTC:         endTime.UTC().Format("2006-01-02T15:04:05Z"),
+		RecordLocation: 1,
+		RouteMode:      "mock",
+		Segments: []domain.PlaybackSegment{
+			{
+				BeginTime: bLocal.Format("2006-01-02 15:04:05"),
+				EndTime:   mid.Format("2006-01-02 15:04:05"),
+				BeginUTC:  beginTime.UTC().Format("2006-01-02T15:04:05Z"),
+				EndUTC:    mid.UTC().Format("2006-01-02T15:04:05Z"),
+				Size:      18432000,
+			},
+			{
+				BeginTime: mid.Format("2006-01-02 15:04:05"),
+				EndTime:   eLocal.Format("2006-01-02 15:04:05"),
+				BeginUTC:  mid.UTC().Format("2006-01-02T15:04:05Z"),
+				EndUTC:    endTime.UTC().Format("2006-01-02T15:04:05Z"),
+				Size:      22528000,
+			},
+		},
 	}, nil
 }
 

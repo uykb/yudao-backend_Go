@@ -23,7 +23,10 @@ import (
 	domain "yw-attendance-engine/internal/domain/surveillance"
 )
 
-const iscMaxResponseBytes = 4 << 20 // 4 MiB
+const (
+	iscMaxResponseBytes = 4 << 20 // 4 MiB
+	iscMaxSnapshotBytes = 5 << 20 // 5 MiB
+)
 
 var (
 	sharedISCHTTPClient = &http.Client{
@@ -47,14 +50,32 @@ var (
 	}
 )
 
-// ISCAdapter implements SurveillanceProvider against Hikvision iSecure Center (Artemis OpenAPI).
+// ISCAdapter implements SurveillanceProvider and SurveillanceExtendedProvider
+// against Hikvision iSecure Center (Artemis OpenAPI).
 type ISCAdapter struct {
-	baseURL      string
-	publicWSSURL string
-	appKey       string
-	appSecret    string
-	factoryCode  string
-	httpClient   *http.Client
+	baseURL               string
+	publicWSSURL          string
+	lanWSSURL             string
+	hostHeader            string
+	defaultProtocol       string
+	streamExpand          string
+	defaultRecordLocation int
+	appKey                string
+	appSecret             string
+	factoryCode           string
+	httpClient            *http.Client
+}
+
+var _ domain.SurveillanceProvider = (*ISCAdapter)(nil)
+var _ domain.SurveillanceExtendedProvider = (*ISCAdapter)(nil)
+
+type iscExtraConfig struct {
+	InsecureSkipVerify    bool   `json:"insecureSkipVerify"`
+	HostHeader            string `json:"hostHeader"`
+	DefaultProtocol       string `json:"defaultProtocol"`
+	StreamExpand          string `json:"streamExpand"`
+	DefaultRecordLocation *int   `json:"defaultRecordLocation"`
+	LanWSSURL             string `json:"lanWssUrl"`
 }
 
 func NewISCAdapter(baseURL, publicWSSURL, appKey, appSecret, factoryCode, extraConfigJSON string) (*ISCAdapter, error) {
@@ -70,23 +91,48 @@ func NewISCAdapter(baseURL, publicWSSURL, appKey, appSecret, factoryCode, extraC
 		return nil, errors.New("iSC appKey and appSecret are required")
 	}
 
-	client := sharedISCHTTPClient
+	trimmedPubWSS := strings.TrimRight(strings.TrimSpace(publicWSSURL), "/")
+	var extra iscExtraConfig
 	if strings.TrimSpace(extraConfigJSON) != "" {
-		var extra struct {
-			InsecureSkipVerify bool `json:"insecureSkipVerify"`
-		}
-		if json.Unmarshal([]byte(extraConfigJSON), &extra) == nil && extra.InsecureSkipVerify {
-			client = sharedISCInsecureHTTPClient
+		_ = json.Unmarshal([]byte(extraConfigJSON), &extra)
+	}
+
+	client := sharedISCHTTPClient
+	if extra.InsecureSkipVerify {
+		client = sharedISCInsecureHTTPClient
+	}
+
+	defaultProto := strings.ToLower(strings.TrimSpace(extra.DefaultProtocol))
+	if defaultProto == "" {
+		if trimmedPubWSS != "" {
+			defaultProto = "ws"
+		} else {
+			defaultProto = "wss"
 		}
 	}
 
+	streamExpand := strings.TrimSpace(extra.StreamExpand)
+	if streamExpand == "" {
+		streamExpand = "streamform=ps"
+	}
+
+	defaultRecLoc := 1
+	if extra.DefaultRecordLocation != nil {
+		defaultRecLoc = *extra.DefaultRecordLocation
+	}
+
 	return &ISCAdapter{
-		baseURL:      trimmedBase,
-		publicWSSURL: strings.TrimSpace(publicWSSURL),
-		appKey:       strings.TrimSpace(appKey),
-		appSecret:    strings.TrimSpace(appSecret),
-		factoryCode:  strings.ToUpper(strings.TrimSpace(factoryCode)),
-		httpClient:   client,
+		baseURL:               trimmedBase,
+		publicWSSURL:          trimmedPubWSS,
+		lanWSSURL:             strings.TrimRight(strings.TrimSpace(extra.LanWSSURL), "/"),
+		hostHeader:            strings.TrimSpace(extra.HostHeader),
+		defaultProtocol:       defaultProto,
+		streamExpand:          streamExpand,
+		defaultRecordLocation: defaultRecLoc,
+		appKey:                strings.TrimSpace(appKey),
+		appSecret:             strings.TrimSpace(appSecret),
+		factoryCode:           strings.ToUpper(strings.TrimSpace(factoryCode)),
+		httpClient:            client,
 	}, nil
 }
 
@@ -159,6 +205,9 @@ func (a *ISCAdapter) doArtemisPOST(ctx context.Context, apiPath string, bodyObj 
 	req.Header.Set("X-Ca-Timestamp", tsMs)
 	req.Header.Set("X-Ca-Signature-Headers", "x-ca-key,x-ca-nonce,x-ca-timestamp")
 	req.Header.Set("X-Ca-Signature", sig)
+	if a.hostHeader != "" {
+		req.Host = a.hostHeader
+	}
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
@@ -223,6 +272,8 @@ func (a *ISCAdapter) ListRegions(ctx context.Context) ([]domain.RegionInfo, erro
 				IndexCode       string `json:"indexCode"`
 				Name            string `json:"name"`
 				ParentIndexCode string `json:"parentIndexCode"`
+				RegionPath      string `json:"regionPath"`
+				RegionPathName  string `json:"regionPathName"`
 			} `json:"list"`
 		}
 		if err := a.doArtemisPOST(ctx, "/artemis/api/resource/v1/regions", map[string]any{
@@ -236,7 +287,8 @@ func (a *ISCAdapter) ListRegions(ctx context.Context) ([]domain.RegionInfo, erro
 				RegionCode:  strings.TrimSpace(r.IndexCode),
 				RegionName:  strings.TrimSpace(r.Name),
 				ParentCode:  strings.TrimSpace(r.ParentIndexCode),
-				FactoryCode: a.inferFactoryCode(r.Name),
+				RegionPath:  strings.TrimSpace(r.RegionPath),
+				FactoryCode: a.inferFactoryCode(r.RegionPathName + " " + r.Name),
 			})
 		}
 		if len(data.List) < pageSize || len(out) >= data.Total {
@@ -247,31 +299,29 @@ func (a *ISCAdapter) ListRegions(ctx context.Context) ([]domain.RegionInfo, erro
 	return out, nil
 }
 
-func (a *ISCAdapter) SyncCameras(ctx context.Context) ([]domain.Camera, error) {
-	regionNames := make(map[string]string)
-	if regions, err := a.ListRegions(ctx); err == nil {
-		for _, r := range regions {
-			regionNames[r.RegionCode] = r.RegionName
-		}
-	}
+type iscCameraRaw struct {
+	CameraIndexCode    string          `json:"cameraIndexCode"`
+	CameraName         string          `json:"cameraName"`
+	CameraType         int             `json:"cameraType"`
+	ChannelNo          json.RawMessage `json:"channelNo"`
+	EncodeDevIndexCode string          `json:"encodeDevIndexCode"`
+	RegionIndexCode    string          `json:"regionIndexCode"`
+	RegionName         string          `json:"regionName"`
+	RegionPathName     string          `json:"regionPathName"`
+	CapabilitySet      string          `json:"capabilitySet"`
+	InstallLocation    string          `json:"installLocation"`
+}
 
+func (a *ISCAdapter) fetchCamerasFromPath(ctx context.Context, apiPath string, regionNames map[string]string) ([]domain.Camera, error) {
 	var out []domain.Camera
 	pageNo := 1
 	const pageSize = 500
 	for pageNo <= 200 {
 		var data struct {
-			Total int `json:"total"`
-			List  []struct {
-				CameraIndexCode string `json:"cameraIndexCode"`
-				CameraName      string `json:"cameraName"`
-				CameraType      int    `json:"cameraType"`
-				ChannelNo       string `json:"channelNo"`
-				RegionIndexCode string `json:"regionIndexCode"`
-				CapabilitySet   string `json:"capabilitySet"`
-				InstallLocation string `json:"installLocation"`
-			} `json:"list"`
+			Total int            `json:"total"`
+			List  []iscCameraRaw `json:"list"`
 		}
-		if err := a.doArtemisPOST(ctx, "/artemis/api/resource/v1/cameras", map[string]any{
+		if err := a.doArtemisPOST(ctx, apiPath, map[string]any{
 			"pageNo":   pageNo,
 			"pageSize": pageSize,
 		}, &data); err != nil {
@@ -279,15 +329,19 @@ func (a *ISCAdapter) SyncCameras(ctx context.Context) ([]domain.Camera, error) {
 		}
 		for idx, c := range data.List {
 			regCode := strings.TrimSpace(c.RegionIndexCode)
-			regName := regionNames[regCode]
+			regName := strings.TrimSpace(c.RegionName)
+			if regName == "" {
+				regName = regionNames[regCode]
+			}
 			capLower := strings.ToLower(strings.TrimSpace(c.CapabilitySet))
 			ptz := strings.Contains(capLower, "ptz") || c.CameraType == 1 || c.CameraType == 2
-			chNo, _ := strconv.Atoi(strings.TrimSpace(c.ChannelNo))
+			chNo := parseFlexInt(c.ChannelNo)
 			if chNo <= 0 {
 				chNo = idx + 1
 			}
 			out = append(out, domain.Camera{
-				FactoryCode:     a.inferFactoryCode(regName + " " + c.CameraName),
+				FactoryCode:     a.inferFactoryCode(c.RegionPathName + " " + regName + " " + c.CameraName),
+				NVRCode:         strings.TrimSpace(c.EncodeDevIndexCode),
 				RegionCode:      regCode,
 				RegionName:      regName,
 				CameraIndexCode: strings.TrimSpace(c.CameraIndexCode),
@@ -306,6 +360,125 @@ func (a *ISCAdapter) SyncCameras(ctx context.Context) ([]domain.Camera, error) {
 		pageNo++
 	}
 	return out, nil
+}
+
+func (a *ISCAdapter) SyncCameras(ctx context.Context) ([]domain.Camera, error) {
+	regionNames := make(map[string]string)
+	if regions, err := a.ListRegions(ctx); err == nil {
+		for _, r := range regions {
+			regionNames[r.RegionCode] = r.RegionName
+		}
+	}
+
+	// Prefer v2 camera search (carries encodeDevIndexCode & regionPathName), fallback to v1 cameras.
+	if cams, err := a.fetchCamerasFromPath(ctx, "/artemis/api/resource/v2/camera/search", regionNames); err == nil {
+		return cams, nil
+	}
+	return a.fetchCamerasFromPath(ctx, "/artemis/api/resource/v1/cameras", regionNames)
+}
+
+func (a *ISCAdapter) SyncEncodeDevices(ctx context.Context) ([]domain.EncodeDeviceInfo, error) {
+	var out []domain.EncodeDeviceInfo
+	pageNo := 1
+	const pageSize = 500
+	for pageNo <= 100 {
+		var data struct {
+			Total int `json:"total"`
+			List  []struct {
+				IndexCode       string          `json:"indexCode"`
+				Name            string          `json:"name"`
+				DevTypeCode     string          `json:"devTypeCode"`
+				DeviceModel     string          `json:"deviceModel"`
+				DevResourceType string          `json:"devResourceType"`
+				IP              string          `json:"ip"`
+				Address         string          `json:"address"`
+				Port            json.RawMessage `json:"port"`
+				TreatyType      string          `json:"treatyType"`
+				RegionIndexCode string          `json:"regionIndexCode"`
+				RegionName      string          `json:"regionName"`
+				RegionPathName  string          `json:"regionPathName"`
+				ChanNum         json.RawMessage `json:"chanNum"`
+				ChannelNum      json.RawMessage `json:"channelNum"`
+			} `json:"list"`
+		}
+		if err := a.doArtemisPOST(ctx, "/artemis/api/resource/v1/encodeDevice/search", map[string]any{
+			"pageNo":   pageNo,
+			"pageSize": pageSize,
+		}, &data); err != nil {
+			return nil, err
+		}
+		for _, d := range data.List {
+			code := strings.TrimSpace(d.IndexCode)
+			if code == "" {
+				continue
+			}
+			model := firstNonEmpty(d.DeviceModel, d.DevTypeCode, d.DevResourceType)
+			ip := firstNonEmpty(d.IP, d.Address)
+			port := parseFlexInt(d.Port)
+			if port <= 0 {
+				port = 8000
+			}
+			chCap := parseFlexInt(d.ChanNum)
+			if chCap <= 0 {
+				chCap = parseFlexInt(d.ChannelNum)
+			}
+			out = append(out, domain.EncodeDeviceInfo{
+				NVRCode:         code,
+				NVRName:         firstNonEmpty(d.Name, code),
+				FactoryCode:     a.inferFactoryCode(d.RegionPathName + " " + d.RegionName + " " + d.Name),
+				DeviceModel:     model,
+				IPAddress:       ip,
+				Port:            port,
+				AccessProtocol:  strings.TrimSpace(d.TreatyType),
+				ChannelCapacity: chCap,
+				RegionCode:      strings.TrimSpace(d.RegionIndexCode),
+			})
+		}
+		if len(data.List) < pageSize || len(out) >= data.Total {
+			break
+		}
+		pageNo++
+	}
+	return out, nil
+}
+
+func (a *ISCAdapter) GetEncodeDeviceOnlineStatus(ctx context.Context, deviceIndexCodes []string) (map[string]int, error) {
+	result := make(map[string]int, len(deviceIndexCodes))
+	cleaned := make([]string, 0, len(deviceIndexCodes))
+	for _, code := range deviceIndexCodes {
+		if c := strings.TrimSpace(code); c != "" {
+			cleaned = append(cleaned, c)
+		}
+	}
+	const batchSize = 200
+	for start := 0; start < len(cleaned); start += batchSize {
+		end := start + batchSize
+		if end > len(cleaned) {
+			end = len(cleaned)
+		}
+		batch := cleaned[start:end]
+		var data struct {
+			List []struct {
+				IndexCode string `json:"indexCode"`
+				Online    int    `json:"online"`
+			} `json:"list"`
+		}
+		if err := a.doArtemisPOST(ctx, "/artemis/api/nms/v1/online/encode_device/get", map[string]any{
+			"indexCodes": batch,
+			"pageNo":     1,
+			"pageSize":   len(batch),
+		}, &data); err != nil {
+			return nil, err
+		}
+		for _, item := range data.List {
+			status := 0
+			if item.Online == 1 {
+				status = 1
+			}
+			result[strings.TrimSpace(item.IndexCode)] = status
+		}
+	}
+	return result, nil
 }
 
 func (a *ISCAdapter) GetOnlineStatus(ctx context.Context, cameraIndexCodes []string) (map[string]int, error) {
@@ -347,39 +520,82 @@ func (a *ISCAdapter) GetOnlineStatus(ctx context.Context, cameraIndexCodes []str
 	return result, nil
 }
 
+func (a *ISCAdapter) selectMediaBase(routeMode string) (string, string) {
+	if strings.EqualFold(strings.TrimSpace(routeMode), "lan") && a.lanWSSURL != "" {
+		return a.lanWSSURL, "lan"
+	}
+	return a.publicWSSURL, "public"
+}
+
+func (a *ISCAdapter) rewriteStreamURL(rawURL, proto, targetBase string) (string, string, error) {
+	finalURL := strings.TrimSpace(rawURL)
+	playerMode := "h5player"
+	switch proto {
+	case "ws", "wss":
+		rewritten, err := RewriteMediaWSSURL(finalURL, targetBase)
+		if err != nil {
+			return "", "", err
+		}
+		return rewritten, playerMode, nil
+	case "hls":
+		playerMode = "hls"
+		baseForHLS := targetBase
+		if baseForHLS != "" {
+			if pu, err := url.Parse(baseForHLS); err == nil {
+				ps := strings.ToLower(pu.Scheme)
+				if ps != "http" && ps != "https" {
+					baseForHLS = ""
+				}
+			}
+		}
+		rewritten, err := RewriteMediaStreamURL(finalURL, baseForHLS, proto)
+		if err != nil {
+			return "", "", err
+		}
+		return rewritten, playerMode, nil
+	case "webrtc":
+		return finalURL, "webrtc", nil
+	default:
+		return finalURL, playerMode, nil
+	}
+}
+
 func (a *ISCAdapter) GetPreviewStream(ctx context.Context, cameraIndexCode string, streamType int, protocol string) (*domain.StreamURLResult, error) {
+	return a.GetPreviewStreamWithOptions(ctx, cameraIndexCode, domain.PreviewOptions{
+		StreamType: streamType,
+		Protocol:   protocol,
+	})
+}
+
+func (a *ISCAdapter) GetPreviewStreamWithOptions(ctx context.Context, cameraIndexCode string, opts domain.PreviewOptions) (*domain.StreamURLResult, error) {
 	code := strings.TrimSpace(cameraIndexCode)
 	if code == "" {
 		return nil, errors.New("cameraIndexCode is required")
 	}
-	proto := strings.ToLower(strings.TrimSpace(protocol))
+	proto := strings.ToLower(strings.TrimSpace(opts.Protocol))
 	if proto == "" {
-		proto = "wss"
+		proto = a.defaultProtocol
+	}
+	reqBody := map[string]any{
+		"cameraIndexCode": code,
+		"streamType":      opts.StreamType,
+		"protocol":        proto,
+		"transmode":       1,
+	}
+	if (proto == "ws" || proto == "wss") && a.streamExpand != "" {
+		reqBody["expand"] = a.streamExpand
 	}
 	var data struct {
 		URL string `json:"url"`
 	}
-	if err := a.doArtemisPOST(ctx, "/artemis/api/video/v2/cameras/previewURLs", map[string]any{
-		"cameraIndexCode": code,
-		"streamType":      streamType,
-		"protocol":        proto,
-		"transmode":       1,
-	}, &data); err != nil {
+	if err := a.doArtemisPOST(ctx, "/artemis/api/video/v2/cameras/previewURLs", reqBody, &data); err != nil {
 		return nil, err
 	}
 
-	finalURL := strings.TrimSpace(data.URL)
-	playerMode := "h5player"
-	if proto == "ws" || proto == "wss" {
-		rewritten, err := RewriteMediaWSSURL(finalURL, a.publicWSSURL)
-		if err != nil {
-			return nil, err
-		}
-		finalURL = rewritten
-	} else if proto == "hls" {
-		playerMode = "hls"
-	} else if proto == "webrtc" {
-		playerMode = "webrtc"
+	targetBase, routeMode := a.selectMediaBase(opts.RouteMode)
+	finalURL, playerMode, err := a.rewriteStreamURL(data.URL, proto, targetBase)
+	if err != nil {
+		return nil, err
 	}
 
 	return &domain.StreamURLResult{
@@ -388,46 +604,80 @@ func (a *ISCAdapter) GetPreviewStream(ctx context.Context, cameraIndexCode strin
 		PlayerMode:      playerMode,
 		Protocol:        proto,
 		URL:             finalURL,
-		StreamType:      streamType,
+		StreamType:      opts.StreamType,
 		ExpiresAt:       time.Now().Add(4 * time.Minute).In(db.ShanghaiLoc()).Format("2006-01-02 15:04:05"),
 		RenewAfterSec:   240,
+		RouteMode:       routeMode,
 	}, nil
 }
 
 func (a *ISCAdapter) GetPlaybackStream(ctx context.Context, cameraIndexCode string, beginTime, endTime time.Time, protocol string) (*domain.StreamURLResult, error) {
+	return a.GetPlaybackStreamWithOptions(ctx, cameraIndexCode, beginTime, endTime, domain.PlaybackOptions{
+		Protocol: protocol,
+	})
+}
+
+func (a *ISCAdapter) GetPlaybackStreamWithOptions(ctx context.Context, cameraIndexCode string, beginTime, endTime time.Time, opts domain.PlaybackOptions) (*domain.StreamURLResult, error) {
 	code := strings.TrimSpace(cameraIndexCode)
 	if code == "" {
 		return nil, errors.New("cameraIndexCode is required")
 	}
-	proto := strings.ToLower(strings.TrimSpace(protocol))
+	proto := strings.ToLower(strings.TrimSpace(opts.Protocol))
 	if proto == "" {
-		proto = "wss"
+		proto = a.defaultProtocol
+	}
+	recLoc := a.defaultRecordLocation
+	if opts.RecordLocation != nil {
+		recLoc = *opts.RecordLocation
 	}
 	loc := db.ShanghaiLoc()
-	var data struct {
-		URL string `json:"url"`
-	}
-	if err := a.doArtemisPOST(ctx, "/artemis/api/video/v2/cameras/playbackURLs", map[string]any{
+	bLocal := beginTime.In(loc)
+	eLocal := endTime.In(loc)
+
+	reqBody := map[string]any{
 		"cameraIndexCode": code,
-		"recordLocation":  0,
+		"recordLocation":  recLoc,
 		"protocol":        proto,
 		"transmode":       1,
-		"beginTime":       beginTime.In(loc).Format("2006-01-02T15:04:05.000+08:00"),
-		"endTime":         endTime.In(loc).Format("2006-01-02T15:04:05.000+08:00"),
-	}, &data); err != nil {
+		"beginTime":       bLocal.Format("2006-01-02T15:04:05.000+08:00"),
+		"endTime":         eLocal.Format("2006-01-02T15:04:05.000+08:00"),
+	}
+	if (proto == "ws" || proto == "wss") && a.streamExpand != "" {
+		reqBody["expand"] = a.streamExpand
+	}
+	if opts.LockType != nil {
+		reqBody["lockType"] = *opts.LockType
+	}
+
+	var data struct {
+		URL  string `json:"url"`
+		List []struct {
+			BeginTime string          `json:"beginTime"`
+			EndTime   string          `json:"endTime"`
+			Size      json.RawMessage `json:"size"`
+		} `json:"list"`
+	}
+	if err := a.doArtemisPOST(ctx, "/artemis/api/video/v2/cameras/playbackURLs", reqBody, &data); err != nil {
 		return nil, err
 	}
 
-	finalURL := strings.TrimSpace(data.URL)
-	playerMode := "h5player"
-	if proto == "ws" || proto == "wss" {
-		rewritten, err := RewriteMediaWSSURL(finalURL, a.publicWSSURL)
-		if err != nil {
-			return nil, err
-		}
-		finalURL = rewritten
-	} else if proto == "hls" {
-		playerMode = "hls"
+	targetBase, routeMode := a.selectMediaBase(opts.RouteMode)
+	finalURL, playerMode, err := a.rewriteStreamURL(data.URL, proto, targetBase)
+	if err != nil {
+		return nil, err
+	}
+
+	segments := make([]domain.PlaybackSegment, 0, len(data.List))
+	for _, seg := range data.List {
+		sbDisplay, sbUTC := formatISCTimePair(seg.BeginTime, loc)
+		seDisplay, seUTC := formatISCTimePair(seg.EndTime, loc)
+		segments = append(segments, domain.PlaybackSegment{
+			BeginTime: sbDisplay,
+			EndTime:   seDisplay,
+			BeginUTC:  sbUTC,
+			EndUTC:    seUTC,
+			Size:      parseFlexInt64(seg.Size),
+		})
 	}
 
 	return &domain.StreamURLResult{
@@ -439,6 +689,13 @@ func (a *ISCAdapter) GetPlaybackStream(ctx context.Context, cameraIndexCode stri
 		StreamType:      0,
 		ExpiresAt:       time.Now().Add(4 * time.Minute).In(loc).Format("2006-01-02 15:04:05"),
 		RenewAfterSec:   240,
+		BeginTime:       bLocal.Format("2006-01-02 15:04:05"),
+		EndTime:         eLocal.Format("2006-01-02 15:04:05"),
+		BeginUTC:        beginTime.UTC().Format("2006-01-02T15:04:05Z"),
+		EndUTC:          endTime.UTC().Format("2006-01-02T15:04:05Z"),
+		RecordLocation:  recLoc,
+		RouteMode:       routeMode,
+		Segments:        segments,
 	}, nil
 }
 
@@ -478,4 +735,150 @@ func (a *ISCAdapter) CaptureSnapshot(ctx context.Context, cameraIndexCode string
 		CapturedAt:      time.Now().In(db.ShanghaiLoc()).Format("2006-01-02 15:04:05"),
 		Message:         "抓拍成功",
 	}, nil
+}
+
+// DownloadSnapshotBytes fetches snapshot image bytes (<= 5 MiB) and validates HTTP 200 and image Content-Type or magic bytes.
+// If the original host is unreachable and baseURL is configured with a different host, it retries using baseURL's scheme and host.
+func (a *ISCAdapter) DownloadSnapshotBytes(ctx context.Context, rawPicURL string) ([]byte, string, error) {
+	trimmed := strings.TrimSpace(rawPicURL)
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, "", errors.New("invalid snapshot url")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
+		return nil, "", errors.New("snapshot url must be http or https with valid host")
+	}
+
+	data, ct, fetchErr := a.fetchSnapshotOnce(ctx, parsed.String())
+	if fetchErr == nil {
+		return data, ct, nil
+	}
+
+	if a.baseURL != "" {
+		if bu, err := url.Parse(a.baseURL); err == nil && bu.Host != "" && !strings.EqualFold(bu.Host, parsed.Host) {
+			retryURL := *parsed
+			retryURL.Scheme = bu.Scheme
+			retryURL.Host = bu.Host
+			if retryData, retryCT, retryErr := a.fetchSnapshotOnce(ctx, retryURL.String()); retryErr == nil {
+				return retryData, retryCT, nil
+			}
+		}
+	}
+	return nil, "", fetchErr
+}
+
+func (a *ISCAdapter) fetchSnapshotOnce(ctx context.Context, targetURL string) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, "", errors.New("create snapshot request failed")
+	}
+	if a.hostHeader != "" {
+		req.Host = a.hostHeader
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("download snapshot failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, iscMaxSnapshotBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("read snapshot body failed: %w", err)
+	}
+	if len(body) > iscMaxSnapshotBytes {
+		return nil, "", errors.New("snapshot exceeds 5 MiB limit")
+	}
+	if len(body) == 0 {
+		return nil, "", errors.New("snapshot response is empty")
+	}
+
+	contentType, ok := detectImageContentType(resp.Header.Get("Content-Type"), body)
+	if !ok {
+		return nil, "", errors.New("snapshot response is not a valid image")
+	}
+	return body, contentType, nil
+}
+
+func detectImageContentType(headerCT string, body []byte) (string, bool) {
+	if len(body) >= 3 && body[0] == 0xFF && body[1] == 0xD8 && body[2] == 0xFF {
+		return "image/jpeg", true
+	}
+	if len(body) >= 8 && body[0] == 0x89 && body[1] == 0x50 && body[2] == 0x4E && body[3] == 0x47 &&
+		body[4] == 0x0D && body[5] == 0x0A && body[6] == 0x1A && body[7] == 0x0A {
+		return "image/png", true
+	}
+	if len(body) >= 12 && string(body[0:4]) == "RIFF" && string(body[8:12]) == "WEBP" {
+		return "image/webp", true
+	}
+	ct := strings.ToLower(strings.TrimSpace(headerCT))
+	if idx := strings.Index(ct, ";"); idx > 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	if strings.HasPrefix(ct, "image/") {
+		return ct, true
+	}
+	return "", false
+}
+
+func parseFlexInt(raw json.RawMessage) int {
+	return int(parseFlexInt64(raw))
+}
+
+func parseFlexInt64(raw json.RawMessage) int64 {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return n
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		v, _ := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+		return v
+	}
+	return 0
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func formatISCTimePair(raw string, loc *time.Location) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	rfcLayouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.000-07:00",
+		"2006-01-02T15:04:05-07:00",
+	}
+	for _, layout := range rfcLayouts {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t.In(loc).Format("2006-01-02 15:04:05"), t.UTC().Format("2006-01-02T15:04:05Z")
+		}
+	}
+	localLayouts := []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+	}
+	for _, layout := range localLayouts {
+		if t, err := time.ParseInLocation(layout, trimmed, loc); err == nil {
+			return t.In(loc).Format("2006-01-02 15:04:05"), t.UTC().Format("2006-01-02T15:04:05Z")
+		}
+	}
+	return trimmed, ""
 }

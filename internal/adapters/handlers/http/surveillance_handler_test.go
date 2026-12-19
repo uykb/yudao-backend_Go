@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -404,4 +405,195 @@ func TestSurveillanceAIRuleFeishuSSRFAndMasking(t *testing.T) {
 	require.NotContains(t, wGood.Body.String(), goodHook)
 	require.Contains(t, wGood.Body.String(), `"hasFeishuWebhook":true`)
 	require.Contains(t, wGood.Body.String(), `"feishuWebhookMasked":"https://open.feish******`)
+}
+
+func TestSurveillanceISCProSyncTreeNVRAndSnapshotProxy(t *testing.T) {
+	env := setupSurveillanceTestEnv(t)
+	uploadDir := filepath.Join(t.TempDir(), "uploads")
+	t.Setenv("UPLOAD_DIR", uploadDir)
+
+	validJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+	var iscURL string
+	iscSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/pic/live1.jpg" {
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(validJPEG)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/pic/fail.jpg" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/artemis/api/resource/v1/regions":
+			// Includes 3-level hierarchy, empty region R_EMPTY, and a cycle R_CYC_A <-> R_CYC_B
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":6,"list":[
+				{"indexCode":"R_ROOT","name":"耀威总部","parentIndexCode":"-1","regionPath":"@R_ROOT@"},
+				{"indexCode":"R_WORK","name":"新和车间","parentIndexCode":"R_ROOT","regionPath":"@R_ROOT@R_WORK@"},
+				{"indexCode":"R_LINE","name":"印刷一线","parentIndexCode":"R_WORK","regionPath":"@R_ROOT@R_WORK@R_LINE@"},
+				{"indexCode":"R_EMPTY","name":"空区域","parentIndexCode":"R_ROOT","regionPath":"@R_ROOT@R_EMPTY@"},
+				{"indexCode":"R_CYC_A","name":"环A","parentIndexCode":"R_CYC_B","regionPath":""},
+				{"indexCode":"R_CYC_B","name":"环B","parentIndexCode":"R_CYC_A","regionPath":""}
+			]}}`))
+		case "/artemis/api/resource/v1/encodeDevice/search":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":1,"list":[
+				{"indexCode":"NVR-SYNC-01","name":"同步后NVR名称","devTypeCode":"iDS-8664NX-i9/X","ip":"192.168.10.21","port":8000,"treatyType":"hiksdk_net","chanNum":32,"regionPathName":"耀威总部/新和车间"}
+			]}}`))
+		case "/artemis/api/resource/v2/camera/search":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":3,"list":[
+				{"cameraIndexCode":"CAM-LINE-1","cameraName":"一线机台1","cameraType":1,"channelNo":1,"encodeDevIndexCode":"NVR-SYNC-01","regionIndexCode":"R_LINE","regionPathName":"耀威总部/新和车间/印刷一线","capabilitySet":"video,ptz"},
+				{"cameraIndexCode":"CAM-CYC-1","cameraName":"环测试1","cameraType":0,"channelNo":2,"encodeDevIndexCode":"NVR-SYNC-01","regionIndexCode":"R_CYC_A","regionPathName":"新和/环A","capabilitySet":"video"},
+				{"cameraIndexCode":"CAM-FALLBACK-1","cameraName":"兜底通道","cameraType":0,"channelNo":3,"encodeDevIndexCode":"","regionIndexCode":"R_NOT_IN_DB","regionName":"未同步分组","regionPathName":"鳌头/未同步分组","capabilitySet":"video"}
+			]}}`))
+		case "/artemis/api/nms/v1/online/camera/get":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"list":[
+				{"indexCode":"CAM-LINE-1","online":1},
+				{"indexCode":"CAM-CYC-1","online":0},
+				{"indexCode":"CAM-FALLBACK-1","online":1}
+			]}}`))
+		case "/artemis/api/nms/v1/online/encode_device/get":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"list":[{"indexCode":"NVR-SYNC-01","online":1}]}}`))
+		case "/artemis/api/video/v1/manualCapture":
+			_, _ = fmt.Fprintf(w, `{"code":"0","msg":"success","data":{"picUrl":"%s/pic/live1.jpg?token=signed"}}`, iscURL)
+		case "/artemis/api/video/v2/cameras/previewURLs":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"url":"ws://10.0.0.9:559/media/cam1"}}`))
+		case "/artemis/api/video/v2/cameras/playbackURLs":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"url":"ws://10.0.0.9:559/openUrl/pb1","list":[{"beginTime":"2026-12-18T11:00:00.000+08:00","endTime":"2026-12-18T11:05:00.000+08:00","size":999}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer iscSrv.Close()
+	iscURL = iscSrv.URL
+
+	// Save iSC provider
+	saveProvBody := fmt.Sprintf(`{"providerCode":"isc","providerName":"iSC Pro测试","factoryCode":"ALL","apiBaseUrl":"%s","publicWssUrl":"wss://media.gzyaowei.cn:8443","appKey":"ak1","appSecret":"sk1","extraConfigJson":"{\"lanWssUrl\":\"ws://192.168.10.200:559\"}","isDefault":false,"status":0}`, iscURL)
+	provReq := authReq(http.MethodPost, "/admin-api/surveillance/provider/save", bytes.NewBufferString(saveProvBody), env.token, "1")
+	provReq.Header.Set("Content-Type", "application/json")
+	wProv := httptest.NewRecorder()
+	env.router.ServeHTTP(wProv, provReq)
+	require.Equal(t, http.StatusOK, wProv.Code)
+	var provResp struct {
+		Code int `json:"code"`
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wProv.Body.Bytes(), &provResp))
+	require.Equal(t, 0, provResp.Code)
+	pid := provResp.Data.ID
+
+	// Pre-insert manual NVR with custom remark & channel_capacity to verify preservation
+	_, err := env.store.ExecWrite(context.Background(), `
+		INSERT INTO surveillance_nvr (provider_id, nvr_code, nvr_name, factory_code, channel_capacity, remark, tenant_id, deleted)
+		VALUES (?, 'NVR-SYNC-01', '手工旧名称', 'XINHE', 128, '手工备注必须保留', 1, 0)`, pid)
+	require.NoError(t, err)
+
+	var kvBefore int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM sys_kv_cache`).Scan(&kvBefore))
+
+	// Sync cameras (also syncs regions, NVRs, camera/NVR online statuses into HotCache memory)
+	syncReq := authReq(http.MethodPost, "/admin-api/surveillance/camera/sync", bytes.NewBufferString(fmt.Sprintf(`{"providerId":%d}`, pid)), env.token, "1")
+	syncReq.Header.Set("Content-Type", "application/json")
+	wSync := httptest.NewRecorder()
+	env.router.ServeHTTP(wSync, syncReq)
+	require.Equal(t, http.StatusOK, wSync.Code)
+	require.Contains(t, wSync.Body.String(), `"syncedCount":3`)
+	require.Contains(t, wSync.Body.String(), `"regionsSynced":6`)
+	require.Contains(t, wSync.Body.String(), `"nvrsSynced":1`)
+
+	// Zero SQLite writes to sys_kv_cache for online statuses
+	var kvAfter int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM sys_kv_cache`).Scan(&kvAfter))
+	require.Equal(t, kvBefore, kvAfter)
+
+	// Verify NVR manual fields preserved & onlineStatus hydrated from memory
+	wNVR := httptest.NewRecorder()
+	env.router.ServeHTTP(wNVR, authReq(http.MethodGet, fmt.Sprintf("/admin-api/surveillance/nvr/list?providerId=%d", pid), nil, env.token, "1"))
+	require.Equal(t, http.StatusOK, wNVR.Code)
+	require.Contains(t, wNVR.Body.String(), `"remark":"手工备注必须保留"`)
+	require.Contains(t, wNVR.Body.String(), `"channelCapacity":128`)
+	require.Contains(t, wNVR.Body.String(), `"nvrName":"同步后NVR名称"`)
+	require.Contains(t, wNVR.Body.String(), `"onlineStatus":1`)
+
+	// Verify camera nvr_id mapped from nvr_code
+	var mappedNVRID, expectedNVRID int64
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT id FROM surveillance_nvr WHERE nvr_code = 'NVR-SYNC-01'`).Scan(&expectedNVRID))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT nvr_id FROM surveillance_camera WHERE camera_index_code = 'CAM-LINE-1'`).Scan(&mappedNVRID))
+	require.Equal(t, expectedNVRID, mappedNVRID)
+
+	// Verify hierarchical GetCameraTree (omits empty region R_EMPTY, cycle-safe, bottom-up counts, fallback 2-level)
+	wTree := httptest.NewRecorder()
+	env.router.ServeHTTP(wTree, authReq(http.MethodGet, fmt.Sprintf("/admin-api/surveillance/camera/tree?providerId=%d", pid), nil, env.token, "1"))
+	require.Equal(t, http.StatusOK, wTree.Code)
+	treeBody := wTree.Body.String()
+	require.NotContains(t, treeBody, "R_EMPTY")
+	require.Contains(t, treeBody, `"label":"耀威总部"`)
+	require.Contains(t, treeBody, `"label":"新和车间"`)
+	require.Contains(t, treeBody, `"label":"印刷一线"`)
+	require.Contains(t, treeBody, `"label":"未同步分组"`)
+
+	var treeResp struct {
+		Code int `json:"code"`
+		Data []struct {
+			FactoryCode string `json:"factoryCode"`
+			TotalCount  int    `json:"totalCount"`
+			OnlineCount int    `json:"onlineCount"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wTree.Body.Bytes(), &treeResp))
+	require.Len(t, treeResp.Data, 2)
+	require.Equal(t, "XINHE", treeResp.Data[0].FactoryCode)
+	require.Equal(t, 2, treeResp.Data[0].TotalCount)
+	require.Equal(t, 1, treeResp.Data[0].OnlineCount)
+	require.Equal(t, "AOTOU", treeResp.Data[1].FactoryCode)
+	require.Equal(t, 1, treeResp.Data[1].TotalCount)
+	require.Equal(t, 1, treeResp.Data[1].OnlineCount)
+
+	// Verify /stream/preview with routeMode=lan & /stream/playback with options
+	prevReq := authReq(http.MethodPost, "/admin-api/surveillance/stream/preview",
+		bytes.NewBufferString(fmt.Sprintf(`{"providerId":%d,"cameraIndexCode":"CAM-LINE-1","streamType":1,"routeMode":"lan"}`, pid)), env.token, "1")
+	prevReq.Header.Set("Content-Type", "application/json")
+	wPrev := httptest.NewRecorder()
+	env.router.ServeHTTP(wPrev, prevReq)
+	require.Equal(t, http.StatusOK, wPrev.Code)
+	require.Contains(t, wPrev.Body.String(), `"routeMode":"lan"`)
+	require.Contains(t, wPrev.Body.String(), `"url":"ws://192.168.10.200:559/media/cam1"`)
+
+	pbReq := authReq(http.MethodPost, "/admin-api/surveillance/stream/playback",
+		bytes.NewBufferString(fmt.Sprintf(`{"providerId":%d,"cameraIndexCode":"CAM-LINE-1","beginTime":"2026-12-18 11:00:00","endTime":"2026-12-18 11:05:00","recordLocation":1,"lockType":0}`, pid)), env.token, "1")
+	pbReq.Header.Set("Content-Type", "application/json")
+	wPB := httptest.NewRecorder()
+	env.router.ServeHTTP(wPB, pbReq)
+	require.Equal(t, http.StatusOK, wPB.Code)
+	require.Contains(t, wPB.Body.String(), `"recordLocation":1`)
+	require.Contains(t, wPB.Body.String(), `"beginUtc":"2026-12-18T03:00:00Z"`)
+	require.Contains(t, wPB.Body.String(), `"size":999`)
+
+	// Verify CaptureSnapshot proxies JPEG to uploadDir + infra_file row (zero SQLite BLOB)
+	snapReq := authReq(http.MethodPost, "/admin-api/surveillance/camera/snapshot",
+		bytes.NewBufferString(fmt.Sprintf(`{"providerId":%d,"cameraIndexCode":"CAM-LINE-1"}`, pid)), env.token, "1")
+	snapReq.Header.Set("Content-Type", "application/json")
+	wSnap := httptest.NewRecorder()
+	env.router.ServeHTTP(wSnap, snapReq)
+	require.Equal(t, http.StatusOK, wSnap.Code)
+	var snapResp struct {
+		Code int `json:"code"`
+		Data struct {
+			ImageURL string `json:"imageUrl"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wSnap.Body.Bytes(), &snapResp))
+	require.Contains(t, snapResp.Data.ImageURL, "/admin-api/infra/file/static/snap_")
+
+	var fileCnt int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM infra_file WHERE url = ?`, snapResp.Data.ImageURL).Scan(&fileCnt))
+	require.Equal(t, 1, fileCnt)
+	entries, err := os.ReadDir(uploadDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	savedBytes, err := os.ReadFile(filepath.Join(uploadDir, entries[0].Name()))
+	require.NoError(t, err)
+	require.Equal(t, validJPEG, savedBytes)
 }

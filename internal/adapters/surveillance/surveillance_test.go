@@ -39,6 +39,31 @@ func TestRewriteMediaWSSURL(t *testing.T) {
 	require.Error(t, err)
 	_, err = RewriteMediaWSSURL(raw, "https://media.gzyaowei.cn")
 	require.Error(t, err)
+
+	// Accept /media/, /sms/, .m3u8, .flv
+	for _, p := range []string{
+		"ws://10.0.0.1:559/media/cam01?token=t1",
+		"wss://10.0.0.1:559/sms/cam02?token=t2",
+		"wss://10.0.0.1:559/live/cam03.m3u8?a=1",
+		"ws://10.0.0.1:559/live/cam04.flv?a=2",
+	} {
+		out, e := RewriteMediaWSSURL(p, "wss://media.gzyaowei.cn:8443")
+		require.NoError(t, e, p)
+		require.True(t, strings.HasPrefix(out, "wss://media.gzyaowei.cn:8443/"), out)
+	}
+
+	// Reject path traversal
+	_, err = RewriteMediaWSSURL("wss://10.0.0.1:559/openUrl/../secret", "wss://media.gzyaowei.cn")
+	require.Error(t, err)
+	_, err = RewriteMediaWSSURL("wss://10.0.0.1:559/openUrl/%2e%2e/secret", "wss://media.gzyaowei.cn")
+	require.Error(t, err)
+
+	// RewriteMediaStreamURL supports http/https HLS rewrite
+	hlsOut, err := RewriteMediaStreamURL("http://192.168.1.50:83/openUrl/hls123/index.m3u8?t=1", "https://media.gzyaowei.cn:8443", "hls")
+	require.NoError(t, err)
+	require.Equal(t, "https://media.gzyaowei.cn:8443/openUrl/hls123/index.m3u8?t=1", hlsOut)
+	_, err = RewriteMediaStreamURL("http://192.168.1.50:83/openUrl/hls123/index.m3u8", "wss://media.gzyaowei.cn:8443", "hls")
+	require.Error(t, err)
 }
 
 func TestVerifyEdgeWebhookSignature(t *testing.T) {
@@ -217,4 +242,139 @@ func TestMockAndMediaMTXProviders(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "webrtc", mtxStream.PlayerMode)
 	require.Equal(t, "https://webrtc.gzyaowei.cn/xinhe-cam-01/whep", mtxStream.URL)
+
+	// Verify MockAdapter.GetPlaybackStream populates UTC Z, RecordLocation=1, and 2 demo segments
+	b := time.Date(2026, 12, 18, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	e := b.Add(10 * time.Minute)
+	mockPB, err := mockP.GetPlaybackStream(context.Background(), "MOCK-XINHE-01", b, e, "")
+	require.NoError(t, err)
+	require.Equal(t, 1, mockPB.RecordLocation)
+	require.Equal(t, "2026-12-18 09:00:00", mockPB.BeginTime)
+	require.Equal(t, "2026-12-18 09:10:00", mockPB.EndTime)
+	require.Equal(t, "2026-12-18T01:00:00Z", mockPB.BeginUTC)
+	require.Equal(t, "2026-12-18T01:10:00Z", mockPB.EndUTC)
+	require.Len(t, mockPB.Segments, 2)
+}
+
+func TestISCAdapter_ProExtraConfigV2NVRPlaybackAndSnapshot(t *testing.T) {
+	const appKey = "29009988"
+	const appSecret = "isc-pro-secret-xyz"
+
+	var lastHost string
+	var lastPreviewReq map[string]any
+	var lastPlaybackReq map[string]any
+	var nvrOnlineBatches []int
+	validJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastHost = r.Host
+		if r.Method == http.MethodGet && r.URL.Path == "/pic/snap.jpg" {
+			w.Header().Set("Content-Type", "application/octet-stream") // test magic byte detection
+			_, _ = w.Write(validJPEG)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/pic/bad.jpg" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>not an image</html>"))
+			return
+		}
+
+		rawBody, _ := io.ReadAll(r.Body)
+		var reqBody map[string]any
+		_ = json.Unmarshal(rawBody, &reqBody)
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/artemis/api/resource/v1/regions":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":1,"list":[{"indexCode":"R_AT","name":"鳌头","parentIndexCode":"root","regionPath":"@root@R_AT@"}]}}`))
+		case "/artemis/api/resource/v2/camera/search":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":1,"list":[{"cameraIndexCode":"CAM-V2-01","cameraName":"通道1","cameraType":1,"channelNo":7,"encodeDevIndexCode":"NVR-AT-01","regionIndexCode":"R_AT","regionPathName":"总公司/鳌头/包装车间","capabilitySet":"video,ptz"}]}}`))
+		case "/artemis/api/resource/v1/encodeDevice/search":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":1,"list":[{"indexCode":"NVR-AT-01","name":"鳌头主NVR","devTypeCode":"iDS-8664NX","ip":"192.168.20.10","port":"8000","treatyType":"hiksdk_net","chanNum":64,"regionPathName":"总公司/鳌头"}]}}`))
+		case "/artemis/api/nms/v1/online/encode_device/get":
+			codes := reqBody["indexCodes"].([]any)
+			nvrOnlineBatches = append(nvrOnlineBatches, len(codes))
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"list":[{"indexCode":"NVR-AT-01","online":1}]}}`))
+		case "/artemis/api/video/v2/cameras/previewURLs":
+			lastPreviewReq = reqBody
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"url":"ws://10.1.1.5:559/sms/liveToken"}}`))
+		case "/artemis/api/video/v2/cameras/playbackURLs":
+			lastPlaybackReq = reqBody
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"url":"ws://10.1.1.5:559/openUrl/pbToken","list":[{"beginTime":"2026-12-18T10:00:00.000+08:00","endTime":"2026-12-18T10:05:00.000+08:00","size":"123456"},{"beginTime":"2026-12-18T10:05:00.000+08:00","endTime":"2026-12-18T10:10:00.000+08:00","size":654321}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Default protocol should be "ws" when publicWssUrl != "", "wss" when empty.
+	adapterNoPub, err := NewISCAdapter(srv.URL, "", appKey, appSecret, "ALL", "")
+	require.NoError(t, err)
+	require.Equal(t, "wss", adapterNoPub.defaultProtocol)
+
+	extra := `{"insecureSkipVerify":false,"hostHeader":"isc.internal.yaowei","lanWssUrl":"ws://192.168.10.250:559"}`
+	adapter, err := NewISCAdapter(srv.URL, "wss://media.gzyaowei.cn:8443", appKey, appSecret, "ALL", extra)
+	require.NoError(t, err)
+	require.Equal(t, "ws", adapter.defaultProtocol)
+	require.Equal(t, "streamform=ps", adapter.streamExpand)
+	require.Equal(t, 1, adapter.defaultRecordLocation)
+
+	ctx := context.Background()
+	cams, err := adapter.SyncCameras(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "isc.internal.yaowei", lastHost)
+	require.Len(t, cams, 1)
+	require.Equal(t, "NVR-AT-01", cams[0].NVRCode)
+	require.Equal(t, "AOTOU", cams[0].FactoryCode)
+	require.Equal(t, 7, cams[0].ChannelNo)
+
+	nvrs, err := adapter.SyncEncodeDevices(ctx)
+	require.NoError(t, err)
+	require.Len(t, nvrs, 1)
+	require.Equal(t, "NVR-AT-01", nvrs[0].NVRCode)
+	require.Equal(t, "AOTOU", nvrs[0].FactoryCode)
+	require.Equal(t, 64, nvrs[0].ChannelCapacity)
+
+	nvrStatus, err := adapter.GetEncodeDeviceOnlineStatus(ctx, []string{"NVR-AT-01"})
+	require.NoError(t, err)
+	require.Equal(t, []int{1}, nvrOnlineBatches)
+	require.Equal(t, 1, nvrStatus["NVR-AT-01"])
+
+	// Preview with routeMode=lan selects lanWssUrl and sends default ws + streamform=ps
+	prev, err := adapter.GetPreviewStreamWithOptions(ctx, "CAM-V2-01", domain.PreviewOptions{StreamType: 1, RouteMode: "lan"})
+	require.NoError(t, err)
+	require.Equal(t, "ws", lastPreviewReq["protocol"])
+	require.Equal(t, "streamform=ps", lastPreviewReq["expand"])
+	require.Equal(t, "lan", prev.RouteMode)
+	require.Equal(t, "ws://192.168.10.250:559/sms/liveToken", prev.URL)
+
+	// Playback defaults to recordLocation=1, sends lockType, parses segments & UTC Z
+	lockType := 1
+	begin := time.Date(2026, 12, 18, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	end := begin.Add(10 * time.Minute)
+	pb, err := adapter.GetPlaybackStreamWithOptions(ctx, "CAM-V2-01", begin, end, domain.PlaybackOptions{LockType: &lockType})
+	require.NoError(t, err)
+	require.Equal(t, float64(1), lastPlaybackReq["recordLocation"])
+	require.Equal(t, float64(1), lastPlaybackReq["lockType"])
+	require.Equal(t, "streamform=ps", lastPlaybackReq["expand"])
+	require.Equal(t, 1, pb.RecordLocation)
+	require.Equal(t, "public", pb.RouteMode)
+	require.Equal(t, "wss://media.gzyaowei.cn:8443/openUrl/pbToken", pb.URL)
+	require.Equal(t, "2026-12-18 10:00:00", pb.BeginTime)
+	require.Equal(t, "2026-12-18T02:00:00Z", pb.BeginUTC)
+	require.Equal(t, "2026-12-18T02:10:00Z", pb.EndUTC)
+	require.Len(t, pb.Segments, 2)
+	require.Equal(t, int64(123456), pb.Segments[0].Size)
+	require.Equal(t, int64(654321), pb.Segments[1].Size)
+	require.Equal(t, "2026-12-18T02:05:00Z", pb.Segments[0].EndUTC)
+
+	// Snapshot download retries against baseURL on unreachable private host
+	imgBytes, ct, err := adapter.DownloadSnapshotBytes(ctx, "http://127.0.0.1:1/pic/snap.jpg?sig=secret")
+	require.NoError(t, err)
+	require.Equal(t, "image/jpeg", ct)
+	require.Equal(t, validJPEG, imgBytes)
+
+	// Reject non-image payload
+	_, _, err = adapter.DownloadSnapshotBytes(ctx, srv.URL+"/pic/bad.jpg")
+	require.Error(t, err)
 }

@@ -12,7 +12,25 @@ import (
 	"time"
 )
 
-// RewriteMediaWSSURL validates a Hikvision iSC websocket media URL (ws/wss + /openUrl/ path)
+func isAllowedMediaPath(rawPath string) error {
+	if strings.Contains(rawPath, "..") {
+		return errors.New("media url path must not contain traversal sequence")
+	}
+	if unescaped, err := url.PathUnescape(rawPath); err == nil && strings.Contains(unescaped, "..") {
+		return errors.New("media url path must not contain traversal sequence")
+	}
+	lower := strings.ToLower(rawPath)
+	if strings.Contains(rawPath, "/openUrl/") ||
+		strings.Contains(rawPath, "/media/") ||
+		strings.Contains(rawPath, "/sms/") ||
+		strings.HasSuffix(lower, ".m3u8") ||
+		strings.HasSuffix(lower, ".flv") {
+		return nil
+	}
+	return errors.New("media url path must contain /openUrl/, /media/, /sms/ or end with .m3u8/.flv")
+}
+
+// RewriteMediaWSSURL validates a Hikvision iSC websocket media URL (ws/wss + allowed media path)
 // and optionally rewrites only its Scheme and Host to publicWSS while preserving Path and RawQuery.
 func RewriteMediaWSSURL(rawURL, publicWSS string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
@@ -30,8 +48,8 @@ func RewriteMediaWSSURL(rawURL, publicWSS string) (string, error) {
 	if strings.TrimSpace(u.Host) == "" {
 		return "", errors.New("media url missing host")
 	}
-	if !strings.Contains(u.Path, "/openUrl/") {
-		return "", errors.New("media url path must contain /openUrl/")
+	if err := isAllowedMediaPath(u.Path); err != nil {
+		return "", err
 	}
 
 	u.Scheme = scheme
@@ -47,6 +65,53 @@ func RewriteMediaWSSURL(rawURL, publicWSS string) (string, error) {
 		}
 		if strings.TrimSpace(pu.Host) == "" {
 			return "", errors.New("publicWssUrl missing host")
+		}
+		u.Scheme = pubScheme
+		u.Host = pu.Host
+	}
+	return u.String(), nil
+}
+
+// RewriteMediaStreamURL validates a media stream URL (ws/wss or http/https HLS/FLV)
+// and optionally rewrites only its Scheme and Host to publicBase while preserving Path and RawQuery.
+func RewriteMediaStreamURL(rawURL, publicBase, protocol string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("media url is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid media url: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+
+	if proto == "ws" || proto == "wss" || (proto == "" && (scheme == "ws" || scheme == "wss")) {
+		return RewriteMediaWSSURL(rawURL, publicBase)
+	}
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("media url scheme %q must be http or https", u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return "", errors.New("media url missing host")
+	}
+	if err := isAllowedMediaPath(u.Path); err != nil {
+		return "", err
+	}
+
+	u.Scheme = scheme
+	pub := strings.TrimSpace(publicBase)
+	if pub != "" {
+		pu, err := url.Parse(pub)
+		if err != nil {
+			return "", fmt.Errorf("invalid publicBase: %w", err)
+		}
+		pubScheme := strings.ToLower(strings.TrimSpace(pu.Scheme))
+		if pubScheme != "http" && pubScheme != "https" {
+			return "", fmt.Errorf("publicBase scheme %q must be http or https", pu.Scheme)
+		}
+		if strings.TrimSpace(pu.Host) == "" {
+			return "", errors.New("publicBase missing host")
 		}
 		u.Scheme = pubScheme
 		u.Host = pu.Host

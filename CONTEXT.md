@@ -1,6 +1,6 @@
 # 耀威智能制造（自动考勤与业务协同系统） - 项目上下文基线 (Context Baseline)
 
-> 最后更新基线：`2026-12-17`（品牌名称 `sys.brand.name`：`耀威智能制造`；后端主线 `d8ce0fa`，前端主线 `91b2b68`）
+> 最后更新基线：`2026-12-19`（品牌名称 `sys.brand.name`：`耀威智能制造`；P0 iSC Pro + H5Player v2.3.0 监控升级已本地验证）
 
 ## 1. 项目概述
 - **项目目标**：构建零外部中间件、极低内存占用的多厂区自动考勤、智能监控与业务协同后端引擎（支持海康互联第一阶段深度整合：统一网关 / `User-Access-Token` / 组织部门映射 / 员工全生命周期下发销权与反向比对补齐、云端兜底补拉、部门岗位标准化与花名册批量组织调整、双班倒跨天状态机核算、双 Sheet 企业级 Excel 导出（支持月度矩阵全天 `假` / 时段 `假XH` / 缺勤 `旷` 标识）、飞书定时推送/排行榜/销售日报/车间代请假全链路双向联动与撤回重算、通用模块化飞书审批流配置中心、完整 BPM 流程视图与 HRM 员工同步；新增「管理监控终端 + AI 安全告警闭环」无 GPU 阶段 MVP：统一 `SurveillanceProvider` 适配海康 iSC / MediaMTX / Mock 源、双厂 6 台超脑 NVR 台账与边缘 GPU 节点 Webhook 接入；配套四大轻量基础设施模块：**系统运行状态**、**文件与图纸库**、**系统参数配置**、**异常回调日志**及全链路鉴权/扫描降噪/字典缓存加固）。
@@ -8,7 +8,7 @@
   - **语言与运行时**：Go `1.26.0`（`CGO_ENABLED=0` 静态编译，`GOMEMLIMIT=20MiB`、`GOGC=50`）
   - **Web 与路由框架**：`github.com/gin-gonic/gin v1.12.0` + `golang.org/x/crypto/acme/autocert`（原生 HTTPS/ACME 证书自动托管）+ `gorilla/websocket`（`WebSocketHandler.Broadcast` 线程安全实时推送）
   - **嵌入式数据库**：`modernc.org/sqlite v1.64.0`（Pure-Go SQLite WAL 双连接池：`ReadDB` 4~6 只读连接 + `WriteDB` 单写连接 `_txlock=immediate` + Go `sync.Mutex` 写锁；`PRAGMA wal_autocheckpoint = 0`）
-  - **进程内热缓存（零 Redis）**：`HotCache`（并发安全内存 TTL 映射 + `sys_kv_cache` L2 持久化兜底，另提供纯内存无盘写 `SetMemory`/`GetMemory`/`SetNXMemory`，支撑登录态、防重放、海康 Token、系统参数与字典 `simple-list` 缓存、监控 384 路在线态/边缘节点心跳/AI 告警冷却及定时任务防重锁）
+  - **进程内热缓存（零 Redis）**：`HotCache`（并发安全内存 TTL 映射 + `sys_kv_cache` L2 持久化兜底，另提供纯内存无盘写 `SetMemory`/`GetMemory`/`SetNXMemory`，支撑登录态、防重放、海康 Token、系统参数与字典 `simple-list` 缓存、监控 384 路通道与 NVR 在线态/边缘节点心跳/AI 告警冷却及定时任务防重锁）
   - **异步削峰队列**：考勤专用 `8192` 容量 `queueCh`（双 Worker 消费 + 优雅停机 Drain）；AI 安全告警专用 `256` 容量 `aiAlertCh`（彻底隔离考勤主链路）
   - **灾备同步**：Litestream v0.5.20 每 10 秒增量同步 WAL 至 Cloudflare R2，提供一键 `restore.sh`
   - **报表导出**：`github.com/xuri/excelize/v2 v2.11.1`
@@ -28,7 +28,7 @@
    - 监听 `:80`（ACME HTTP-01 验证 + 301 跳转 HTTPS）、`:443`（TLS >= 1.2 自动续期证书，服务域名 `crm.gzyaowei.cn`、`api.uykb.eu.org`）及 `:48080`（本机内网 HTTP）。
    - 直接托管 `/m/*` 移动端 301 重定向，经过全局中间件链：`Recovery` → `LoggerMiddleware` → `ErrorLogMiddleware(store)` → `CORSMiddleware` → `TenantMiddleware`（强制/默认租户 `tenant_id = 1`）→ `AuthMiddleware(hotCache, sysRepo)`（统一 Bearer Token 鉴权与白名单放行）。
 2. **嵌入式 SQLite 双连接池（`internal/adapters/db/sqlite.go` + `migrations/*.sql`）**：
-   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **39 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）、员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）、4 项生产菜单名称简化（`012_simplify_menu_names.sql`）及销售部周/月汇报汇总任务迁移（`013_sales_report_weekly_monthly_jobs.sql`）。
+   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **40 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表 + `014_surveillance_isc_pro.sql` 1 张 `surveillance_region` 多级区域表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`、`014`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）、员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）、4 项生产菜单名称简化（`012_simplify_menu_names.sql`）及销售部周/月汇报汇总任务迁移（`013_sales_report_weekly_monthly_jobs.sql`）。
    - 幂等初始化默认白/夜班规则、8 条核心定时任务、双厂 6 台海康 `iDS-8664NX-i9/X` NVR 占位及待上线 `xinhe-gpu-01` 节点，并挂载动态菜单（`审批与协同` 下 `飞书审批流(13050)`；`运维与平台` `parent_id = 2` 下 `系统运行状态(13060)`、`视频监控墙(13070)`、`AI告警配置(13071)`）。
    - **ReadDB** (`mode=ro&_query_only=on`, `MaxOpenConns=4..6`) 服务高频并发查询。
    - **WriteDB** (`_txlock=immediate`, `MaxOpenConns=1`, `writeMu sync.Mutex`, `wal_autocheckpoint=0`) 串行化写入，杜绝 `SQLITE_BUSY`，并将 WAL Checkpoint 控制权完全交由 Litestream。
@@ -43,7 +43,7 @@
      - 完成第一阶段深度整合：统一网关封装（`App-Access-Token` + 基于 `code2Token` `authCode` 换取的 `User-Access-Token`）、鳌头厂区启用 `querySecret` RSA 加解密与 `person/page` `departNo` 对齐、厂区根部门自动发现与本地班组/部门映射表（`attendance_hik_dept_mapping`，屏蔽海康占位默认部门）、员工入离职生命周期同步 / 凭证注销（`revoke-hikvision`）与云端人员反向拉取比对补齐（`pull-persons`）。
      - 接收海康互联 Webhook 实时推送（`/hik-push`），经 256 KB 限流、Token 校验、事件时间戳窗与 `HotCache.SetNXMemory` 防重放后入队 `8192` 容量 channel 异步削峰，由双 Worker 消费并结合 3 秒防抖合并重算；优雅停机时自动排空队列 (`Shutdown`)；内置单设备自适应时钟偏差校准（保留 `raw_punch_time`）与后台云端补拉调度器（每 15 分钟自动拉取最近 1 天；启动后 5 秒补拉最近 3 天）。
    - **Surveillance Domain & Adapters (`domain/surveillance/` + `adapters/surveillance/` + `surveillance_handler.go`)**：
-     - 统一 `SurveillanceProvider` 接口，实现 `ISecureCenterAdapter`（海康 iSC Artemis HMAC-SHA256 签名、`RewriteMediaWSSURL` 内网 `ws://` 安全改写为 `wss://media.gzyaowei.cn:8443/openUrl/...`、200 路分批在线巡检、分页同步、预览/回放/PTZ/抓拍）、`EdgeMediaMTXAdapter`（预留 License 溢出零授权扩容）与 `MockAdapter`（无 GPU/无现场网络离线联调）。
+     - 统一 `SurveillanceProvider` 接口，实现 `ISecureCenterAdapter`（海康 iSC Pro Artemis HMAC-SHA256 签名；经内网 `192.168.8.111` Caddy 反代：`isc.gzyaowei.cn:18443` 媒体流 / `:18444` 仅 AWS 可达的 Artemis 控制面；默认 `protocol=ws`、`expand=streamform=ps`、`recordLocation=1` NVR 本地录像存储，回放返回 `segments[]` 及 UTC `Z` 时间对；支持 `v2/camera/search` 降级 `v1/cameras`、`encodeDevice/search` NVR 同步及 `nms/v1/online/{encode_device,camera}/get` 200 路分批巡检；手动抓拍代理下载 ≤5 MiB 至本地上传目录并写 `infra_file` 元数据，零 SQLite BLOB）、`EdgeMediaMTXAdapter`（预留 License 溢出零授权扩容）与 `MockAdapter`（无 GPU/无现场网络离线联调）。
      - 内置独立 256 容量 `aiAlertCh` 异步消费者、AI 安全规则与误报标注样本导出、无 GPU 模拟告警接口，以及支持 HMAC-SHA256 + 300s Nonce 防重放 + `HotCache` 冷却 + `is_backfill` 静默补传的 `/webhook/surveillance/*` 边缘接入点。
    - **Attendance Domain**：纯内存确定性状态机（`Calculator`）按员工 + 日期计算班次、迟到/早退分钟、半小时向上取整扣减、就餐时间重叠扣除及最终工时，并结合已批准请假记录（`attendance_leave_record`）自动标记 `StatusLeave (7)` 消除误判旷工；`employee_no.go` 与 `attendance_employee_hrm_handler.go` 协同统一部门/岗位标准化校验。
    - **基础设施与原生定时任务调度器（`InfraHandler`：`infra_handler.go` + `infra_job_handler.go` + `infra_modules_handler.go`）**：
@@ -61,9 +61,10 @@
    - 「耀威智能制造」品牌化登录页与工作台首页，完整保留 **Apple Liquid Glass 液态玻璃 + Dinggao 弹簧物理动效设计系统**（`src/styles/liquid-glass.scss` + `src/styles/var.css` + `src/styles/theme.scss`）；登录页移除左栏长句副标；首页工作台采用紧凑中性色玻璃页头 + 单行 5 项核心指标条（移除蓝色渐变背景、欢迎标语、厂区绿点及重复 KPI 卡片）。
    - 侧边栏流体布局动画与导航体系：实现 `--sidebar-transition`（`280ms` 临界阻尼曲线）侧栏/顶栏/主内容区同帧同步过渡、`32px` 图标零偏移中轴对齐、文字透明度+位移渐入（禁用 `ElMenu` 默认 `collapseTransition` 并锁定子菜单展开箭头防重叠）；扁平 2 级 **4 大业务域**菜单体系（`考勤与人事` / `审批与协同` / `运维与平台` / `组织与权限`），全量统一 `ep:*` 线性图标，标签栏图标与文字垂直水平居中对齐。
    - 全站 UI 细节与层级统一：完成考勤/人事、监控/运维、审批/权限页面去容器嵌套（移除多处内层 `el-card` 与冗余 `<el-alert>`）、BPM 列表筛选栏改用弹性流式布局修复窄屏重叠、统一检索（`primary`）与工具栏/危险操作按钮权重、监控规则/告警本地化中文枚举并精简 Mock HUD 噪点；移动端（`<768px` / `<640px`）通过 `.v-content-wrap:has(.yw-mobile-card)` 去除双重卡片边框阴影。
-   - 业务与监控功能：字典 `simple-list` 请求去重、异常回调日志批量操作、员工花名册部门树筛选/岗位展示与单/批量组织编辑、「`班次与设备`」接入海康第一阶段深度配置与映射、双入口请假「撤回」交互、`视频监控墙 (13070)`（`src/views/surveillance/wall/index.vue` + 多协议播放器 `VideoPlayerTile.vue`，支持 1/4/9/16 宫格、轮巡、PTZ 停转保护、回放/抓拍及 `/infra/ws?token=${getAccessToken()}` 实时联动）与 `AI告警配置 (13071)`（`src/views/surveillance/center/index.vue`，含模拟告警、误报标注、样本导出、AI 规则、NVR 台账与 `.env` 部署配置生成）。
-5. **systemd + Litestream + systemd-journald**：
+   - 业务与监控功能：字典 `simple-list` 请求去重、异常回调日志批量操作、员工花名册部门树筛选/岗位展示与单/批量组织编辑、「`班次与设备`」接入海康第一阶段深度配置与映射、双入口请假「撤回」交互、`视频监控墙 (13070)`（`src/views/surveillance/wall/index.vue` + `public/h5player/` H5Player v2.3.0 单实例画布 `H5PlayerWallCanvas.vue` + 多协议 `VideoPlayerTile.vue`，支持真实 WebRTC WHEP、多级区域树、流异常自动重试、单格最大化/还原、1/4/9/16 宫格、轮巡、PTZ 停转保护、回放/抓拍及 `/infra/ws?token=${getAccessToken()}` 实时联动；`vercel.json` 已为 WASM/JS 配置 `Content-Type` 与缓存头）与 `AI告警配置 (13071)`（`src/views/surveillance/center/index.vue`，`AlertLedgerTab.vue` 支持 `clipUrl` MP4 短视频直放与切换 iSC NVR 回放，`PlatformDeviceTab.vue` 支持结构化 `extraConfigJson` 表单，并含模拟告警、误报标注、样本导出、AI 规则、NVR 台账与 `.env` 部署配置生成）。
+5. **systemd + Litestream + systemd-journald + 厂区 iSC 反代（Caddy）**：
    - `yw-attendance.service` 守护单二进制运行，`litestream.service` 每 10 秒向 Cloudflare R2 同步增量 WAL，日志统一由 `journald` 采集检索。
+   - 厂区 `192.168.8.111` Caddy 独立承担海康 iSC Pro 反向代理（`isc.gzyaowei.cn:18443` 媒体流 / `:18444` 仅 AWS 源站可达的 Artemis 控制面）；AWS 主机侧仍保持零 Caddy / 零外部数据库 / 零 Redis。
 
 **核心数据流向**：
 `海康设备实时推送（限流/防重放 → 8192 内存 channel 队列削峰 → 双 Worker） / 定时云端拉取` → `单设备自适应时钟校准（保留 raw_punch_time）` → `工号按厂区加 a/x 前缀标准化` → `±50s 双时间窗去重` → `WriteDB 串行写入 attendance_raw_record` → `3s 防抖合并触发 Calculator 状态机（含前日夜班上下文 + 请假消旷工）` → `BatchSaveSummaries (ON CONFLICT DO UPDATE 且保护 is_manual_modified = 1)` → `写入 attendance_daily_summary` → `次月月结封档锁账并清理上月原始流水 / ReadDB 并发查询展示 / Excel 双 Sheet 导出 / 飞书群机器人与审批中心双向联动及撤回重算`
@@ -94,7 +95,8 @@ yw-attendance-engine/
 │   ├── 010_normalize_employee_dept_and_post.sql    # 员工部门、班组与岗位名称历史数据标准化
 │   ├── 011_surveillance_mvp.sql                    # 第 34~39 张表 (surveillance_* 6张表)、6台 NVR/GPU 节点占位、菜单 13070/13071 与刷新任务
 │   ├── 012_simplify_menu_names.sql                 # 简化 4 项生产菜单名称（飞书审批流/班次与设备/AI告警配置/异常回调日志）
-│   └── 013_sales_report_weekly_monthly_jobs.sql    # 幂等初始化销售部工作日报周报/月报汇总定时任务（status=2）
+│   ├── 013_sales_report_weekly_monthly_jobs.sql    # 幂等初始化销售部工作日报周报/月报汇总定时任务（status=2）
+│   └── 014_surveillance_isc_pro.sql                # 第 40 张表 surveillance_region（iSC Pro 多级区域树与唯一/父级索引）
 ├── deploy/
 │   ├── litestream/
 │   │   ├── litestream.yml                          # 每 10s 增量同步至 Cloudflare R2 配置
@@ -170,9 +172,9 @@ yw-attendance-engine/
 - **核心 PRAGMA 基线**：
   - `WriteDB`: `journal_mode=WAL`、`synchronous=NORMAL`、`mmap_size=33554432` (32MiB)、`cache_size=-8000` (8MiB)、`wal_autocheckpoint=0`、`busy_timeout=10000`、`_txlock=immediate`、`SetMaxOpenConns(1)`
   - `ReadDB`: `mode=ro&_query_only=on`、`query_only(ON)`、`SetMaxOpenConns(4..6)`
-- **核心业务表（共 39 张：`001` 28 张 + `002_feishu_approval_center` 1 张 + `005_infra_modules` 3 张 + `008_hikvision` 1 张 + `011_surveillance_mvp` 6 张；另含 `003`/`008`/`011` 热查询与幂等索引）**：
+- **核心业务表（共 40 张：`001` 28 张 + `002_feishu_approval_center` 1 张 + `005_infra_modules` 3 张 + `008_hikvision` 1 张 + `011_surveillance_mvp` 6 张 + `014_surveillance_isc_pro` 1 张；另含 `003`/`008`/`011`/`014` 热查询与幂等索引）**：
   - **考勤与 HRM**：`attendance_employee`、`attendance_raw_record`、`attendance_daily_summary`、`attendance_shift_rule`、`attendance_hikvision_config`、`attendance_hik_dept_mapping`、`attendance_device`、`attendance_month_close`、`attendance_feishu_config`、`attendance_proxy_application`、`attendance_weekly_rank_config`、`attendance_leave_record`、`hrm_employee`、`hrm_attendance_leave`
-  - **监控与 AI 安全**：`surveillance_provider_config`、`surveillance_nvr`、`surveillance_camera`（无 `online_status` 盘字段）、`surveillance_ai_rule`、`surveillance_ai_alert`（纯元数据与 R2/MinIO URL，零 BLOB）、`surveillance_edge_node`
+  - **监控与 AI 安全**：`surveillance_provider_config`、`surveillance_region`、`surveillance_nvr`、`surveillance_camera`（无 `online_status` 盘字段）、`surveillance_ai_rule`、`surveillance_ai_alert`（纯元数据与 R2/MinIO URL，零 BLOB）、`surveillance_edge_node`
   - **系统 RBAC 与缓存**：`system_users`、`system_role`、`system_user_role`、`system_menu`、`system_role_menu`、`system_dept`、`system_post`、`system_dict_type`、`system_dict_data`、`system_feishu_app_config`、`sys_kv_cache`
   - **审批与调度**：`bpm_process_instance`、`bpm_task`、`feishu_approval_definition`、`infra_job`、`infra_job_log`
   - **基础设施与运维**：`infra_file`、`infra_config`、`infra_api_error_log`
@@ -193,6 +195,7 @@ yw-attendance-engine/
 | `infra:job:run:<jobID>:<YYYYMMDDHHMM>` | 内存 + `sys_kv_cache` (`SetNX`) | 90 秒 | 原生定时任务分钟级防重触发锁 |
 | `infra:cfg:<configKey>` | 内存 | 5 分钟 | 系统参数配置（`infra_config`）按 Key 读取热缓存 |
 | `surv:cam_online:<cameraIndexCode>` | 纯内存 (`SetMemory`) | 10 分钟 | 监控通道实时在线状态与最近巡检时间（零写盘） |
+| `surv:nvr_online:<nvrCode>` | 纯内存 (`SetMemory`) | 10 分钟 | NVR（编码设备）实时在线状态与最近巡检时间（零写盘） |
 | `surv:edge_hb:<nodeID>` | 纯内存 (`SetMemory`) | 120 秒 | 边缘 GPU 推理节点在线态与显存/FPS/队列遥测 |
 | `surv:cooldown:<tenantID>:<camCode>:<rule>` | 纯内存 (`SetNXMemory`) | `cooldown_seconds` | AI 安全告警通道+规则防刷屏冷却锁（补传跳过） |
 | `surv:wh_nonce:<tenantID>:<nodeID>:<nonce>` | 纯内存 (`SetNXMemory`) | 300 秒 | 边缘 Webhook `X-YW-Nonce` 防重放锁定 |
@@ -275,4 +278,4 @@ yw-attendance-engine/
    - **金蝶 WebAPI 审核约束**：调用金蝶审核接口必须强制传递 `"IsVerifyProcInst": "false"`（配置中心 `kingdee_erp` 模块已由服务端强制锁定）。
    - **密钥安全**：严禁在源码、日志或数据库中硬编码、明文打印或明文保存飞书 `app_secret`、海康 `app_secret`/`auth_password`、iSC/Edge `webhook_secret`、Webhook URL、金蝶密钥及 Cloudflare R2 凭证（DB 必须经 AES 加解密，R2 凭证仅存于权限 `600` 的 `.env`）。
    - **全链路请求头与工号/WS 规范**：所有非白名单内部 API 均需携带 `tenant-id: 1` 请求头；海康等外部实体工号入库/查询务必经过 `FormatFactoryEmployeeNo` 处理；前端连接 `/infra/ws` 必须传递 `getAccessToken()`（严禁误传 `getRefreshToken()`）。
-   - **WAL Checkpoint 与零 BLOB / 零高频写盘隔离**：`WriteDB` 必须保持 `PRAGMA wal_autocheckpoint = 0`，严禁在应用代码中手动执行 `PRAGMA wal_checkpoint`；监控 384 路在线状态与边缘 GPU 心跳**仅允许驻留纯内存 `HotCache.SetMemory`**，证据图/视频仅存 URL 严禁写入 SQLite BLOB 亦严禁经过 `GOMEMLIMIT=20MiB` Go 进程中转字节流。
+   - **WAL Checkpoint 与零 BLOB / 零高频写盘隔离**：`WriteDB` 必须保持 `PRAGMA wal_autocheckpoint = 0`，严禁在应用代码中手动执行 `PRAGMA wal_checkpoint`；监控 384 路通道与 NVR 在线状态及边缘 GPU 心跳**仅允许驻留纯内存 `HotCache.SetMemory`**；证据图/视频严禁写入 SQLite BLOB，手动抓拍仅经 ≤5 MiB 限流代理落盘至本地上传目录并记录 `infra_file` 元数据。

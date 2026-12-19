@@ -38,8 +38,24 @@ type NVRDevice struct {
 	ActiveChannels  int    `json:"activeChannels"`
 	Status          int    `json:"status"`
 	Remark          string `json:"remark"`
+	OnlineStatus    int    `json:"onlineStatus"` // 1=online, 0=offline, -1=unknown (memory-only)
+	OnlineCheckedAt string `json:"onlineCheckedAt"`
 	CreateTime      string `json:"createTime"`
 	UpdateTime      string `json:"updateTime"`
+}
+
+// EncodeDeviceInfo represents a physical encoding device (NVR/DVR) synced from a video platform.
+type EncodeDeviceInfo struct {
+	NVRCode         string `json:"nvrCode"`
+	NVRName         string `json:"nvrName"`
+	FactoryCode     string `json:"factoryCode"`
+	DeviceModel     string `json:"deviceModel"`
+	IPAddress       string `json:"ipAddress"`
+	Port            int    `json:"port"`
+	AccessProtocol  string `json:"accessProtocol"`
+	ChannelCapacity int    `json:"channelCapacity"`
+	ActiveChannels  int    `json:"activeChannels"`
+	RegionCode      string `json:"regionCode"`
 }
 
 // RegionInfo represents a logical area/workshop group from a video platform.
@@ -47,6 +63,7 @@ type RegionInfo struct {
 	RegionCode  string `json:"regionCode"`
 	RegionName  string `json:"regionName"`
 	ParentCode  string `json:"parentCode"`
+	RegionPath  string `json:"regionPath,omitempty"`
 	FactoryCode string `json:"factoryCode"`
 }
 
@@ -89,17 +106,48 @@ type CameraTreeNode struct {
 	Children    []*CameraTreeNode `json:"children,omitempty"`
 }
 
+// PlaybackSegment represents a single recording fragment returned by a video platform.
+type PlaybackSegment struct {
+	BeginTime string `json:"beginTime"`
+	EndTime   string `json:"endTime"`
+	BeginUTC  string `json:"beginUtc"`
+	EndUTC    string `json:"endUtc"`
+	Size      int64  `json:"size"`
+}
+
+// PreviewOptions carries optional parameters for live preview stream requests.
+type PreviewOptions struct {
+	StreamType int    `json:"streamType"`
+	Protocol   string `json:"protocol"`
+	RouteMode  string `json:"routeMode"`
+}
+
+// PlaybackOptions carries optional parameters for historical playback stream requests.
+type PlaybackOptions struct {
+	Protocol       string `json:"protocol"`
+	RecordLocation *int   `json:"recordLocation"`
+	LockType       *int   `json:"lockType"`
+	RouteMode      string `json:"routeMode"`
+}
+
 // StreamURLResult describes a preview or playback stream descriptor consumed by VideoPlayerTile.
 type StreamURLResult struct {
-	CameraIndexCode string `json:"cameraIndexCode"`
-	CameraName      string `json:"cameraName"`
-	ProviderCode    string `json:"providerCode"`
-	PlayerMode      string `json:"playerMode"` // h5player | webrtc | hls | mock
-	Protocol        string `json:"protocol"`   // wss | webrtc | hls | mock
-	URL             string `json:"url"`
-	StreamType      int    `json:"streamType"` // 0=main, 1=sub
-	ExpiresAt       string `json:"expiresAt"`
-	RenewAfterSec   int    `json:"renewAfterSec"`
+	CameraIndexCode string            `json:"cameraIndexCode"`
+	CameraName      string            `json:"cameraName"`
+	ProviderCode    string            `json:"providerCode"`
+	PlayerMode      string            `json:"playerMode"` // h5player | webrtc | hls | mock
+	Protocol        string            `json:"protocol"`   // ws | wss | webrtc | hls | mock
+	URL             string            `json:"url"`
+	StreamType      int               `json:"streamType"` // 0=main, 1=sub
+	ExpiresAt       string            `json:"expiresAt"`
+	RenewAfterSec   int               `json:"renewAfterSec"`
+	BeginTime       string            `json:"beginTime,omitempty"`
+	EndTime         string            `json:"endTime,omitempty"`
+	BeginUTC        string            `json:"beginUtc,omitempty"`
+	EndUTC          string            `json:"endUtc,omitempty"`
+	RecordLocation  int               `json:"recordLocation"`
+	RouteMode       string            `json:"routeMode,omitempty"`
+	Segments        []PlaybackSegment `json:"segments,omitempty"`
 }
 
 // PTZCommand describes a pan-tilt-zoom control directive.

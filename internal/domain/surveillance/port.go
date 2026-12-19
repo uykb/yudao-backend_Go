@@ -17,3 +17,12 @@ type SurveillanceProvider interface {
 	PTZControl(ctx context.Context, cmd PTZCommand) error
 	CaptureSnapshot(ctx context.Context, cameraIndexCode string) (*SnapshotResult, error)
 }
+
+// SurveillanceExtendedProvider exposes optional platform capabilities (iSC Pro options, NVR sync, snapshot proxy).
+type SurveillanceExtendedProvider interface {
+	GetPreviewStreamWithOptions(ctx context.Context, cameraIndexCode string, opts PreviewOptions) (*StreamURLResult, error)
+	GetPlaybackStreamWithOptions(ctx context.Context, cameraIndexCode string, beginTime, endTime time.Time, opts PlaybackOptions) (*StreamURLResult, error)
+	SyncEncodeDevices(ctx context.Context) ([]EncodeDeviceInfo, error)
+	GetEncodeDeviceOnlineStatus(ctx context.Context, deviceIndexCodes []string) (map[string]int, error)
+	DownloadSnapshotBytes(ctx context.Context, rawPicURL string) ([]byte, string, error)
+}
