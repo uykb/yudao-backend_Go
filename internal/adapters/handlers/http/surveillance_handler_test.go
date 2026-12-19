@@ -597,3 +597,52 @@ func TestSurveillanceISCProSyncTreeNVRAndSnapshotProxy(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, validJPEG, savedBytes)
 }
+
+func TestSurveillanceCleanupMockMigrationConditional(t *testing.T) {
+	env := setupSurveillanceTestEnv(t)
+
+	// Fresh DB has no non-mock provider -> mock seed data remains active.
+	var mockProviders, mockCams, mockNVRs int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_provider_config WHERE provider_code = 'mock' AND deleted = 0`).Scan(&mockProviders))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_camera WHERE camera_index_code LIKE 'MOCK-%' AND deleted = 0`).Scan(&mockCams))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_nvr WHERE deleted = 0`).Scan(&mockNVRs))
+	require.Equal(t, 1, mockProviders)
+	require.Equal(t, 4, mockCams)
+	require.Equal(t, 6, mockNVRs)
+
+	// Seed a mock region and mock AI alert to verify all mock tables are cleaned.
+	_, err := env.store.ExecWrite(context.Background(), `
+		INSERT INTO surveillance_region (provider_id, region_code, region_name, parent_code, factory_code, tenant_id, deleted)
+		VALUES ((SELECT id FROM surveillance_provider_config WHERE provider_code = 'mock' LIMIT 1), 'MOCK_REG_1', '演示区域', '', 'XINHE', 1, 0)`)
+	require.NoError(t, err)
+	_, err = env.store.ExecWrite(context.Background(), `
+		INSERT INTO surveillance_ai_alert (tenant_id, source_type, camera_index_code, camera_name, rule_type, alert_level, alert_time, deleted)
+		VALUES (1, 'mock', 'MOCK-XINHE-01', '演示点位', 'NO_HELMET', 'HIGH', '2026-12-19 10:00:00', 0)`)
+	require.NoError(t, err)
+
+	// Add an enabled real iSC provider.
+	_, err = env.store.ExecWrite(context.Background(), `
+		INSERT INTO surveillance_provider_config (tenant_id, provider_code, provider_name, factory_code, api_base_url, public_wss_url, app_key, app_secret_enc, is_default, status, deleted)
+		VALUES (1, 'isc', '新和海康isc', 'ALL', 'https://isc.gzyaowei.cn:18444', 'wss://isc.gzyaowei.cn:18443', 'ak', 'enc', 1, 0, 0)`)
+	require.NoError(t, err)
+
+	// Execute migration 015 SQL.
+	migBytes, err := os.ReadFile("../../../../migrations/015_cleanup_surveillance_mock.sql")
+	require.NoError(t, err)
+	_, err = env.store.ExecWrite(context.Background(), string(migBytes))
+	require.NoError(t, err)
+
+	var activeMockProv, activeMockCam, activeMockReg, activeMockNVR, activeMockAlert, activeISC int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_provider_config WHERE provider_code = 'mock' AND deleted = 0`).Scan(&activeMockProv))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_camera WHERE camera_index_code LIKE 'MOCK-%' AND deleted = 0`).Scan(&activeMockCam))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_region WHERE deleted = 0`).Scan(&activeMockReg))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_nvr WHERE deleted = 0`).Scan(&activeMockNVR))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_ai_alert WHERE deleted = 0`).Scan(&activeMockAlert))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_provider_config WHERE provider_code = 'isc' AND deleted = 0 AND is_default = 1`).Scan(&activeISC))
+	require.Equal(t, 0, activeMockProv)
+	require.Equal(t, 0, activeMockCam)
+	require.Equal(t, 0, activeMockReg)
+	require.Equal(t, 0, activeMockNVR)
+	require.Equal(t, 0, activeMockAlert)
+	require.Equal(t, 1, activeISC)
+}

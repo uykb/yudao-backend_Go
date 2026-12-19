@@ -291,7 +291,7 @@ func (a *ISCAdapter) ListRegions(ctx context.Context) ([]domain.RegionInfo, erro
 				FactoryCode: a.inferFactoryCode(r.RegionPathName + " " + r.Name),
 			})
 		}
-		if len(data.List) < pageSize || len(out) >= data.Total {
+		if len(data.List) == 0 || (data.Total > 0 && len(out) >= data.Total) || (data.Total == 0 && len(data.List) < pageSize) {
 			break
 		}
 		pageNo++
@@ -301,19 +301,58 @@ func (a *ISCAdapter) ListRegions(ctx context.Context) ([]domain.RegionInfo, erro
 
 type iscCameraRaw struct {
 	CameraIndexCode    string          `json:"cameraIndexCode"`
+	IndexCode          string          `json:"indexCode"`
 	CameraName         string          `json:"cameraName"`
+	Name               string          `json:"name"`
 	CameraType         int             `json:"cameraType"`
 	ChannelNo          json.RawMessage `json:"channelNo"`
+	ChanNum            json.RawMessage `json:"chanNum"`
 	EncodeDevIndexCode string          `json:"encodeDevIndexCode"`
+	ParentIndexCode    string          `json:"parentIndexCode"`
 	RegionIndexCode    string          `json:"regionIndexCode"`
 	RegionName         string          `json:"regionName"`
 	RegionPathName     string          `json:"regionPathName"`
 	CapabilitySet      string          `json:"capabilitySet"`
+	Capability         string          `json:"capability"`
+	Status             json.RawMessage `json:"status"`
 	InstallLocation    string          `json:"installLocation"`
+}
+
+func isISCNMSUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "0x0240103a") ||
+		strings.Contains(lower, "no available service") ||
+		strings.Contains(lower, "component maybe not installed")
+}
+
+func parseOptionalOnlineStatus(raw json.RawMessage) (int, bool) {
+	trimmed := strings.Trim(strings.TrimSpace(string(raw)), "\"")
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+		return 0, false
+	}
+	switch trimmed {
+	case "1", "true":
+		return 1, true
+	case "0", "false":
+		return 0, true
+	default:
+		if n, err := strconv.Atoi(trimmed); err == nil {
+			if n == 1 {
+				return 1, true
+			}
+			return 0, true
+		}
+		return 0, false
+	}
 }
 
 func (a *ISCAdapter) fetchCamerasFromPath(ctx context.Context, apiPath string, regionNames map[string]string) ([]domain.Camera, error) {
 	var out []domain.Camera
+	seenTotal := 0
 	pageNo := 1
 	const pageSize = 500
 	for pageNo <= 200 {
@@ -328,33 +367,50 @@ func (a *ISCAdapter) fetchCamerasFromPath(ctx context.Context, apiPath string, r
 			return nil, err
 		}
 		for idx, c := range data.List {
+			camCode := firstNonEmpty(c.CameraIndexCode, c.IndexCode)
+			if camCode == "" {
+				continue
+			}
+			camName := firstNonEmpty(c.CameraName, c.Name, camCode)
 			regCode := strings.TrimSpace(c.RegionIndexCode)
 			regName := strings.TrimSpace(c.RegionName)
 			if regName == "" {
 				regName = regionNames[regCode]
 			}
-			capLower := strings.ToLower(strings.TrimSpace(c.CapabilitySet))
+			nvrCode := strings.TrimSpace(c.EncodeDevIndexCode)
+			if nvrCode == "" {
+				pCode := strings.TrimSpace(c.ParentIndexCode)
+				if pCode != "" && pCode != regCode {
+					nvrCode = pCode
+				}
+			}
+			capStr := firstNonEmpty(c.CapabilitySet, c.Capability)
+			capLower := strings.ToLower(capStr)
 			ptz := strings.Contains(capLower, "ptz") || c.CameraType == 1 || c.CameraType == 2
 			chNo := parseFlexInt(c.ChannelNo)
+			if chNo <= 0 {
+				chNo = parseFlexInt(c.ChanNum)
+			}
 			if chNo <= 0 {
 				chNo = idx + 1
 			}
 			out = append(out, domain.Camera{
-				FactoryCode:     a.inferFactoryCode(c.RegionPathName + " " + regName + " " + c.CameraName),
-				NVRCode:         strings.TrimSpace(c.EncodeDevIndexCode),
+				FactoryCode:     a.inferFactoryCode(c.RegionPathName + " " + regName + " " + camName),
+				NVRCode:         nvrCode,
 				RegionCode:      regCode,
 				RegionName:      regName,
-				CameraIndexCode: strings.TrimSpace(c.CameraIndexCode),
-				CameraName:      strings.TrimSpace(c.CameraName),
+				CameraIndexCode: camCode,
+				CameraName:      camName,
 				ChannelNo:       chNo,
-				Capability:      strings.TrimSpace(c.CapabilitySet),
+				Capability:      capStr,
 				PTZSupported:    ptz,
 				InstallLocation: strings.TrimSpace(c.InstallLocation),
 				Enabled:         true,
 				Sort:            len(out) + 1,
 			})
 		}
-		if len(data.List) < pageSize || len(out) >= data.Total {
+		seenTotal += len(data.List)
+		if len(data.List) == 0 || (data.Total > 0 && seenTotal >= data.Total) || (data.Total == 0 && len(data.List) < pageSize) {
 			break
 		}
 		pageNo++
@@ -371,7 +427,7 @@ func (a *ISCAdapter) SyncCameras(ctx context.Context) ([]domain.Camera, error) {
 	}
 
 	// Prefer v2 camera search (carries encodeDevIndexCode & regionPathName), fallback to v1 cameras.
-	if cams, err := a.fetchCamerasFromPath(ctx, "/artemis/api/resource/v2/camera/search", regionNames); err == nil {
+	if cams, err := a.fetchCamerasFromPath(ctx, "/artemis/api/resource/v2/camera/search", regionNames); err == nil && len(cams) > 0 {
 		return cams, nil
 	}
 	return a.fetchCamerasFromPath(ctx, "/artemis/api/resource/v1/cameras", regionNames)
@@ -434,12 +490,55 @@ func (a *ISCAdapter) SyncEncodeDevices(ctx context.Context) ([]domain.EncodeDevi
 				RegionCode:      strings.TrimSpace(d.RegionIndexCode),
 			})
 		}
-		if len(data.List) < pageSize || len(out) >= data.Total {
+		if len(data.List) == 0 || (data.Total > 0 && len(out) >= data.Total) || (data.Total == 0 && len(data.List) < pageSize) {
 			break
 		}
 		pageNo++
 	}
 	return out, nil
+}
+
+func (a *ISCAdapter) fallbackEncodeDeviceOnlineFromIRDS(ctx context.Context, requested []string) (map[string]int, error) {
+	statusMap := make(map[string]int)
+	seenTotal := 0
+	pageNo := 1
+	const pageSize = 500
+	for pageNo <= 100 {
+		var data struct {
+			Total int `json:"total"`
+			List  []struct {
+				IndexCode string          `json:"indexCode"`
+				Status    json.RawMessage `json:"status"`
+			} `json:"list"`
+		}
+		if err := a.doArtemisPOST(ctx, "/artemis/api/resource/v1/encodeDevice/search", map[string]any{
+			"pageNo":   pageNo,
+			"pageSize": pageSize,
+		}, &data); err != nil {
+			return nil, err
+		}
+		for _, d := range data.List {
+			code := strings.TrimSpace(d.IndexCode)
+			if code == "" {
+				continue
+			}
+			st, ok := parseOptionalOnlineStatus(d.Status)
+			if !ok {
+				st = 1
+			}
+			statusMap[code] = st
+		}
+		seenTotal += len(data.List)
+		if len(data.List) == 0 || (data.Total > 0 && seenTotal >= data.Total) || (data.Total == 0 && len(data.List) < pageSize) {
+			break
+		}
+		pageNo++
+	}
+	result := make(map[string]int, len(requested))
+	for _, code := range requested {
+		result[code] = statusMap[code]
+	}
+	return result, nil
 }
 
 func (a *ISCAdapter) GetEncodeDeviceOnlineStatus(ctx context.Context, deviceIndexCodes []string) (map[string]int, error) {
@@ -468,6 +567,9 @@ func (a *ISCAdapter) GetEncodeDeviceOnlineStatus(ctx context.Context, deviceInde
 			"pageNo":     1,
 			"pageSize":   len(batch),
 		}, &data); err != nil {
+			if isISCNMSUnavailable(err) {
+				return a.fallbackEncodeDeviceOnlineFromIRDS(ctx, cleaned)
+			}
 			return nil, err
 		}
 		for _, item := range data.List {
@@ -477,6 +579,46 @@ func (a *ISCAdapter) GetEncodeDeviceOnlineStatus(ctx context.Context, deviceInde
 			}
 			result[strings.TrimSpace(item.IndexCode)] = status
 		}
+	}
+	return result, nil
+}
+
+func (a *ISCAdapter) fallbackCameraOnlineFromIRDS(ctx context.Context, requested []string) (map[string]int, error) {
+	statusMap := make(map[string]int)
+	seenTotal := 0
+	pageNo := 1
+	const pageSize = 500
+	for pageNo <= 200 {
+		var data struct {
+			Total int            `json:"total"`
+			List  []iscCameraRaw `json:"list"`
+		}
+		if err := a.doArtemisPOST(ctx, "/artemis/api/resource/v2/camera/search", map[string]any{
+			"pageNo":   pageNo,
+			"pageSize": pageSize,
+		}, &data); err != nil {
+			return nil, err
+		}
+		for _, c := range data.List {
+			code := firstNonEmpty(c.CameraIndexCode, c.IndexCode)
+			if code == "" {
+				continue
+			}
+			st, ok := parseOptionalOnlineStatus(c.Status)
+			if !ok {
+				st = 1
+			}
+			statusMap[code] = st
+		}
+		seenTotal += len(data.List)
+		if len(data.List) == 0 || (data.Total > 0 && seenTotal >= data.Total) || (data.Total == 0 && len(data.List) < pageSize) {
+			break
+		}
+		pageNo++
+	}
+	result := make(map[string]int, len(requested))
+	for _, code := range requested {
+		result[code] = statusMap[code]
 	}
 	return result, nil
 }
@@ -507,6 +649,9 @@ func (a *ISCAdapter) GetOnlineStatus(ctx context.Context, cameraIndexCodes []str
 			"pageNo":     1,
 			"pageSize":   len(batch),
 		}, &data); err != nil {
+			if isISCNMSUnavailable(err) {
+				return a.fallbackCameraOnlineFromIRDS(ctx, cleaned)
+			}
 			return nil, err
 		}
 		for _, item := range data.List {

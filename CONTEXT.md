@@ -28,7 +28,7 @@
    - 监听 `:80`（ACME HTTP-01 验证 + 301 跳转 HTTPS）、`:443`（TLS >= 1.2 自动续期证书，服务域名 `crm.gzyaowei.cn`、`api.uykb.eu.org`）及 `:48080`（本机内网 HTTP）。
    - 直接托管 `/m/*` 移动端 301 重定向，经过全局中间件链：`Recovery` → `LoggerMiddleware` → `ErrorLogMiddleware(store)` → `CORSMiddleware` → `TenantMiddleware`（强制/默认租户 `tenant_id = 1`）→ `AuthMiddleware(hotCache, sysRepo)`（统一 Bearer Token 鉴权与白名单放行）。
 2. **嵌入式 SQLite 双连接池（`internal/adapters/db/sqlite.go` + `migrations/*.sql`）**：
-   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **40 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表 + `014_surveillance_isc_pro.sql` 1 张 `surveillance_region` 多级区域表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`、`014`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）、员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）、4 项生产菜单名称简化（`012_simplify_menu_names.sql`）及销售部周/月汇报汇总任务迁移（`013_sales_report_weekly_monthly_jobs.sql`）。
+   - 启动时执行 `embed.FS` 内嵌 SQL 迁移，初始化 **40 张核心表**（`001_init.sql` 28 张 + `002_feishu_approval_center.sql` 1 张 `feishu_approval_definition` + `005_infra_modules.sql` 3 张 `infra_file`/`infra_config`/`infra_api_error_log` + `008_hikvision_deep_integration.sql` 1 张 `attendance_hik_dept_mapping` + `011_surveillance_mvp.sql` 6 张 `surveillance_*` 监控与 AI 安全表 + `014_surveillance_isc_pro.sql` 1 张 `surveillance_region` 多级区域表）、热查询复合索引与幂等唯一索引（`003`、`008`、`011`、`014`），并完成冗余菜单清理（`004`）、扁平 2 级 4 大业务域菜单重排（`006`）、历史 CRM 角色清理（`007`）、历史扫描误报清理（`009_ignore_historical_scanner_error_logs.sql`）、员工部门/岗位标准化迁移（`010_normalize_employee_dept_and_post.sql`）、4 项生产菜单名称简化（`012_simplify_menu_names.sql`）、销售部周/月汇报汇总任务迁移（`013_sales_report_weekly_monthly_jobs.sql`）及切换真实平台后的演示数据条件清理（`015_cleanup_surveillance_mock.sql`）。
    - 幂等初始化默认白/夜班规则、8 条核心定时任务、双厂 6 台海康 `iDS-8664NX-i9/X` NVR 占位及待上线 `xinhe-gpu-01` 节点，并挂载动态菜单（`审批与协同` 下 `飞书审批流(13050)`；`运维与平台` `parent_id = 2` 下 `系统运行状态(13060)`、`视频监控墙(13070)`、`AI告警配置(13071)`）。
    - **ReadDB** (`mode=ro&_query_only=on`, `MaxOpenConns=4..6`) 服务高频并发查询。
    - **WriteDB** (`_txlock=immediate`, `MaxOpenConns=1`, `writeMu sync.Mutex`, `wal_autocheckpoint=0`) 串行化写入，杜绝 `SQLITE_BUSY`，并将 WAL Checkpoint 控制权完全交由 Litestream。
@@ -96,7 +96,8 @@ yw-attendance-engine/
 │   ├── 011_surveillance_mvp.sql                    # 第 34~39 张表 (surveillance_* 6张表)、6台 NVR/GPU 节点占位、菜单 13070/13071 与刷新任务
 │   ├── 012_simplify_menu_names.sql                 # 简化 4 项生产菜单名称（飞书审批流/班次与设备/AI告警配置/异常回调日志）
 │   ├── 013_sales_report_weekly_monthly_jobs.sql    # 幂等初始化销售部工作日报周报/月报汇总定时任务（status=2）
-│   └── 014_surveillance_isc_pro.sql                # 第 40 张表 surveillance_region（iSC Pro 多级区域树与唯一/父级索引）
+│   ├── 014_surveillance_isc_pro.sql                # 第 40 张表 surveillance_region（iSC Pro 多级区域树与唯一/父级索引）
+│   └── 015_cleanup_surveillance_mock.sql           # 启用真实监控平台后幂等软删 Mock 演示平台/区域/NVR/点位/告警
 ├── deploy/
 │   ├── litestream/
 │   │   ├── litestream.yml                          # 每 10s 增量同步至 Cloudflare R2 配置

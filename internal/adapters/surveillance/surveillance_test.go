@@ -378,3 +378,68 @@ func TestISCAdapter_ProExtraConfigV2NVRPlaybackAndSnapshot(t *testing.T) {
 	_, _, err = adapter.DownloadSnapshotBytes(ctx, srv.URL+"/pic/bad.jpg")
 	require.Error(t, err)
 }
+
+func TestISCAdapter_V2CameraFieldsCappedPaginationAndNMSFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		pageNo := int(req["pageNo"].(float64))
+
+		switch r.URL.Path {
+		case "/artemis/api/resource/v1/regions":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":1,"list":[{"indexCode":"REG-1","name":"新和车间","parentIndexCode":"root000000"}]}}`))
+		case "/artemis/api/resource/v2/camera/search":
+			// Simulate server-side capped page size (total=3, page1 returns 2, page2 returns 1 even when pageSize=500 requested)
+			if pageNo == 1 {
+				_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":3,"list":[
+					{"indexCode":"CAM-V2-A","name":"一车间入口","chanNum":"1","parentIndexCode":"NVR-1","regionIndexCode":"REG-1","capability":"ptz,vss","status":1},
+					{"indexCode":"CAM-V2-B","name":"二车间出口","chanNum":2,"parentIndexCode":"NVR-1","regionIndexCode":"REG-1","capability":"vss","status":"0"}
+				]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":3,"list":[
+				{"indexCode":"CAM-V2-C","name":"仓库通道","chanNum":3,"parentIndexCode":"NVR-2","regionIndexCode":"REG-1","capability":"vss"}
+			]}}`))
+		case "/artemis/api/resource/v1/encodeDevice/search":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"total":2,"list":[
+				{"indexCode":"NVR-1","name":"新和NVR1","ip":"192.168.7.245","status":1},
+				{"indexCode":"NVR-2","name":"新和NVR2","ip":"192.168.7.246"}
+			]}}`))
+		case "/artemis/api/nms/v1/online/camera/get", "/artemis/api/nms/v1/online/encode_device/get":
+			_, _ = w.Write([]byte(`{"code":"0x0240103a","msg":"No available service.The component maybe not installed.","data":null}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	adapter, err := NewISCAdapter(srv.URL, "wss://isc.gzyaowei.cn:18443", "ak", "sk", "ALL", "")
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	cams, err := adapter.SyncCameras(ctx)
+	require.NoError(t, err)
+	require.Len(t, cams, 3)
+	require.Equal(t, "CAM-V2-A", cams[0].CameraIndexCode)
+	require.Equal(t, "一车间入口", cams[0].CameraName)
+	require.Equal(t, "NVR-1", cams[0].NVRCode)
+	require.True(t, cams[0].PTZSupported)
+	require.Equal(t, "CAM-V2-C", cams[2].CameraIndexCode)
+	require.Equal(t, "NVR-2", cams[2].NVRCode)
+	require.Equal(t, 3, cams[2].ChannelNo)
+
+	// NMS unavailable -> falls back cleanly to iRDS v2/camera/search & encodeDevice/search
+	camOnline, err := adapter.GetOnlineStatus(ctx, []string{"CAM-V2-A", "CAM-V2-B", "CAM-V2-C", "CAM-MISSING"})
+	require.NoError(t, err)
+	require.Equal(t, 1, camOnline["CAM-V2-A"])
+	require.Equal(t, 0, camOnline["CAM-V2-B"])
+	require.Equal(t, 1, camOnline["CAM-V2-C"])
+	require.Equal(t, 0, camOnline["CAM-MISSING"])
+
+	nvrOnline, err := adapter.GetEncodeDeviceOnlineStatus(ctx, []string{"NVR-1", "NVR-2", "NVR-MISSING"})
+	require.NoError(t, err)
+	require.Equal(t, 1, nvrOnline["NVR-1"])
+	require.Equal(t, 1, nvrOnline["NVR-2"])
+	require.Equal(t, 0, nvrOnline["NVR-MISSING"])
+}

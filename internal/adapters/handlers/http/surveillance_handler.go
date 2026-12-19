@@ -74,9 +74,11 @@ func NewSurveillanceHandler(store *db.Store, cache *db.HotCache, wsHandler *WebS
 	}
 }
 
-// Start runs the isolated async AI alert consumer (WS broadcast + Feishu red card).
+// Start runs the isolated async AI alert consumer (WS broadcast + Feishu red card)
+// and a one-shot startup auto-sync for enabled non-mock providers with zero cameras.
 func (h *SurveillanceHandler) Start(ctx context.Context) {
 	h.startOnce.Do(func() {
+		go h.bootstrapSyncEmptyRealProviders(ctx)
 		for {
 			select {
 			case <-ctx.Done():
@@ -86,6 +88,57 @@ func (h *SurveillanceHandler) Start(ctx context.Context) {
 			}
 		}
 	})
+}
+
+func (h *SurveillanceHandler) bootstrapSyncEmptyRealProviders(ctx context.Context) {
+	if h.store == nil || h.store.ReadDB == nil {
+		return
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+
+	rows, err := h.store.ReadDB.QueryContext(ctx, `
+		SELECT p.tenant_id, p.id, p.provider_code
+		FROM surveillance_provider_config p
+		WHERE p.deleted = 0 AND p.status = 0 AND LOWER(p.provider_code) != 'mock'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM surveillance_camera c
+		      WHERE c.tenant_id = p.tenant_id AND c.provider_id = p.id AND c.deleted = 0
+		  )`)
+	if err != nil {
+		log.Printf("[WARN] Surveillance startup auto-sync query failed: %v", err)
+		return
+	}
+	type target struct {
+		tenantID   int64
+		providerID int64
+		code       string
+	}
+	var targets []target
+	for rows.Next() {
+		var t target
+		if rows.Scan(&t.tenantID, &t.providerID, &t.code) == nil {
+			targets = append(targets, t)
+		}
+	}
+	_ = rows.Close()
+
+	for _, t := range targets {
+		syncCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		res, _, syncErr := h.syncProviderResources(syncCtx, t.tenantID, t.providerID, "system-bootstrap")
+		cancel()
+		if syncErr != nil {
+			log.Printf("[WARN] Surveillance startup auto-sync failed (tenant=%d providerId=%d code=%s): %v", t.tenantID, t.providerID, t.code, syncErr)
+			continue
+		}
+		log.Printf("[INFO] Surveillance startup auto-sync succeeded (tenant=%d providerId=%d code=%s): regions=%d nvrs=%d cameras=%d online=%d offline=%d",
+			t.tenantID, t.providerID, t.code, res.RegionsSynced, res.NVRsSynced, res.SyncedCount, res.OnlineCount, res.OfflineCount)
+	}
 }
 
 func (h *SurveillanceHandler) dispatchAIAlertTask(parentCtx context.Context, task aiAlertDispatchTask) {
@@ -1066,25 +1119,26 @@ func (h *SurveillanceHandler) DeleteCamera(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
-func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
-	tenantID := getTenantID(c)
-	var req struct {
-		ProviderID int64 `json:"providerId"`
-	}
-	_ = c.ShouldBindJSON(&req)
-	pid := req.ProviderID
-	if pid <= 0 {
-		pid = h.resolveDefaultProviderID(c.Request.Context(), tenantID)
-	}
-	cfg, provider, err := h.buildProviderByID(c.Request.Context(), tenantID, pid)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
-		return
-	}
+type syncProviderResult struct {
+	SyncedCount   int
+	RegionsSynced int
+	NVRsSynced    int
+	ProviderID    int64
+	ProviderCode  string
+	CheckedCount  int
+	OnlineCount   int
+	OfflineCount  int
+}
 
-	syncCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
-	defer cancel()
-	operator := getOperatorName(c)
+func (h *SurveillanceHandler) syncProviderResources(syncCtx context.Context, tenantID, providerID int64, operator string) (*syncProviderResult, int, error) {
+	pid := providerID
+	if pid <= 0 {
+		pid = h.resolveDefaultProviderID(syncCtx, tenantID)
+	}
+	cfg, provider, err := h.buildProviderByID(syncCtx, tenantID, pid)
+	if err != nil {
+		return nil, 400, err
+	}
 
 	// 1. Best-effort sync hierarchical regions into surveillance_region.
 	regionsSynced := 0
@@ -1191,10 +1245,10 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 
 	cams, err := provider.SyncCameras(syncCtx)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "同步摄像头失败: " + err.Error(), "data": nil})
-		return
+		return nil, 500, fmt.Errorf("同步摄像头失败: %w", err)
 	}
 
+	upsertedCount := 0
 	err = h.store.WithWriteTx(syncCtx, func(tx *sql.Tx) error {
 		for _, cam := range cams {
 			if strings.TrimSpace(cam.CameraIndexCode) == "" {
@@ -1232,27 +1286,53 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 			if txErr != nil {
 				return txErr
 			}
+			upsertedCount++
 		}
 		return nil
 	})
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
-		return
+		return nil, 500, err
 	}
 
 	checked, online, offline, _ := h.refreshCameraOnlineForTenant(syncCtx, tenantID, cfg.ID)
+	return &syncProviderResult{
+		SyncedCount:   upsertedCount,
+		RegionsSynced: regionsSynced,
+		NVRsSynced:    nvrsSynced,
+		ProviderID:    cfg.ID,
+		ProviderCode:  cfg.ProviderCode,
+		CheckedCount:  checked,
+		OnlineCount:   online,
+		OfflineCount:  offline,
+	}, 0, nil
+}
+
+func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		ProviderID int64 `json:"providerId"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	syncCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	res, errCode, err := h.syncProviderResources(syncCtx, tenantID, req.ProviderID, getOperatorName(c))
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": errCode, "msg": err.Error(), "data": nil})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"msg":  "success",
 		"data": gin.H{
-			"syncedCount":   len(cams),
-			"regionsSynced": regionsSynced,
-			"nvrsSynced":    nvrsSynced,
-			"providerId":    cfg.ID,
-			"providerCode":  cfg.ProviderCode,
-			"checkedCount":  checked,
-			"onlineCount":   online,
-			"offlineCount":  offline,
+			"syncedCount":   res.SyncedCount,
+			"regionsSynced": res.RegionsSynced,
+			"nvrsSynced":    res.NVRsSynced,
+			"providerId":    res.ProviderID,
+			"providerCode":  res.ProviderCode,
+			"checkedCount":  res.CheckedCount,
+			"onlineCount":   res.OnlineCount,
+			"offlineCount":  res.OfflineCount,
 		},
 	})
 }
