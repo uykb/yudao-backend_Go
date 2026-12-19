@@ -25,7 +25,17 @@ func TestRewriteMediaWSSURL(t *testing.T) {
 	raw := "wss://192.168.10.20:559/openUrl/abc123XYZ?beginTime=20261216T080000&endTime=20261216T080500"
 	got, err := RewriteMediaWSSURL(raw, "wss://media.gzyaowei.cn:8443")
 	require.NoError(t, err)
-	require.Equal(t, "wss://media.gzyaowei.cn:8443/openUrl/abc123XYZ?beginTime=20261216T080000&endTime=20261216T080500", got)
+	require.Equal(t, "wss://media.gzyaowei.cn:8443/proxy/192.168.10.20:559/openUrl/abc123XYZ?beginTime=20261216T080000&endTime=20261216T080500", got)
+
+	// Already proxied wss URL must not double-wrap /proxy/
+	gotNoDouble, err := RewriteMediaWSSURL("wss://192.168.7.250:6014/proxy/192.168.7.250:559/openUrl/abc", "wss://isc.gzyaowei.cn:18443")
+	require.NoError(t, err)
+	require.Equal(t, "wss://isc.gzyaowei.cn:18443/proxy/192.168.7.250:559/openUrl/abc", gotNoDouble)
+
+	// LAN direct ws:// URL must not wrap /proxy/
+	gotLAN, err := RewriteMediaWSSURL("ws://192.168.7.250:559/openUrl/abc", "ws://192.168.7.250:559")
+	require.NoError(t, err)
+	require.Equal(t, "ws://192.168.7.250:559/openUrl/abc", gotLAN)
 
 	// Without publicWSS keeps original scheme/host
 	gotSame, err := RewriteMediaWSSURL(raw, "")
@@ -49,7 +59,7 @@ func TestRewriteMediaWSSURL(t *testing.T) {
 	} {
 		out, e := RewriteMediaWSSURL(p, "wss://media.gzyaowei.cn:8443")
 		require.NoError(t, e, p)
-		require.True(t, strings.HasPrefix(out, "wss://media.gzyaowei.cn:8443/"), out)
+		require.True(t, strings.HasPrefix(out, "wss://media.gzyaowei.cn:8443/proxy/10.0.0.1:559/"), out)
 	}
 
 	// Reject path traversal
@@ -194,13 +204,13 @@ func TestISCAdapter_ArtemisSignaturePaginationBatchingAndStreams(t *testing.T) {
 	preview, err := adapter.GetPreviewStream(ctx, "CAM-01", 1, "wss")
 	require.NoError(t, err)
 	require.Equal(t, "h5player", preview.PlayerMode)
-	require.Equal(t, "wss://wss.gzyaowei.cn:8443/openUrl/previewToken123?stream=sub", preview.URL)
+	require.Equal(t, "wss://wss.gzyaowei.cn:8443/proxy/192.168.1.99:559/openUrl/previewToken123?stream=sub", preview.URL)
 
 	begin := time.Date(2026, 12, 16, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
 	end := begin.Add(15 * time.Second)
 	playback, err := adapter.GetPlaybackStream(ctx, "CAM-01", begin, end, "wss")
 	require.NoError(t, err)
-	require.Equal(t, "wss://wss.gzyaowei.cn:8443/openUrl/playbackToken456", playback.URL)
+	require.Equal(t, "wss://wss.gzyaowei.cn:8443/proxy/10.0.0.5:559/openUrl/playbackToken456", playback.URL)
 	require.Equal(t, "2026-12-16T10:00:00.000+08:00", lastPlaybackReq["beginTime"])
 	require.Equal(t, "2026-12-16T10:00:15.000+08:00", lastPlaybackReq["endTime"])
 
@@ -359,7 +369,7 @@ func TestISCAdapter_ProExtraConfigV2NVRPlaybackAndSnapshot(t *testing.T) {
 	require.Equal(t, "streamform=ps", lastPlaybackReq["expand"])
 	require.Equal(t, 1, pb.RecordLocation)
 	require.Equal(t, "public", pb.RouteMode)
-	require.Equal(t, "wss://media.gzyaowei.cn:8443/openUrl/pbToken", pb.URL)
+	require.Equal(t, "wss://media.gzyaowei.cn:8443/proxy/10.1.1.5:559/openUrl/pbToken", pb.URL)
 	require.Equal(t, "2026-12-18 10:00:00", pb.BeginTime)
 	require.Equal(t, "2026-12-18T02:00:00Z", pb.BeginUTC)
 	require.Equal(t, "2026-12-18T02:10:00Z", pb.EndUTC)

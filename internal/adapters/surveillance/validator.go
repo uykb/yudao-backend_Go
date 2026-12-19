@@ -53,6 +53,7 @@ func RewriteMediaWSSURL(rawURL, publicWSS string) (string, error) {
 	}
 
 	u.Scheme = scheme
+	origHost := u.Host
 	pub := strings.TrimSpace(publicWSS)
 	if pub != "" {
 		pu, err := url.Parse(pub)
@@ -65,6 +66,13 @@ func RewriteMediaWSSURL(rawURL, publicWSS string) (string, error) {
 		}
 		if strings.TrimSpace(pu.Host) == "" {
 			return "", errors.New("publicWssUrl missing host")
+		}
+		if pubScheme == "wss" && origHost != "" && !strings.HasPrefix(u.Path, "/proxy/") {
+			if strings.HasPrefix(u.Path, "/") {
+				u.Path = "/proxy/" + origHost + u.Path
+			} else {
+				u.Path = "/proxy/" + origHost + "/" + u.Path
+			}
 		}
 		u.Scheme = pubScheme
 		u.Host = pu.Host
