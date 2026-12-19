@@ -127,10 +127,13 @@ func (c *VLMClient) applyProviderThinkingFlags(payload map[string]any) {
 	switch c.providerCode {
 	case "gemini":
 		// OpenAI-compatible Gemini endpoint maps reasoning_effort to thinking_budget / thinking_level.
-		if strings.Contains(strings.ToLower(c.modelName), "2.5") {
+		m := strings.ToLower(c.modelName)
+		if strings.Contains(m, "2.5") {
 			payload["reasoning_effort"] = "none"
-		} else {
+		} else if strings.Contains(m, "flash-lite") || strings.Contains(m, "3-flash") || strings.Contains(m, "3.1-flash") {
 			payload["reasoning_effort"] = "minimal"
+		} else {
+			payload["reasoning_effort"] = "low"
 		}
 	case "doubao":
 		payload["thinking"] = map[string]any{"type": "disabled"}

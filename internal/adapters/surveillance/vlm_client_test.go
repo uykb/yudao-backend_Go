@@ -24,6 +24,7 @@ func TestVLMClient_ProviderThinkingFlagsAndStreamingInspect(t *testing.T) {
 	}{
 		{"gemini-2.5", "gemini", "gemini-2.5-flash-lite", "reasoning_effort", "none"},
 		{"gemini-3", "gemini", "gemini-3.5-flash-lite", "reasoning_effort", "minimal"},
+		{"gemini-flash-latest", "gemini", "gemini-flash-latest", "reasoning_effort", "low"},
 		{"doubao", "doubao", "doubao-seed-1-6-flash", "thinking", map[string]any{"type": "disabled"}},
 		{"qwen", "qwen", "qwen-vl-plus", "enable_thinking", false},
 	}
