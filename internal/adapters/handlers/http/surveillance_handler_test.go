@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,4 +646,153 @@ func TestSurveillanceCleanupMockMigrationConditional(t *testing.T) {
 	require.Equal(t, 0, activeMockNVR)
 	require.Equal(t, 0, activeMockAlert)
 	require.Equal(t, 1, activeISC)
+}
+
+func TestSurveillanceHybridAI_MigrationSeedVLMConfigWebhookPatrolAndPrune(t *testing.T) {
+	env := setupSurveillanceTestEnv(t)
+	ctx := context.Background()
+
+	// 1. Verify migration 016 seeded 2 disabled Gemini presets & 3 pilot rules.
+	var vlmCount, pilotCount int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_vlm_config WHERE provider_code = 'gemini' AND enabled = 0 AND deleted = 0`).Scan(&vlmCount))
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_ai_rule WHERE rule_code LIKE 'PILOT_%' AND deleted = 0`).Scan(&pilotCount))
+	require.Equal(t, 2, vlmCount)
+	require.Equal(t, 3, pilotCount)
+
+	// 2. Seed pilot cameras and a mock iSC + VLM server.
+	validJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+	var vlmCalls int32
+	var nextViolation atomic.Bool
+	nextViolation.Store(false)
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/pic") {
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(validJPEG)
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" {
+			atomic.AddInt32(&vlmCalls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			if nextViolation.Load() {
+				_, _ = w.Write([]byte(`{"model":"gemini-2.5-flash-lite","choices":[{"message":{"content":"{\"violation\":true,\"confidence\":0.92,\"reason\":\"卸货通道发现托盘占道\"}"}}],"usage":{"prompt_tokens":900,"completion_tokens":20}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"model":"gemini-2.5-flash-lite","choices":[{"message":{"content":"{\"violation\":false,\"confidence\":0.95,\"reason\":\"画面正常无异常\"}"}}],"usage":{"prompt_tokens":900,"completion_tokens":18}}`))
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/artemis/api/video/v1/manualCapture":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"picUrl":"/pic?=snap1"}}`))
+		case "/artemis/api/eventService/v1/eventSubscriptionByEventTypes":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":null}`))
+		case "/artemis/api/eventService/v1/eventSubscriptionView":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"detail":[]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	// Insert pilot iSC provider & dock camera.
+	skEnc, encErr := hikvision.EncryptSecretHex("sk")
+	require.NoError(t, encErr)
+	pid, err := env.store.WriteQueryRowInt64(ctx, `
+		INSERT INTO surveillance_provider_config (tenant_id, provider_code, provider_name, factory_code, api_base_url, public_wss_url, app_key, app_secret_enc, is_default, status, deleted)
+		VALUES (1, 'isc', 'Test iSC', 'ALL', ?, 'wss://isc.gzyaowei.cn:18443', 'ak', ?, 1, 0, 0) RETURNING id`, mockSrv.URL, skEnc)
+	require.NoError(t, err)
+	_, err = env.store.ExecWrite(ctx, `
+		INSERT INTO surveillance_camera (provider_id, factory_code, region_code, region_name, camera_index_code, camera_name, enabled, tenant_id, deleted)
+		VALUES (?, 'XINHE', 'R1', '12-1F(车间)', '11c6437069c842fe8ab6f3eba89fce5f', '12栋卸货平台', 1, 1, 0)`, pid)
+	require.NoError(t, err)
+
+	// 3. Configure & enable PRIMARY VLM config via API, verifying key is masked on read.
+	var primaryID int64
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT id FROM surveillance_vlm_config WHERE role = 'PRIMARY' LIMIT 1`).Scan(&primaryID))
+	saveBody := fmt.Sprintf(`{"id":%d,"providerCode":"gemini","providerName":"Gemini Test","role":"PRIMARY","apiBaseUrl":"%s/v1","modelName":"gemini-2.5-flash-lite","apiKey":"secret-gemini-key-xyz","mediaResolution":"medium","disableThinking":true,"timeoutSec":10,"maxConcurrency":2,"maxSnapshotKb":1536,"dailyCallLimit":100,"enabled":true}`, primaryID, mockSrv.URL)
+	reqSave := authReq(http.MethodPost, "/admin-api/surveillance/ai/vlm-config/save", bytes.NewBufferString(saveBody), env.token, "1")
+	reqSave.Header.Set("Content-Type", "application/json")
+	wSave := httptest.NewRecorder()
+	env.router.ServeHTTP(wSave, reqSave)
+	require.Equal(t, http.StatusOK, wSave.Code)
+	require.NotContains(t, wSave.Body.String(), "secret-gemini-key-xyz")
+	require.Contains(t, wSave.Body.String(), `"hasApiKey":true`)
+
+	// 4. Subscribe iSC events via API.
+	subBody := fmt.Sprintf(`{"providerId":%d,"eventDest":"http://192.168.8.111:18080/isc-event","subType":0,"eventTypes":[131585,131588,131591],"webhookToken":"isc-wh-token-999"}`, pid)
+	reqSub := authReq(http.MethodPost, "/admin-api/surveillance/isc/subscription/sync", bytes.NewBufferString(subBody), env.token, "1")
+	reqSub.Header.Set("Content-Type", "application/json")
+	wSub := httptest.NewRecorder()
+	env.router.ServeHTTP(wSub, reqSub)
+	require.Equal(t, http.StatusOK, wSub.Code)
+	require.Contains(t, wSub.Body.String(), `"code":0`)
+
+	// 5. Webhook rejects bad token with 401.
+	wBad := httptest.NewRecorder()
+	badReq, _ := http.NewRequest(http.MethodPost, "/webhook/surveillance/isc-event?token=wrong", bytes.NewBufferString(`{"params":{"events":[]}}`))
+	env.router.ServeHTTP(wBad, badReq)
+	require.Equal(t, http.StatusUnauthorized, wBad.Code)
+
+	// 6. Start workers briefly; test VLM-rejected event creates ZERO alert rows.
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	go env.handler.Start(workerCtx)
+	defer cancelWorkers()
+
+	evPayload := `{"method":"OnEventNotify","params":{"sendTime":"2026-12-19T13:45:00+08:00","events":[{"eventId":"ev-fp-1","srcIndex":"11c6437069c842fe8ab6f3eba89fce5f","srcName":"12栋卸货平台","eventType":131588,"data":{"picUri":"/pic?=fp1"}}]}}`
+	wOK := httptest.NewRecorder()
+	okReq, _ := http.NewRequest(http.MethodPost, "/webhook/surveillance/isc-event?token=isc-wh-token-999", bytes.NewBufferString(evPayload))
+	okReq.Header.Set("Content-Type", "application/json")
+	env.router.ServeHTTP(wOK, okReq)
+	require.Equal(t, http.StatusOK, wOK.Code)
+	require.Contains(t, wOK.Body.String(), `"enqueued":1`)
+
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt32(&vlmCalls) >= 1
+	}, 3*time.Second, 50*time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+
+	var alertCnt int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_ai_alert WHERE source_type = 'ISC_VLM_HYBRID' AND deleted = 0`).Scan(&alertCnt))
+	require.Equal(t, 0, alertCnt)
+
+	// 7. Flip VLM verdict to violation=true -> RunVLMPatrolJob writes CLOUD_VLM_PATROL alert.
+	nextViolation.Store(true)
+	msg, err := env.handler.RunVLMPatrolJob(WithInfraJobManualTrigger(ctx), 1, "{}")
+	require.NoError(t, err)
+	require.Contains(t, msg, "触发告警 1 条")
+
+	var patrolCnt int
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT COUNT(1) FROM surveillance_ai_alert WHERE source_type = 'CLOUD_VLM_PATROL' AND deleted = 0`).Scan(&patrolCnt))
+	require.Equal(t, 1, patrolCnt)
+
+	// 8. Overview exposes VLM + iSC subscription flags.
+	wOv := httptest.NewRecorder()
+	env.router.ServeHTTP(wOv, authReq(http.MethodGet, "/admin-api/surveillance/overview", nil, env.token, "1"))
+	require.Equal(t, http.StatusOK, wOv.Code)
+	require.Contains(t, wOv.Body.String(), `"vlmEnabled":true`)
+	require.Contains(t, wOv.Body.String(), `"iscSubActive":true`)
+
+	// 9. Prune job removes old unreviewed snap_* while keeping human-reviewed ones.
+	uploadDir := env.handler.uploadBaseDir()
+	require.NoError(t, os.MkdirAll(uploadDir, 0750))
+	oldTime := time.Now().AddDate(0, 0, -40)
+	unrevPath := filepath.Join(uploadDir, "snap_old_unrev.jpg")
+	revPath := filepath.Join(uploadDir, "snap_old_rev.jpg")
+	require.NoError(t, os.WriteFile(unrevPath, validJPEG, 0640))
+	require.NoError(t, os.WriteFile(revPath, validJPEG, 0640))
+	require.NoError(t, os.Chtimes(unrevPath, oldTime, oldTime))
+	require.NoError(t, os.Chtimes(revPath, oldTime, oldTime))
+	_, err = env.store.ExecWrite(ctx, `
+		INSERT INTO surveillance_ai_alert (tenant_id, source_type, camera_index_code, rule_type, alert_level, snapshot_url, review_status, deleted)
+		VALUES (1, 'CLOUD_VLM_PATROL', 'c1', 'VEHICLE_DOCK', 'HIGH', 'https://crm.gzyaowei.cn/admin-api/infra/file/static/snap_old_rev.jpg', 1, 0)`)
+	require.NoError(t, err)
+
+	pruneMsg, err := env.handler.RunSnapshotPruneJob(ctx, 1, `{"retainDays":30}`)
+	require.NoError(t, err)
+	require.Contains(t, pruneMsg, "1 张")
+	_, errUnrev := os.Stat(unrevPath)
+	require.True(t, os.IsNotExist(errUnrev))
+	_, errRev := os.Stat(revPath)
+	require.NoError(t, errRev)
 }

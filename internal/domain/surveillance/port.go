@@ -26,3 +26,10 @@ type SurveillanceExtendedProvider interface {
 	GetEncodeDeviceOnlineStatus(ctx context.Context, deviceIndexCodes []string) (map[string]int, error)
 	DownloadSnapshotBytes(ctx context.Context, rawPicURL string) ([]byte, string, error)
 }
+
+// SurveillanceEventProvider exposes optional event-subscription APIs (e.g., Hikvision iSC els/esc).
+type SurveillanceEventProvider interface {
+	SubscribeEvents(ctx context.Context, spec ISCEventSubscriptionSpec) error
+	GetEventSubscriptions(ctx context.Context) ([]ISCEventSubscriptionItem, error)
+	UnsubscribeEvents(ctx context.Context, eventTypes []int) error
+}

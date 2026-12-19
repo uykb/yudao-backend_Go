@@ -168,28 +168,34 @@ type SnapshotResult struct {
 	Message         string `json:"message"`
 }
 
-// AIRule represents an AI safety detection rule with encrypted Feishu webhook support.
+// AIRule represents an AI safety detection rule with hybrid iSC event + Cloud VLM + Feishu webhook support.
 type AIRule struct {
-	ID                  int64   `json:"id"`
-	RuleCode            string  `json:"ruleCode"`
-	RuleName            string  `json:"ruleName"`
-	RuleType            string  `json:"ruleType"`
-	AlertLevel          string  `json:"alertLevel"`
-	FactoryCode         string  `json:"factoryCode"`
-	CameraIndexCode     string  `json:"cameraIndexCode"`
-	ScheduleMode        string  `json:"scheduleMode"`
-	CooldownSeconds     int     `json:"cooldownSeconds"`
-	ConfidenceThreshold float64 `json:"confidenceThreshold"`
-	VLMVerifyEnabled    bool    `json:"vlmVerifyEnabled"`
-	VLMPrompt           string  `json:"vlmPrompt"`
-	ROIPolygonJSON      string  `json:"roiPolygonJson"`
-	FeishuWebhookEnc    string  `json:"-"`
-	FeishuWebhookMasked string  `json:"feishuWebhookMasked"`
-	HasFeishuWebhook    bool    `json:"hasFeishuWebhook"`
-	Enabled             bool    `json:"enabled"`
-	Remark              string  `json:"remark"`
-	CreateTime          string  `json:"createTime"`
-	UpdateTime          string  `json:"updateTime"`
+	ID                    int64   `json:"id"`
+	RuleCode              string  `json:"ruleCode"`
+	RuleName              string  `json:"ruleName"`
+	RuleType              string  `json:"ruleType"`
+	AlertLevel            string  `json:"alertLevel"`
+	FactoryCode           string  `json:"factoryCode"`
+	CameraIndexCode       string  `json:"cameraIndexCode"`
+	ScheduleMode          string  `json:"scheduleMode"`
+	CooldownSeconds       int     `json:"cooldownSeconds"`
+	ConfidenceThreshold   float64 `json:"confidenceThreshold"`
+	VLMVerifyEnabled      bool    `json:"vlmVerifyEnabled"`
+	VLMPrompt             string  `json:"vlmPrompt"`
+	ROIPolygonJSON        string  `json:"roiPolygonJson"`
+	FeishuWebhookEnc      string  `json:"-"`
+	FeishuWebhookMasked   string  `json:"feishuWebhookMasked"`
+	HasFeishuWebhook      bool    `json:"hasFeishuWebhook"`
+	TriggerMode           string  `json:"triggerMode"` // EDGE_GPU | ISC_EVENT | EVENT_VLM | PATROL_VLM | HYBRID
+	ISCEventTypesJSON     string  `json:"iscEventTypesJson"`
+	PatrolIntervalMin     int     `json:"patrolIntervalMin"`
+	TargetCameraCodesJSON string  `json:"targetCameraCodesJson"`
+	TargetRegionCodesJSON string  `json:"targetRegionCodesJson"`
+	CustomScheduleJSON    string  `json:"customScheduleJson"`
+	Enabled               bool    `json:"enabled"`
+	Remark                string  `json:"remark"`
+	CreateTime            string  `json:"createTime"`
+	UpdateTime            string  `json:"updateTime"`
 }
 
 // AIAlert represents a safety alert ledger record (metadata + R2/MinIO URLs only, zero BLOBs).
@@ -263,4 +269,109 @@ type OverviewStats struct {
 	GPUOnlineCount      int     `json:"gpuOnlineCount"`
 	GPUReady            bool    `json:"gpuReady"`
 	GPUModelHint        string  `json:"gpuModelHint"`
+	VLMEnabled          bool    `json:"vlmEnabled"`
+	VLMModel            string  `json:"vlmModel"`
+	VLMTodayCalls       int     `json:"vlmTodayCalls"`
+	VLMDailyLimit       int     `json:"vlmDailyLimit"`
+	ISCSubActive        bool    `json:"iscSubActive"`
+}
+
+// VLMConfig stores an OpenAI-compatible cloud multimodal VLM provider configuration.
+type VLMConfig struct {
+	ID              int64  `json:"id"`
+	ProviderCode    string `json:"providerCode"` // gemini | qwen | doubao | openai_compat
+	ProviderName    string `json:"providerName"`
+	Role            string `json:"role"` // PRIMARY | TIER2_VERIFIER
+	APIBaseURL      string `json:"apiBaseUrl"`
+	ModelName       string `json:"modelName"`
+	APIKeyEnc       string `json:"-"`
+	APIKeyMasked    string `json:"apiKeyMasked"`
+	HasAPIKey       bool   `json:"hasApiKey"`
+	MediaResolution string `json:"mediaResolution"` // low | medium | high
+	DisableThinking bool   `json:"disableThinking"`
+	TimeoutSec      int    `json:"timeoutSec"`
+	MaxConcurrency  int    `json:"maxConcurrency"`
+	MaxSnapshotKB   int    `json:"maxSnapshotKb"`
+	DailyCallLimit  int    `json:"dailyCallLimit"`
+	TodayCalls      int    `json:"todayCalls"` // hydrated strictly from HotCache memory
+	Enabled         bool   `json:"enabled"`
+	Remark          string `json:"remark"`
+	CreateTime      string `json:"createTime"`
+	UpdateTime      string `json:"updateTime"`
+}
+
+// VLMVerdict represents a structured visual inspection result from a Cloud VLM.
+type VLMVerdict struct {
+	Violation        bool    `json:"violation"`
+	Confidence       float64 `json:"confidence"`
+	Reason           string  `json:"reason"`
+	ModelName        string  `json:"modelName"`
+	LatencyMs        int64   `json:"latencyMs"`
+	PromptTokens     int     `json:"promptTokens"`
+	CompletionTokens int     `json:"completionTokens"`
+	RawText          string  `json:"rawText,omitempty"`
+}
+
+// ISCSubscription represents the persisted Hikvision iSC event subscription settings.
+type ISCSubscription struct {
+	ID                int64  `json:"id"`
+	ProviderID        int64  `json:"providerId"`
+	EventDest         string `json:"eventDest"`
+	SubType           int    `json:"subType"` // 0=raw, 1=linkage, 2=both
+	EventTypesJSON    string `json:"eventTypesJson"`
+	EventLvlJSON      string `json:"eventLvlJson"`
+	WebhookTokenEnc   string `json:"-"`
+	WebhookTokenMask  string `json:"webhookTokenMasked"`
+	HasWebhookToken   bool   `json:"hasWebhookToken"`
+	Status            int    `json:"status"` // 0=unsubscribed, 1=active, 2=error
+	LastSyncAt        string `json:"lastSyncAt"`
+	LastError         string `json:"lastError"`
+	ReceivedToday     int    `json:"receivedToday"`     // memory-only
+	VLMFilteredToday  int    `json:"vlmFilteredToday"`  // memory-only
+	ConfirmedToday    int    `json:"confirmedToday"`    // memory-only
+	LastEventAt       string `json:"lastEventAt"`       // memory-only
+	CreateTime        string `json:"createTime"`
+	UpdateTime        string `json:"updateTime"`
+}
+
+// ISCEventSubscriptionSpec describes parameters sent to iSC eventSubscriptionByEventTypes.
+type ISCEventSubscriptionSpec struct {
+	EventTypes []int  `json:"eventTypes"`
+	EventDest  string `json:"eventDest"`
+	SubType    int    `json:"subType"`
+	EventLvl   []int  `json:"eventLvl,omitempty"`
+}
+
+// ISCEventSubscriptionItem represents a live subscription entry returned by iSC eventSubscriptionView.
+type ISCEventSubscriptionItem struct {
+	EventTypes []int  `json:"eventTypes"`
+	EventDest  string `json:"eventDest"`
+}
+
+// RuleTestRunResult returns live capture + VLM verification telemetry without pushing alerts.
+type RuleTestRunResult struct {
+	RuleID          int64       `json:"ruleId"`
+	CameraIndexCode string      `json:"cameraIndexCode"`
+	CameraName      string      `json:"cameraName"`
+	SnapshotURL     string      `json:"snapshotUrl"`
+	SnapshotBytes   int         `json:"snapshotBytes"`
+	ContentType     string      `json:"contentType"`
+	CaptureMs       int64       `json:"captureMs"`
+	Verdict         *VLMVerdict `json:"verdict,omitempty"`
+	Tier2Verdict    *VLMVerdict `json:"tier2Verdict,omitempty"`
+	WouldTrigger    bool        `json:"wouldTrigger"`
+	Threshold       float64     `json:"threshold"`
+	Message         string      `json:"message"`
+}
+
+// SnapshotSelfTestResult verifies live manualCapture + proxy download from iSC.
+type SnapshotSelfTestResult struct {
+	ProviderID      int64  `json:"providerId"`
+	CameraIndexCode string `json:"cameraIndexCode"`
+	CameraName      string `json:"cameraName"`
+	RawPicURL       string `json:"rawPicUrl"`
+	ImageURL        string `json:"imageUrl"`
+	Bytes           int    `json:"bytes"`
+	ContentType     string `json:"contentType"`
+	ElapsedMs       int64  `json:"elapsedMs"`
 }

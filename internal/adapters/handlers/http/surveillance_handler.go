@@ -32,7 +32,9 @@ import (
 
 const (
 	survWebhookMaxBodyBytes = 64 << 10 // 64 KiB
+	survISCEventMaxBody     = 128 << 10
 	survAlertQueueCap       = 256
+	survISCEventQueueCap    = 64
 	survOnlineCacheTTL      = 10 * time.Minute
 	survEdgeHeartbeatTTL    = 120 * time.Second
 	survReplayNonceTTL      = 300 * time.Second
@@ -58,27 +60,33 @@ type cachedEdgeHeartbeat struct {
 // SurveillanceHandler manages video surveillance wall, provider/NVR/camera config,
 // AI safety rules & alert closed-loop, and edge GPU webhooks.
 type SurveillanceHandler struct {
-	store     *db.Store
-	cache     *db.HotCache
-	wsHandler *WebSocketHandler
-	aiAlertCh chan aiAlertDispatchTask
-	startOnce sync.Once
+	store      *db.Store
+	cache      *db.HotCache
+	wsHandler  *WebSocketHandler
+	aiAlertCh  chan aiAlertDispatchTask
+	iscEventCh chan iscEventTask
+	vlmMu      sync.Mutex
+	startOnce  sync.Once
 }
 
 func NewSurveillanceHandler(store *db.Store, cache *db.HotCache, wsHandler *WebSocketHandler) *SurveillanceHandler {
 	return &SurveillanceHandler{
-		store:     store,
-		cache:     cache,
-		wsHandler: wsHandler,
-		aiAlertCh: make(chan aiAlertDispatchTask, survAlertQueueCap),
+		store:      store,
+		cache:      cache,
+		wsHandler:  wsHandler,
+		aiAlertCh:  make(chan aiAlertDispatchTask, survAlertQueueCap),
+		iscEventCh: make(chan iscEventTask, survISCEventQueueCap),
 	}
 }
 
-// Start runs the isolated async AI alert consumer (WS broadcast + Feishu red card)
-// and a one-shot startup auto-sync for enabled non-mock providers with zero cameras.
+// Start runs the isolated async AI alert consumer (WS broadcast + Feishu red card),
+// the bounded iSC event verification workers (cap=2), and a one-shot startup auto-sync.
 func (h *SurveillanceHandler) Start(ctx context.Context) {
 	h.startOnce.Do(func() {
 		go h.bootstrapSyncEmptyRealProviders(ctx)
+		for i := 0; i < 2; i++ {
+			go h.runISCEventWorker(ctx)
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -217,6 +225,16 @@ func (h *SurveillanceHandler) RegisterRoutes(r *gin.Engine) {
 		surv.POST("/ai/rule/save", h.SaveAIRule)
 		surv.DELETE("/ai/rule/delete", h.DeleteAIRule)
 		surv.PUT("/ai/rule/toggle", h.ToggleAIRule)
+		surv.POST("/ai/rule/test-run", h.TestRunAIRule)
+
+		surv.GET("/ai/vlm-config/list", h.ListVLMConfigs)
+		surv.POST("/ai/vlm-config/save", h.SaveVLMConfig)
+		surv.POST("/ai/vlm-config/test", h.TestVLMConfig)
+
+		surv.GET("/isc/subscription/status", h.GetISCSubscriptionStatus)
+		surv.POST("/isc/subscription/sync", h.SyncISCSubscription)
+		surv.POST("/isc/subscription/unsubscribe", h.UnsubscribeISCEvents)
+		surv.POST("/provider/snapshot-self-test", h.SnapshotSelfTest)
 
 		surv.GET("/ai/alert/page", h.PageAIAlerts)
 		surv.GET("/ai/alert/stats", h.GetAIAlertStats)
@@ -235,6 +253,7 @@ func (h *SurveillanceHandler) RegisterRoutes(r *gin.Engine) {
 	{
 		wh.POST("/ai-alert", h.WebhookAIAlert)
 		wh.POST("/edge-heartbeat", h.WebhookEdgeHeartbeat)
+		wh.POST("/isc-event", h.WebhookISCEvent)
 	}
 }
 
@@ -332,6 +351,7 @@ func (h *SurveillanceHandler) GetOverview(c *gin.Context) {
 		_ = nodeRows.Close()
 	}
 	stats.GPUReady = stats.GPUOnlineCount > 0
+	h.hydrateHybridOverviewStats(ctx, tenantID, &stats)
 
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": stats})
 }
@@ -1663,43 +1683,15 @@ func snapshotExtFromContentType(contentType string) string {
 }
 
 func (h *SurveillanceHandler) saveSnapshotToInfraFile(c *gin.Context, cameraCode string, data []byte, contentType string) (string, error) {
-	ext := snapshotExtFromContentType(contentType)
-	if strings.TrimSpace(contentType) == "" {
-		contentType = "image/jpeg"
-	}
-	storedName := fmt.Sprintf("snap_%s_%s%s", time.Now().In(db.ShanghaiLoc()).Format("20060102150405"), randomShortHex(8), ext)
-	dir := h.uploadBaseDir()
-	if err := os.MkdirAll(dir, 0750); err != nil {
-		return "", err
-	}
-	dstPath := filepath.Join(dir, storedName)
-	if err := os.WriteFile(dstPath, data, 0640); err != nil {
-		return "", err
-	}
-
-	relPath := "/admin-api/infra/file/static/" + storedName
-	fileURL := relPath
-	if pub := strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"); pub != "" {
-		fileURL = pub + relPath
-	} else if c.Request.Host != "" {
+	fallbackHost := ""
+	if c != nil && c.Request != nil && c.Request.Host != "" {
 		scheme := "http"
 		if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
 			scheme = "https"
 		}
-		fileURL = scheme + "://" + c.Request.Host + relPath
+		fallbackHost = scheme + "://" + c.Request.Host
 	}
-
-	if h.store != nil {
-		origName := fmt.Sprintf("snapshot_%s%s", cameraCode, ext)
-		if _, err := h.store.ExecWrite(c.Request.Context(), `
-			INSERT INTO infra_file (config_id, name, path, url, type, size, creator, deleted)
-			VALUES (0, ?, ?, ?, ?, ?, ?, 0)`,
-			origName, storedName, fileURL, contentType, int64(len(data)), getOperatorName(c)); err != nil {
-			_ = os.Remove(dstPath)
-			return "", err
-		}
-	}
-	return fileURL, nil
+	return h.saveSnapshotBytes(c.Request.Context(), cameraCode, data, contentType, getOperatorName(c), fallbackHost)
 }
 
 // --- AI Rules ---
@@ -1720,7 +1712,9 @@ func (h *SurveillanceHandler) ListAIRules(c *gin.Context) {
 	rows, err := h.store.ReadDB.QueryContext(c.Request.Context(), fmt.Sprintf(`
 		SELECT id, rule_code, rule_name, rule_type, alert_level, factory_code, camera_index_code,
 			schedule_mode, cooldown_seconds, confidence_threshold, vlm_verify_enabled, vlm_prompt,
-			roi_polygon_json, feishu_webhook_enc, enabled, remark, create_time, update_time
+			roi_polygon_json, feishu_webhook_enc, trigger_mode, isc_event_types_json,
+			patrol_interval_min, target_camera_codes_json, target_region_codes_json, custom_schedule_json,
+			enabled, remark, create_time, update_time
 		FROM surveillance_ai_rule %s
 		ORDER BY id ASC`, where), args...)
 	if err != nil {
@@ -1754,10 +1748,16 @@ func (h *SurveillanceHandler) SaveAIRule(c *gin.Context) {
 		ConfidenceThreshold float64 `json:"confidenceThreshold"`
 		VLMVerifyEnabled    bool    `json:"vlmVerifyEnabled"`
 		VLMPrompt           string  `json:"vlmPrompt"`
-		ROIPolygonJSON      string  `json:"roiPolygonJson"`
-		FeishuWebhook       string  `json:"feishuWebhook"`
-		Enabled             bool    `json:"enabled"`
-		Remark              string  `json:"remark"`
+		ROIPolygonJSON        string  `json:"roiPolygonJson"`
+		FeishuWebhook         string  `json:"feishuWebhook"`
+		TriggerMode           string  `json:"triggerMode"`
+		ISCEventTypesJSON     string  `json:"iscEventTypesJson"`
+		PatrolIntervalMin     int     `json:"patrolIntervalMin"`
+		TargetCameraCodesJSON string  `json:"targetCameraCodesJson"`
+		TargetRegionCodesJSON string  `json:"targetRegionCodesJson"`
+		CustomScheduleJSON    string  `json:"customScheduleJson"`
+		Enabled               bool    `json:"enabled"`
+		Remark                string  `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
@@ -1781,6 +1781,52 @@ func (h *SurveillanceHandler) SaveAIRule(c *gin.Context) {
 	scheduleMode := strings.ToUpper(strings.TrimSpace(req.ScheduleMode))
 	if scheduleMode == "" {
 		scheduleMode = "ALL_DAY"
+	}
+	triggerMode := strings.ToUpper(strings.TrimSpace(req.TriggerMode))
+	switch triggerMode {
+	case "EDGE_GPU", "ISC_EVENT", "EVENT_VLM", "PATROL_VLM", "HYBRID":
+	default:
+		triggerMode = "EDGE_GPU"
+	}
+	iscEventsJSON := strings.TrimSpace(req.ISCEventTypesJSON)
+	if iscEventsJSON == "" {
+		iscEventsJSON = "[]"
+	} else if !json.Valid([]byte(iscEventsJSON)) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "iscEventTypesJson 必须是合法 JSON", "data": nil})
+		return
+	}
+	patrolInterval := req.PatrolIntervalMin
+	if patrolInterval <= 0 {
+		patrolInterval = 10
+	} else if patrolInterval > 1440 {
+		patrolInterval = 1440
+	}
+	targetCamsJSON := strings.TrimSpace(req.TargetCameraCodesJSON)
+	if targetCamsJSON == "" {
+		targetCamsJSON = "[]"
+	} else if !json.Valid([]byte(targetCamsJSON)) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "targetCameraCodesJson 必须是合法 JSON", "data": nil})
+		return
+	}
+	targetRegionsJSON := strings.TrimSpace(req.TargetRegionCodesJSON)
+	if targetRegionsJSON == "" {
+		targetRegionsJSON = "[]"
+	} else if !json.Valid([]byte(targetRegionsJSON)) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "targetRegionCodesJson 必须是合法 JSON", "data": nil})
+		return
+	}
+	customSchedJSON := strings.TrimSpace(req.CustomScheduleJSON)
+	if customSchedJSON != "" && !json.Valid([]byte(customSchedJSON)) {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "customScheduleJson 必须是合法 JSON", "data": nil})
+		return
+	}
+	camCodeTrim := strings.TrimSpace(req.CameraIndexCode)
+	if triggerMode == "PATROL_VLM" {
+		hasTargets := camCodeTrim != "" || len(parseStringArrayJSON(targetCamsJSON)) > 0 || len(parseStringArrayJSON(targetRegionsJSON)) > 0
+		if !hasTargets {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "云端定时巡检规则必须指定至少一个目标摄像头或区域（防误扫全厂）", "data": nil})
+			return
+		}
 	}
 	if req.CooldownSeconds <= 0 {
 		req.CooldownSeconds = 300
@@ -1823,11 +1869,15 @@ func (h *SurveillanceHandler) SaveAIRule(c *gin.Context) {
 			SET rule_code = ?, rule_name = ?, rule_type = ?, alert_level = ?, factory_code = ?,
 				camera_index_code = ?, schedule_mode = ?, cooldown_seconds = ?, confidence_threshold = ?,
 				vlm_verify_enabled = ?, vlm_prompt = ?, roi_polygon_json = ?, feishu_webhook_enc = ?,
+				trigger_mode = ?, isc_event_types_json = ?, patrol_interval_min = ?,
+				target_camera_codes_json = ?, target_region_codes_json = ?, custom_schedule_json = ?,
 				enabled = ?, remark = ?, updater = ?, update_time = datetime('now', '+8 hours')
 			WHERE id = ? AND tenant_id = ? AND deleted = 0`,
 			req.RuleCode, req.RuleName, req.RuleType, alertLevel, factoryCode,
-			strings.TrimSpace(req.CameraIndexCode), scheduleMode, req.CooldownSeconds, req.ConfidenceThreshold,
+			camCodeTrim, scheduleMode, req.CooldownSeconds, req.ConfidenceThreshold,
 			boolToInt(req.VLMVerifyEnabled), strings.TrimSpace(req.VLMPrompt), roiJSON, webhookEnc,
+			triggerMode, iscEventsJSON, patrolInterval,
+			targetCamsJSON, targetRegionsJSON, customSchedJSON,
 			boolToInt(req.Enabled), strings.TrimSpace(req.Remark), operator, req.ID, tenantID)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
@@ -1843,12 +1893,16 @@ func (h *SurveillanceHandler) SaveAIRule(c *gin.Context) {
 			INSERT INTO surveillance_ai_rule (
 				rule_code, rule_name, rule_type, alert_level, factory_code, camera_index_code,
 				schedule_mode, cooldown_seconds, confidence_threshold, vlm_verify_enabled, vlm_prompt,
-				roi_polygon_json, feishu_webhook_enc, enabled, remark, tenant_id, creator, updater, deleted
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-			req.RuleCode, req.RuleName, req.RuleType, alertLevel, factoryCode, strings.TrimSpace(req.CameraIndexCode),
+				roi_polygon_json, feishu_webhook_enc, trigger_mode, isc_event_types_json,
+				patrol_interval_min, target_camera_codes_json, target_region_codes_json, custom_schedule_json,
+				enabled, remark, tenant_id, creator, updater, deleted
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+			req.RuleCode, req.RuleName, req.RuleType, alertLevel, factoryCode, camCodeTrim,
 			scheduleMode, req.CooldownSeconds, req.ConfidenceThreshold, boolToInt(req.VLMVerifyEnabled),
-			strings.TrimSpace(req.VLMPrompt), roiJSON, webhookEnc, boolToInt(req.Enabled),
-			strings.TrimSpace(req.Remark), tenantID, operator, operator)
+			strings.TrimSpace(req.VLMPrompt), roiJSON, webhookEnc,
+			triggerMode, iscEventsJSON, patrolInterval,
+			targetCamsJSON, targetRegionsJSON, customSchedJSON,
+			boolToInt(req.Enabled), strings.TrimSpace(req.Remark), tenantID, operator, operator)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
 			return
@@ -1859,7 +1913,9 @@ func (h *SurveillanceHandler) SaveAIRule(c *gin.Context) {
 	row := h.store.ReadDB.QueryRowContext(c.Request.Context(), `
 		SELECT id, rule_code, rule_name, rule_type, alert_level, factory_code, camera_index_code,
 			schedule_mode, cooldown_seconds, confidence_threshold, vlm_verify_enabled, vlm_prompt,
-			roi_polygon_json, feishu_webhook_enc, enabled, remark, create_time, update_time
+			roi_polygon_json, feishu_webhook_enc, trigger_mode, isc_event_types_json,
+			patrol_interval_min, target_camera_codes_json, target_region_codes_json, custom_schedule_json,
+			enabled, remark, create_time, update_time
 		FROM surveillance_ai_rule WHERE id = ? AND tenant_id = ? AND deleted = 0`, savedID, tenantID)
 	saved, err := scanAIRuleRow(row)
 	if err != nil {
@@ -3168,14 +3224,31 @@ func scanAIRuleRow(row rowScanner) (domain.AIRule, error) {
 	err := row.Scan(
 		&r.ID, &r.RuleCode, &r.RuleName, &r.RuleType, &r.AlertLevel, &r.FactoryCode,
 		&r.CameraIndexCode, &r.ScheduleMode, &r.CooldownSeconds, &r.ConfidenceThreshold,
-		&vlmInt, &r.VLMPrompt, &r.ROIPolygonJSON, &r.FeishuWebhookEnc, &enabledInt,
-		&r.Remark, &r.CreateTime, &r.UpdateTime,
+		&vlmInt, &r.VLMPrompt, &r.ROIPolygonJSON, &r.FeishuWebhookEnc,
+		&r.TriggerMode, &r.ISCEventTypesJSON, &r.PatrolIntervalMin,
+		&r.TargetCameraCodesJSON, &r.TargetRegionCodesJSON, &r.CustomScheduleJSON,
+		&enabledInt, &r.Remark, &r.CreateTime, &r.UpdateTime,
 	)
 	if err != nil {
 		return r, err
 	}
 	r.VLMVerifyEnabled = vlmInt == 1
 	r.Enabled = enabledInt == 1
+	if r.TriggerMode == "" {
+		r.TriggerMode = "EDGE_GPU"
+	}
+	if r.ISCEventTypesJSON == "" {
+		r.ISCEventTypesJSON = "[]"
+	}
+	if r.TargetCameraCodesJSON == "" {
+		r.TargetCameraCodesJSON = "[]"
+	}
+	if r.TargetRegionCodesJSON == "" {
+		r.TargetRegionCodesJSON = "[]"
+	}
+	if r.PatrolIntervalMin <= 0 {
+		r.PatrolIntervalMin = 10
+	}
 	if plain := hikvision.DecryptSecretHex(r.FeishuWebhookEnc); plain != "" {
 		r.HasFeishuWebhook = true
 		r.FeishuWebhookMasked = maskWebhookURL(plain)

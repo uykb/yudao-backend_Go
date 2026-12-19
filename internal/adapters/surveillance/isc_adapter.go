@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -68,6 +69,7 @@ type ISCAdapter struct {
 
 var _ domain.SurveillanceProvider = (*ISCAdapter)(nil)
 var _ domain.SurveillanceExtendedProvider = (*ISCAdapter)(nil)
+var _ domain.SurveillanceEventProvider = (*ISCAdapter)(nil)
 
 type iscExtraConfig struct {
 	InsecureSkipVerify    bool   `json:"insecureSkipVerify"`
@@ -882,10 +884,84 @@ func (a *ISCAdapter) CaptureSnapshot(ctx context.Context, cameraIndexCode string
 	}, nil
 }
 
+// SubscribeEvents registers an HTTP/HTTPS event callback with Hikvision iSC els/esc.
+// NOTE: verified on live iSC V1.7.0 / Artemis 3.6.4 that the OpenAPI path is SINGULAR.
+func (a *ISCAdapter) SubscribeEvents(ctx context.Context, spec domain.ISCEventSubscriptionSpec) error {
+	if len(spec.EventTypes) == 0 {
+		return errors.New("eventTypes must not be empty")
+	}
+	dest := strings.TrimSpace(spec.EventDest)
+	if dest == "" {
+		return errors.New("eventDest is required")
+	}
+	body := map[string]any{
+		"eventTypes": spec.EventTypes,
+		"eventDest":  dest,
+		"subType":    spec.SubType,
+	}
+	if len(spec.EventLvl) > 0 {
+		body["eventLvl"] = spec.EventLvl
+	}
+	return a.doArtemisPOST(ctx, "/artemis/api/eventService/v1/eventSubscriptionByEventTypes", body, nil)
+}
+
+// GetEventSubscriptions queries active iSC event subscriptions.
+func (a *ISCAdapter) GetEventSubscriptions(ctx context.Context) ([]domain.ISCEventSubscriptionItem, error) {
+	var data struct {
+		Detail []struct {
+			EventTypes []int  `json:"eventTypes"`
+			EventDest  string `json:"eventDest"`
+		} `json:"detail"`
+	}
+	if err := a.doArtemisPOST(ctx, "/artemis/api/eventService/v1/eventSubscriptionView", map[string]any{}, &data); err != nil {
+		return nil, err
+	}
+	out := make([]domain.ISCEventSubscriptionItem, 0, len(data.Detail))
+	for _, item := range data.Detail {
+		out = append(out, domain.ISCEventSubscriptionItem{
+			EventTypes: item.EventTypes,
+			EventDest:  strings.TrimSpace(item.EventDest),
+		})
+	}
+	return out, nil
+}
+
+// UnsubscribeEvents removes iSC event subscriptions for the given eventType codes.
+func (a *ISCAdapter) UnsubscribeEvents(ctx context.Context, eventTypes []int) error {
+	if len(eventTypes) == 0 {
+		return errors.New("eventTypes must not be empty")
+	}
+	return a.doArtemisPOST(ctx, "/artemis/api/eventService/v1/eventUnSubscriptionByEventTypes", map[string]any{
+		"eventTypes": eventTypes,
+	}, nil)
+}
+
+func isPrivateOrLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
 // DownloadSnapshotBytes fetches snapshot image bytes (<= 5 MiB) and validates HTTP 200 and image Content-Type or magic bytes.
-// If the original host is unreachable and baseURL is configured with a different host, it retries using baseURL's scheme and host.
+// Supports relative /pic?... paths (resolved against baseURL) and prefers rewriting private/loopback iSC hosts
+// (e.g. 192.168.7.250:6040) to baseURL first so cloud callers avoid TCP timeouts.
 func (a *ISCAdapter) DownloadSnapshotBytes(ctx context.Context, rawPicURL string) ([]byte, string, error) {
 	trimmed := strings.TrimSpace(rawPicURL)
+	if trimmed == "" {
+		return nil, "", errors.New("snapshot url is empty")
+	}
+	if strings.HasPrefix(trimmed, "/") && a.baseURL != "" {
+		trimmed = a.baseURL + trimmed
+	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, "", errors.New("invalid snapshot url")
@@ -895,22 +971,39 @@ func (a *ISCAdapter) DownloadSnapshotBytes(ctx context.Context, rawPicURL string
 		return nil, "", errors.New("snapshot url must be http or https with valid host")
 	}
 
-	data, ct, fetchErr := a.fetchSnapshotOnce(ctx, parsed.String())
-	if fetchErr == nil {
-		return data, ct, nil
-	}
-
+	var rewriteURL string
+	var preferRewrite bool
 	if a.baseURL != "" {
 		if bu, err := url.Parse(a.baseURL); err == nil && bu.Host != "" && !strings.EqualFold(bu.Host, parsed.Host) {
-			retryURL := *parsed
-			retryURL.Scheme = bu.Scheme
-			retryURL.Host = bu.Host
-			if retryData, retryCT, retryErr := a.fetchSnapshotOnce(ctx, retryURL.String()); retryErr == nil {
-				return retryData, retryCT, nil
+			uCopy := *parsed
+			uCopy.Scheme = bu.Scheme
+			uCopy.Host = bu.Host
+			rewriteURL = uCopy.String()
+			if isPrivateOrLoopbackHost(parsed.Hostname()) && !isPrivateOrLoopbackHost(bu.Hostname()) {
+				preferRewrite = true
 			}
 		}
 	}
-	return nil, "", fetchErr
+
+	candidates := make([]string, 0, 2)
+	if preferRewrite && rewriteURL != "" {
+		candidates = append(candidates, rewriteURL, parsed.String())
+	} else {
+		candidates = append(candidates, parsed.String())
+		if rewriteURL != "" {
+			candidates = append(candidates, rewriteURL)
+		}
+	}
+
+	var lastErr error
+	for _, target := range candidates {
+		data, ct, fetchErr := a.fetchSnapshotOnce(ctx, target)
+		if fetchErr == nil {
+			return data, ct, nil
+		}
+		lastErr = fetchErr
+	}
+	return nil, "", lastErr
 }
 
 func (a *ISCAdapter) fetchSnapshotOnce(ctx context.Context, targetURL string) ([]byte, string, error) {

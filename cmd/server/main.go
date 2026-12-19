@@ -131,6 +131,8 @@ func main() {
 		return fmt.Sprintf("检查飞书审批实例 %d 条，新同步/更新 %d 条，失败 %d 条", checked, synced, failed), nil
 	})
 	infraHandler.RegisterJobHandler("surveillanceOnlineRefreshJob", surveillanceHandler.RunOnlineRefreshJob)
+	infraHandler.RegisterJobHandler("surveillanceVLMPatrolJob", surveillanceHandler.RunVLMPatrolJob)
+	infraHandler.RegisterJobHandler("surveillanceSnapshotPruneJob", surveillanceHandler.RunSnapshotPruneJob)
 
 	// 4. 配置 Gin 路由引擎
 	gin.SetMode(gin.ReleaseMode)

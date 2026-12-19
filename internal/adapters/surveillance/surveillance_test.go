@@ -453,3 +453,67 @@ func TestISCAdapter_V2CameraFieldsCappedPaginationAndNMSFallback(t *testing.T) {
 	require.Equal(t, 1, nvrOnline["NVR-2"])
 	require.Equal(t, 0, nvrOnline["NVR-MISSING"])
 }
+
+func TestISCAdapter_EventSubscriptionAndPrivateSnapshotRewrite(t *testing.T) {
+	var subPath, viewPath, unsubPath string
+	var subReq map[string]any
+	validJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+	var picHit int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/pic") {
+			atomic.AddInt32(&picHit, 1)
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(validJPEG)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/artemis/api/eventService/v1/eventSubscriptionByEventTypes":
+			subPath = r.URL.Path
+			subReq = body
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":null}`))
+		case "/artemis/api/eventService/v1/eventSubscriptionView":
+			viewPath = r.URL.Path
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"detail":[{"eventTypes":[131585,131588],"eventDest":"http://192.168.8.111:18080/isc-event"}]}}`))
+		case "/artemis/api/eventService/v1/eventUnSubscriptionByEventTypes":
+			unsubPath = r.URL.Path
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":null}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	adapter, err := NewISCAdapter(srv.URL, "wss://isc.gzyaowei.cn:18443", "ak", "sk", "ALL", "")
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	require.NoError(t, adapter.SubscribeEvents(ctx, domain.ISCEventSubscriptionSpec{
+		EventTypes: []int{131585, 131588},
+		EventDest:  "http://192.168.8.111:18080/isc-event?token=abc",
+		SubType:    0,
+		EventLvl:   []int{1, 2, 3},
+	}))
+	require.Equal(t, "/artemis/api/eventService/v1/eventSubscriptionByEventTypes", subPath)
+	require.Equal(t, float64(0), subReq["subType"])
+
+	items, err := adapter.GetEventSubscriptions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "/artemis/api/eventService/v1/eventSubscriptionView", viewPath)
+	require.Len(t, items, 1)
+	require.Equal(t, []int{131585, 131588}, items[0].EventTypes)
+
+	require.NoError(t, adapter.UnsubscribeEvents(ctx, []int{131585, 131588}))
+	require.Equal(t, "/artemis/api/eventService/v1/eventUnSubscriptionByEventTypes", unsubPath)
+
+	// Relative /pic?... resolves against baseURL
+	data, ct, err := adapter.DownloadSnapshotBytes(ctx, "/pic?=test123")
+	require.NoError(t, err)
+	require.Equal(t, "image/jpeg", ct)
+	require.Equal(t, validJPEG, data)
+	require.Equal(t, int32(1), atomic.LoadInt32(&picHit))
+}

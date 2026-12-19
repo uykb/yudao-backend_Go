@@ -459,7 +459,17 @@ func (h *InfraHandler) executeInfraJob(ctx context.Context, jobID int64, handler
 	maskedParam := maskJobHandlerParam(handlerParam)
 
 	var logID int64
+	timeoutDur := 2 * time.Minute
 	if h.store != nil {
+		var monitorTimeoutSec int
+		_ = h.store.ReadDB.QueryRowContext(ctx, `SELECT COALESCE(monitor_timeout, 0) FROM infra_job WHERE id = ?`, jobID).Scan(&monitorTimeoutSec)
+		if monitorTimeoutSec > 0 {
+			d := time.Duration(monitorTimeoutSec) * time.Second
+			if d > 10*time.Minute {
+				d = 10 * time.Minute
+			}
+			timeoutDur = d
+		}
 		logID, _ = h.store.WriteQueryRowInt64(ctx, `
 			INSERT INTO infra_job_log (job_id, handler_name, handler_param, execute_index, begin_time, status, result, deleted)
 			VALUES (?, ?, ?, 1, ?, ?, '', 0)
@@ -487,7 +497,7 @@ func (h *InfraHandler) executeInfraJob(ctx context.Context, jobID int64, handler
 		if ctx != nil {
 			baseCtx = context.WithoutCancel(ctx)
 		}
-		runCtx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+		runCtx, cancel := context.WithTimeout(baseCtx, timeoutDur)
 		msg, err := fn(runCtx, 1, handlerParam)
 		cancel()
 		if err != nil {
@@ -561,9 +571,16 @@ func (h *InfraHandler) StartInfraJobScheduler(ctx context.Context) {
 			for _, j := range due {
 				if h.cache != nil {
 					dedupKey := fmt.Sprintf("infra:job:run:%d:%s", j.id, minKey)
-					ok, rErr := h.cache.SetNX(ctx, dedupKey, "1", 90*time.Second)
-					if rErr == nil && !ok {
-						continue
+					if j.handlerName == "surveillanceVLMPatrolJob" {
+						// High-frequency 1-min patrol dispatcher uses memory-only dedup to avoid SQLite churn.
+						if !h.cache.SetNXMemory(dedupKey, "1", 90*time.Second) {
+							continue
+						}
+					} else {
+						ok, rErr := h.cache.SetNX(ctx, dedupKey, "1", 90*time.Second)
+						if rErr == nil && !ok {
+							continue
+						}
 					}
 				}
 				go h.executeInfraJob(context.Background(), j.id, j.handlerName, j.handlerParam)
