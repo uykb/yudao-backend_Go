@@ -33,3 +33,9 @@ type SurveillanceEventProvider interface {
 	GetEventSubscriptions(ctx context.Context) ([]ISCEventSubscriptionItem, error)
 	UnsubscribeEvents(ctx context.Context, eventTypes []int) error
 }
+
+// SurveillanceSnapshotBytesProvider is optionally implemented by providers that can
+// directly fetch live JPEG bytes (e.g. via LAN RTSP single-frame relay when iSC ASW is absent).
+type SurveillanceSnapshotBytesProvider interface {
+	CaptureSnapshotBytes(ctx context.Context, cameraIndexCode string, streamType int) ([]byte, string, string, error)
+}

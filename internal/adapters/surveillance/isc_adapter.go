@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -65,11 +66,16 @@ type ISCAdapter struct {
 	appSecret             string
 	factoryCode           string
 	httpClient            *http.Client
+	snapProxyURL          string
+	snapProxyToken        string
+	snapStreamType        int
+	snapHTTPClient        *http.Client
 }
 
 var _ domain.SurveillanceProvider = (*ISCAdapter)(nil)
 var _ domain.SurveillanceExtendedProvider = (*ISCAdapter)(nil)
 var _ domain.SurveillanceEventProvider = (*ISCAdapter)(nil)
+var _ domain.SurveillanceSnapshotBytesProvider = (*ISCAdapter)(nil)
 
 type iscExtraConfig struct {
 	InsecureSkipVerify    bool   `json:"insecureSkipVerify"`
@@ -78,6 +84,9 @@ type iscExtraConfig struct {
 	StreamExpand          string `json:"streamExpand"`
 	DefaultRecordLocation *int   `json:"defaultRecordLocation"`
 	LanWSSURL             string `json:"lanWssUrl"`
+	SnapProxyURL          string `json:"snapProxyUrl"`
+	SnapProxyToken        string `json:"snapProxyToken"`
+	SnapStreamType        *int   `json:"snapStreamType"`
 }
 
 func NewISCAdapter(baseURL, publicWSSURL, appKey, appSecret, factoryCode, extraConfigJSON string) (*ISCAdapter, error) {
@@ -123,6 +132,23 @@ func NewISCAdapter(baseURL, publicWSSURL, appKey, appSecret, factoryCode, extraC
 		defaultRecLoc = *extra.DefaultRecordLocation
 	}
 
+	snapProxyURL := strings.TrimSpace(extra.SnapProxyURL)
+	if snapProxyURL == "" {
+		snapProxyURL = strings.TrimSpace(os.Getenv("SURV_RTSP_SNAP_URL"))
+	}
+	snapProxyToken := strings.TrimSpace(extra.SnapProxyToken)
+	if snapProxyToken == "" {
+		snapProxyToken = strings.TrimSpace(os.Getenv("SURV_RTSP_SNAP_TOKEN"))
+	}
+	snapStreamType := 1
+	if extra.SnapStreamType != nil && (*extra.SnapStreamType == 0 || *extra.SnapStreamType == 1) {
+		snapStreamType = *extra.SnapStreamType
+	} else if rawSt := strings.TrimSpace(os.Getenv("SURV_RTSP_SNAP_STREAM")); rawSt == "0" || rawSt == "1" {
+		if parsedSt, err := strconv.Atoi(rawSt); err == nil {
+			snapStreamType = parsedSt
+		}
+	}
+
 	return &ISCAdapter{
 		baseURL:               trimmedBase,
 		publicWSSURL:          trimmedPubWSS,
@@ -135,6 +161,18 @@ func NewISCAdapter(baseURL, publicWSSURL, appKey, appSecret, factoryCode, extraC
 		appSecret:             strings.TrimSpace(appSecret),
 		factoryCode:           strings.ToUpper(strings.TrimSpace(factoryCode)),
 		httpClient:            client,
+		snapProxyURL:          snapProxyURL,
+		snapProxyToken:        snapProxyToken,
+		snapStreamType:        snapStreamType,
+		snapHTTPClient: &http.Client{
+			Timeout: 20 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				MaxIdleConns:        4,
+				IdleConnTimeout:     60 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+			},
+		},
 	}, nil
 }
 
@@ -882,6 +920,109 @@ func (a *ISCAdapter) CaptureSnapshot(ctx context.Context, cameraIndexCode string
 		CapturedAt:      time.Now().In(db.ShanghaiLoc()).Format("2006-01-02 15:04:05"),
 		Message:         "抓拍成功",
 	}, nil
+}
+
+func (a *ISCAdapter) fetchRTSPPreviewURL(ctx context.Context, cameraIndexCode string, streamType int) (string, error) {
+	var data struct {
+		URL string `json:"url"`
+	}
+	if err := a.doArtemisPOST(ctx, "/artemis/api/video/v2/cameras/previewURLs", map[string]any{
+		"cameraIndexCode": cameraIndexCode,
+		"streamType":      streamType,
+		"protocol":        "rtsp",
+		"transmode":       1,
+	}, &data); err != nil {
+		return "", err
+	}
+	u := strings.TrimSpace(data.URL)
+	if u == "" {
+		return "", errors.New("iSC previewURLs returned empty rtsp url")
+	}
+	return u, nil
+}
+
+func (a *ISCAdapter) fetchSnapshotViaRTSPRelay(ctx context.Context, rtspURL string) ([]byte, string, error) {
+	bodyBytes, err := json.Marshal(map[string]any{"rtspUrl": rtspURL})
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.snapProxyURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, "", fmt.Errorf("create rtsp snap request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "image/jpeg,application/json")
+	req.Header.Set("X-Snap-Token", a.snapProxyToken)
+
+	resp, err := a.snapHTTPClient.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("rtsp snap relay request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, "", fmt.Errorf("rtsp snap relay HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, iscMaxSnapshotBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("read rtsp snap relay body: %w", err)
+	}
+	if len(data) > iscMaxSnapshotBytes {
+		return nil, "", errors.New("rtsp snap relay image exceeds 5 MiB limit")
+	}
+	if len(data) == 0 {
+		return nil, "", errors.New("rtsp snap relay returned empty image")
+	}
+	ct, ok := detectImageContentType(resp.Header.Get("Content-Type"), data)
+	if !ok {
+		return nil, "", errors.New("rtsp snap relay response is not a valid image")
+	}
+	return data, ct, nil
+}
+
+// CaptureSnapshotBytes fetches a live JPEG frame. When SURV_RTSP_SNAP_URL / SURV_RTSP_SNAP_TOKEN
+// (or extraConfigJSON snapProxyUrl/snapProxyToken) are configured, it captures directly via the LAN
+// RTSP single-frame relay (bypassing iSC ASW/pStor error 0x01902015); otherwise falls back to manualCapture.
+func (a *ISCAdapter) CaptureSnapshotBytes(ctx context.Context, cameraIndexCode string, streamType int) ([]byte, string, string, error) {
+	code := strings.TrimSpace(cameraIndexCode)
+	if code == "" {
+		return nil, "", "", errors.New("cameraIndexCode is required")
+	}
+	if a.snapProxyURL != "" && a.snapProxyToken != "" {
+		st := streamType
+		if st != 0 && st != 1 {
+			st = a.snapStreamType
+		}
+		candidates := []int{st}
+		if st == 1 {
+			candidates = append(candidates, 0)
+		}
+		var lastErr error
+		for _, trySt := range candidates {
+			rtspURL, err := a.fetchRTSPPreviewURL(ctx, code, trySt)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			imgBytes, ct, err := a.fetchSnapshotViaRTSPRelay(ctx, rtspURL)
+			if err == nil {
+				return imgBytes, ct, fmt.Sprintf("rtsp-relay://stream%d", trySt), nil
+			}
+			lastErr = err
+		}
+		return nil, "", "", lastErr
+	}
+
+	snap, err := a.CaptureSnapshot(ctx, code)
+	if err != nil {
+		return nil, "", "", err
+	}
+	data, ct, err := a.DownloadSnapshotBytes(ctx, snap.ImageURL)
+	if err != nil {
+		return nil, "", snap.ImageURL, err
+	}
+	return data, ct, snap.ImageURL, nil
 }
 
 // SubscribeEvents registers an HTTP/HTTPS event callback with Hikvision iSC els/esc.

@@ -1637,6 +1637,30 @@ func (h *SurveillanceHandler) CaptureSnapshot(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
 		return
 	}
+	if sp, ok := provider.(domain.SurveillanceSnapshotBytesProvider); ok {
+		imgBytes, contentType, _, capErr := sp.CaptureSnapshotBytes(c.Request.Context(), code, -1)
+		if capErr != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": capErr.Error(), "data": nil})
+			return
+		}
+		proxiedURL, saveErr := h.saveSnapshotToInfraFile(c, code, imgBytes, contentType)
+		if saveErr != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "抓拍保存失败: " + saveErr.Error(), "data": nil})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"code": 0,
+			"msg":  "success",
+			"data": &domain.SnapshotResult{
+				CameraIndexCode: code,
+				ProviderCode:    provider.Code(),
+				ImageURL:        proxiedURL,
+				CapturedAt:      time.Now().In(db.ShanghaiLoc()).Format("2006-01-02 15:04:05"),
+				Message:         "抓拍成功",
+			},
+		})
+		return
+	}
 	snap, err := provider.CaptureSnapshot(c.Request.Context(), code)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})

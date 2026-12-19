@@ -815,10 +815,17 @@ func (h *SurveillanceHandler) TestVLMConfig(c *gin.Context) {
 // --- Live Rule Test-Run & Snapshot Self-Test ---
 
 func (h *SurveillanceHandler) captureCameraBytes(ctx context.Context, tenantID int64, reqProviderID int64, camCode string) ([]byte, string, string, error) {
+	return h.captureCameraBytesWithStream(ctx, tenantID, reqProviderID, camCode, -1)
+}
+
+func (h *SurveillanceHandler) captureCameraBytesWithStream(ctx context.Context, tenantID int64, reqProviderID int64, camCode string, streamType int) ([]byte, string, string, error) {
 	pid, _, _ := h.lookupCameraMeta(ctx, tenantID, reqProviderID, camCode)
 	_, provider, err := h.buildProviderByID(ctx, tenantID, pid)
 	if err != nil {
 		return nil, "", "", err
+	}
+	if sp, ok := provider.(domain.SurveillanceSnapshotBytesProvider); ok {
+		return sp.CaptureSnapshotBytes(ctx, camCode, streamType)
 	}
 	snap, err := provider.CaptureSnapshot(ctx, camCode)
 	if err != nil {
@@ -925,8 +932,12 @@ func (h *SurveillanceHandler) TestRunAIRule(c *gin.Context) {
 	}
 
 	pid, camName, _ := h.lookupCameraMeta(c.Request.Context(), tenantID, 0, camCode)
+	streamType := 1
+	if strings.EqualFold(primaryCfg.MediaResolution, "high") {
+		streamType = 0
+	}
 	capStart := time.Now()
-	imgBytes, ct, _, err := h.captureCameraBytes(c.Request.Context(), tenantID, pid, camCode)
+	imgBytes, ct, _, err := h.captureCameraBytesWithStream(c.Request.Context(), tenantID, pid, camCode, streamType)
 	capMs := time.Since(capStart).Milliseconds()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": "实时抓拍失败: " + err.Error(), "data": nil})
@@ -1378,12 +1389,8 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 			}
 		}
 		if len(imgBytes) == 0 {
-			if snap, sErr := provider.CaptureSnapshot(ctx, task.SrcIndex); sErr == nil {
-				if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
-					if b, ct, dErr := ext.DownloadSnapshotBytes(ctx, snap.ImageURL); dErr == nil {
-						imgBytes, contentType = b, ct
-					}
-				}
+			if b, ct, _, cErr := h.captureCameraBytes(ctx, task.TenantID, pid, task.SrcIndex); cErr == nil {
+				imgBytes, contentType = b, ct
 			}
 		}
 	}
@@ -1519,7 +1526,11 @@ func (h *SurveillanceHandler) RunVLMPatrolJob(ctx context.Context, tenantID int6
 				if stop {
 					return
 				}
-				imgBytes, ct, _, capErr := h.captureCameraBytes(ctx, tenantID, item.cam.ProviderID, item.cam.CameraIndexCode)
+				streamType := 1
+				if strings.EqualFold(primaryCfg.MediaResolution, "high") {
+					streamType = 0
+				}
+				imgBytes, ct, _, capErr := h.captureCameraBytesWithStream(ctx, tenantID, item.cam.ProviderID, item.cam.CameraIndexCode, streamType)
 				if capErr != nil {
 					mu.Lock()
 					failed++
