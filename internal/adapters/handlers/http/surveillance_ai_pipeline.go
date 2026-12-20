@@ -1078,7 +1078,7 @@ func (h *SurveillanceHandler) SyncISCSubscription(c *gin.Context) {
 	if len(req.EventTypes) == 0 {
 		req.EventTypes = []int{131585, 131588, 131591, 131603}
 	}
-	if len(req.EventLvl) == 0 {
+	if req.SubType != 0 && len(req.EventLvl) == 0 {
 		req.EventLvl = []int{1, 2, 3}
 	}
 
@@ -1302,6 +1302,9 @@ func (h *SurveillanceHandler) WebhookISCEvent(c *gin.Context) {
 		}
 	}
 	if len(env.Params.Events) > 0 {
+		firstEv := env.Params.Events[0]
+		log.Printf("[INFO] Surveillance iSC event received: providerId=%d events=%d enqueued=%d firstType=%d firstSrc=%s firstName=%s",
+			providerID, len(env.Params.Events), enqueued, firstEv.EventType, strings.TrimSpace(firstEv.SrcIndex), strings.TrimSpace(firstEv.SrcName))
 		h.bumpISCRuntimeCounters(tenantID, providerID, len(env.Params.Events), 0, 0, nowStr)
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "ok", "enqueued": enqueued})
@@ -1363,6 +1366,8 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 		matched = append(matched, r)
 	}
 	if len(matched) == 0 {
+		log.Printf("[INFO] Surveillance iSC event ignored (no active rule/cooldown): eventType=%d srcIndex=%s srcName=%s",
+			task.EventType, task.SrcIndex, task.SrcName)
 		return
 	}
 
@@ -1397,6 +1402,10 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 
 	primaryCfg, primaryKey, vlmCfgErr := h.loadActiveVLMConfig(ctx, task.TenantID, "PRIMARY")
 	for _, r := range matched {
+		if r.TriggerMode != "ISC_EVENT" && r.VLMVerifyEnabled && vlmCfgErr == nil && len(imgBytes) == 0 {
+			log.Printf("[WARN] Surveillance iSC event snapshot empty, falling back to direct alert: rule=%s cam=%s eventType=%d",
+				r.RuleCode, task.SrcIndex, task.EventType)
+		}
 		needsVLM := r.TriggerMode != "ISC_EVENT" && r.VLMVerifyEnabled && vlmCfgErr == nil && len(imgBytes) > 0
 		if !needsVLM {
 			reason := fmt.Sprintf("超脑事件直报 (eventType=%d)", task.EventType)
@@ -1417,11 +1426,21 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 			finalV = t2
 		}
 		if !finalV.Violation || finalV.Confidence < r.ConfidenceThreshold {
+			log.Printf("[INFO] Surveillance iSC event VLM filtered normal: rule=%s cam=%s eventType=%d violation=%v conf=%.2f reason=%s",
+				r.RuleCode, task.SrcIndex, task.EventType, finalV.Violation, finalV.Confidence, finalV.Reason)
 			h.bumpISCRuntimeCounters(task.TenantID, task.ProviderID, 0, 1, 0, "")
 			continue // Drop JPEG in RAM: 0 disk writes, 0 SQLite writes
 		}
-		if _, created, cErr := h.commitConfirmedAIAlert(ctx, task.TenantID, "ISC_VLM_HYBRID", task.EventID, camMeta, r,
-			shNow.Format("2006-01-02 15:04:05"), true, finalV.ModelName, finalV.Confidence, finalV.Reason, imgBytes, contentType, task.RawJSON, "isc-vlm-hybrid"); cErr == nil && created {
+		_, created, cErr := h.commitConfirmedAIAlert(ctx, task.TenantID, "ISC_VLM_HYBRID", task.EventID, camMeta, r,
+			shNow.Format("2006-01-02 15:04:05"), true, finalV.ModelName, finalV.Confidence, finalV.Reason, imgBytes, contentType, task.RawJSON, "isc-vlm-hybrid")
+		if cErr != nil {
+			log.Printf("[WARN] Surveillance iSC event commit alert failed (rule=%s cam=%s eventType=%d): %v",
+				r.RuleCode, task.SrcIndex, task.EventType, cErr)
+			continue
+		}
+		log.Printf("[INFO] Surveillance iSC event confirmed alert: rule=%s cam=%s eventType=%d conf=%.2f created=%v",
+			r.RuleCode, task.SrcIndex, task.EventType, finalV.Confidence, created)
+		if created {
 			h.bumpISCRuntimeCounters(task.TenantID, task.ProviderID, 0, 0, 1, "")
 		}
 	}

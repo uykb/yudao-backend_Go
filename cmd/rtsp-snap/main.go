@@ -40,6 +40,7 @@ type snapServer struct {
 	cfg      config
 	sem      chan struct{}
 	inFlight atomic.Int32
+	relay    *isapiRelay
 }
 
 type snapRequest struct {
@@ -144,6 +145,8 @@ func (s *snapServer) routes() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 	mux.HandleFunc("/_snap", s.handleSnap)
+	mux.HandleFunc("/isapi-event", s.handleISAPIEvent)
+	mux.HandleFunc("/isapi-event/", s.handleISAPIEvent)
 	return mux
 }
 
@@ -309,14 +312,17 @@ func main() {
 		maxQueue:       envInt("SNAP_MAX_QUEUE", 4, 1, 8),
 		defaultQuality: envInt("SNAP_DEFAULT_QUALITY", 3, 2, 10),
 	}
+	snapSrv := newSnapServer(cfg)
+	snapSrv.relay = newISAPIRelayFromEnv()
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
-		Handler:           newSnapServer(cfg).routes(),
+		Handler:           snapSrv.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      25 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	log.Printf("yw-rtsp-snap listening on %s (allowed=%s, timeout=%ds, maxQueue=%d)", cfg.listenAddr, cfg.allowedHost, cfg.timeoutSec, cfg.maxQueue)
+	log.Printf("yw-rtsp-snap listening on %s (allowed=%s, timeout=%ds, maxQueue=%d, isapiRelay=%v, mappedCams=%d)",
+		cfg.listenAddr, cfg.allowedHost, cfg.timeoutSec, cfg.maxQueue, snapSrv.relay.forwardURL != "", len(snapSrv.relay.cameraMap))
 	log.Fatal(srv.ListenAndServe())
 }
