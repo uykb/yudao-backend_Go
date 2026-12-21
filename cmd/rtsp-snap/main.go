@@ -41,6 +41,7 @@ type snapServer struct {
 	sem      chan struct{}
 	inFlight atomic.Int32
 	relay    *isapiRelay
+	aotou    *aotouProxy
 }
 
 type snapRequest struct {
@@ -147,6 +148,8 @@ func (s *snapServer) routes() http.Handler {
 	mux.HandleFunc("/_snap", s.handleSnap)
 	mux.HandleFunc("/isapi-event", s.handleISAPIEvent)
 	mux.HandleFunc("/isapi-event/", s.handleISAPIEvent)
+	mux.HandleFunc("/_at/", s.aotou.handleAotouAPI)
+	mux.HandleFunc("/at-media/", s.aotou.handleAotouMedia)
 	return mux
 }
 
@@ -314,15 +317,17 @@ func main() {
 	}
 	snapSrv := newSnapServer(cfg)
 	snapSrv.relay = newISAPIRelayFromEnv()
+	snapSrv.aotou = newAotouProxyFromEnv()
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
 		Handler:           snapSrv.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      25 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      0, // Allow long-lived WS/fMP4 media streams
+		IdleTimeout:       120 * time.Second,
 	}
-	log.Printf("yw-rtsp-snap listening on %s (allowed=%s, timeout=%ds, maxQueue=%d, isapiRelay=%v, mappedCams=%d)",
-		cfg.listenAddr, cfg.allowedHost, cfg.timeoutSec, cfg.maxQueue, snapSrv.relay.forwardURL != "", len(snapSrv.relay.cameraMap))
+	aotouReady := snapSrv.aotou != nil && snapSrv.aotou.mediaSignSecret != ""
+	log.Printf("yw-rtsp-snap listening on %s (allowed=%s, timeout=%ds, maxQueue=%d, isapiRelay=%v, mappedCams=%d, aotouProxy=%v)",
+		cfg.listenAddr, cfg.allowedHost, cfg.timeoutSec, cfg.maxQueue, snapSrv.relay.forwardURL != "", len(snapSrv.relay.cameraMap), aotouReady)
 	log.Fatal(srv.ListenAndServe())
 }

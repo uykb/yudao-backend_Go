@@ -135,10 +135,13 @@ type StreamURLResult struct {
 	CameraIndexCode string            `json:"cameraIndexCode"`
 	CameraName      string            `json:"cameraName"`
 	ProviderCode    string            `json:"providerCode"`
-	PlayerMode      string            `json:"playerMode"` // h5player | webrtc | hls | mock
-	Protocol        string            `json:"protocol"`   // ws | wss | webrtc | hls | mock
+	PlayerMode      string            `json:"playerMode"` // h5player | go2rtc-mse | mp4 | webrtc | hls | mock
+	Protocol        string            `json:"protocol"`   // ws | wss | webrtc | hls | mp4 | mock
 	URL             string            `json:"url"`
-	StreamType      int               `json:"streamType"` // 0=main, 1=sub
+	FallbackURL     string            `json:"fallbackUrl,omitempty"`
+	StreamName      string            `json:"streamName,omitempty"`
+	SeekMode        string            `json:"seekMode,omitempty"` // in-place | refetch
+	StreamType      int               `json:"streamType"`         // 0=main, 1=sub
 	ExpiresAt       string            `json:"expiresAt"`
 	RenewAfterSec   int               `json:"renewAfterSec"`
 	BeginTime       string            `json:"beginTime,omitempty"`

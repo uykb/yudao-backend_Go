@@ -189,3 +189,115 @@ func SignEdgeWebhookPayload(secret, tsStr, nonce string, rawBody []byte) string 
 	mac.Write(rawBody)
 	return "v1=" + hex.EncodeToString(mac.Sum(nil))
 }
+
+var allowedGo2RTCMediaPaths = map[string]struct{}{
+	"/api/ws":         {},
+	"/api/stream.mp4": {},
+	"/api/stream.flv": {},
+}
+
+// SignGo2RTCMediaToken signs "<src>|<exp>" using HMAC-SHA256 for short-lived go2rtc proxy access.
+func SignGo2RTCMediaToken(secret, src string, exp int64) string {
+	mac := hmac.New(sha256.New, []byte(strings.TrimSpace(secret)))
+	mac.Write([]byte(strings.TrimSpace(src)))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(strconv.FormatInt(exp, 10)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyGo2RTCMediaToken validates exp and constant-time HMAC-SHA256 signature for go2rtc media requests.
+func VerifyGo2RTCMediaToken(secret, src, expStr, sigHex string, now time.Time) error {
+	sec := strings.TrimSpace(secret)
+	if sec == "" {
+		return errors.New("media signing secret is not configured")
+	}
+	srcTrim := strings.TrimSpace(src)
+	if srcTrim == "" {
+		return errors.New("missing src")
+	}
+	exp, err := strconv.ParseInt(strings.TrimSpace(expStr), 10, 64)
+	if err != nil || exp <= 0 {
+		return errors.New("invalid exp")
+	}
+	if now.Unix() > exp {
+		return errors.New("signature expired")
+	}
+	provided, err := hex.DecodeString(strings.TrimSpace(sigHex))
+	if err != nil || len(provided) != sha256.Size {
+		return errors.New("invalid sig format")
+	}
+	expected, _ := hex.DecodeString(SignGo2RTCMediaToken(sec, srcTrim, exp))
+	if !hmac.Equal(expected, provided) {
+		return errors.New("signature mismatch")
+	}
+	return nil
+}
+
+// RewriteGo2RTCMediaURL allowlists go2rtc playback paths, rewrites scheme/host/prefix to publicBase
+// (preserving prefixes like /at-media), and appends short-lived exp/sig bound to src when signSecret != "".
+func RewriteGo2RTCMediaURL(rawURL, publicBase, signSecret string, ttl time.Duration, now time.Time) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("go2rtc media url is empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid go2rtc media url: %w", err)
+	}
+	if strings.Contains(u.Path, "..") {
+		return "", errors.New("go2rtc media url path must not contain traversal sequence")
+	}
+	if unescaped, err := url.PathUnescape(u.Path); err == nil && strings.Contains(unescaped, "..") {
+		return "", errors.New("go2rtc media url path must not contain traversal sequence")
+	}
+	if _, ok := allowedGo2RTCMediaPaths[u.Path]; !ok {
+		return "", fmt.Errorf("go2rtc media path %q is not allowed", u.Path)
+	}
+	rawScheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	isWS := rawScheme == "ws" || rawScheme == "wss"
+	if !isWS && rawScheme != "http" && rawScheme != "https" {
+		return "", fmt.Errorf("unsupported go2rtc scheme %q", u.Scheme)
+	}
+
+	pub := strings.TrimSpace(publicBase)
+	if pub != "" {
+		pu, err := url.Parse(pub)
+		if err != nil {
+			return "", fmt.Errorf("invalid publicBase: %w", err)
+		}
+		if strings.TrimSpace(pu.Host) == "" {
+			return "", errors.New("publicBase missing host")
+		}
+		pubScheme := strings.ToLower(strings.TrimSpace(pu.Scheme))
+		isTLS := pubScheme == "https" || pubScheme == "wss"
+		if isWS {
+			if isTLS {
+				u.Scheme = "wss"
+			} else {
+				u.Scheme = "ws"
+			}
+		} else {
+			if isTLS {
+				u.Scheme = "https"
+			} else {
+				u.Scheme = "http"
+			}
+		}
+		u.Host = pu.Host
+		u.Path = strings.TrimRight(pu.Path, "/") + u.Path
+		u.RawPath = ""
+	}
+
+	if strings.TrimSpace(signSecret) != "" && ttl > 0 {
+		q := u.Query()
+		src := strings.TrimSpace(q.Get("src"))
+		if src == "" {
+			return "", errors.New("go2rtc media url missing src query parameter")
+		}
+		exp := now.Add(ttl).Unix()
+		q.Set("exp", strconv.FormatInt(exp, 10))
+		q.Set("sig", SignGo2RTCMediaToken(signSecret, src, exp))
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
+}

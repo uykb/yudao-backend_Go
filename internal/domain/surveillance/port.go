@@ -39,3 +39,9 @@ type SurveillanceEventProvider interface {
 type SurveillanceSnapshotBytesProvider interface {
 	CaptureSnapshotBytes(ctx context.Context, cameraIndexCode string, streamType int) ([]byte, string, string, error)
 }
+
+// SurveillancePlaybackControlProvider is optionally implemented by providers that allocate
+// temporary server-side playback streams (e.g. video-gateway / go2rtc pb_* streams).
+type SurveillancePlaybackControlProvider interface {
+	StopPlayback(ctx context.Context, streamName string) error
+}

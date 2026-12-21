@@ -57,6 +57,14 @@ type cachedEdgeHeartbeat struct {
 	Telemetry       map[string]any `json:"telemetry"`
 }
 
+type playbackSessionEntry struct {
+	TenantID        int64
+	ProviderID      int64
+	CameraIndexCode string
+	StreamName      string
+	LastAccess      time.Time
+}
+
 // SurveillanceHandler manages video surveillance wall, provider/NVR/camera config,
 // AI safety rules & alert closed-loop, and edge GPU webhooks.
 type SurveillanceHandler struct {
@@ -66,6 +74,8 @@ type SurveillanceHandler struct {
 	aiAlertCh  chan aiAlertDispatchTask
 	iscEventCh chan iscEventTask
 	vlmMu      sync.Mutex
+	pbMu       sync.Mutex
+	pbSessions map[string]playbackSessionEntry
 	startOnce  sync.Once
 }
 
@@ -76,14 +86,16 @@ func NewSurveillanceHandler(store *db.Store, cache *db.HotCache, wsHandler *WebS
 		wsHandler:  wsHandler,
 		aiAlertCh:  make(chan aiAlertDispatchTask, survAlertQueueCap),
 		iscEventCh: make(chan iscEventTask, survISCEventQueueCap),
+		pbSessions: make(map[string]playbackSessionEntry),
 	}
 }
 
 // Start runs the isolated async AI alert consumer (WS broadcast + Feishu red card),
-// the bounded iSC event verification workers (cap=2), and a one-shot startup auto-sync.
+// the bounded iSC event verification workers (cap=2), playback TTL reaper, and startup auto-sync.
 func (h *SurveillanceHandler) Start(ctx context.Context) {
 	h.startOnce.Do(func() {
 		go h.bootstrapSyncEmptyRealProviders(ctx)
+		go h.runPlaybackSessionReaper(ctx)
 		for i := 0; i < 2; i++ {
 			go h.runISCEventWorker(ctx)
 		}
@@ -96,6 +108,89 @@ func (h *SurveillanceHandler) Start(ctx context.Context) {
 			}
 		}
 	})
+}
+
+func (h *SurveillanceHandler) trackPlaybackSession(ctx context.Context, tenantID, providerID int64, camCode, streamName string) {
+	sn := strings.TrimSpace(streamName)
+	if sn == "" {
+		return
+	}
+	var stale []playbackSessionEntry
+	h.pbMu.Lock()
+	if h.pbSessions == nil {
+		h.pbSessions = make(map[string]playbackSessionEntry)
+	}
+	for k, e := range h.pbSessions {
+		if k != sn && e.TenantID == tenantID && e.ProviderID == providerID && e.CameraIndexCode == camCode {
+			stale = append(stale, e)
+			delete(h.pbSessions, k)
+		}
+	}
+	h.pbSessions[sn] = playbackSessionEntry{
+		TenantID:        tenantID,
+		ProviderID:      providerID,
+		CameraIndexCode: camCode,
+		StreamName:      sn,
+		LastAccess:      time.Now(),
+	}
+	h.pbMu.Unlock()
+
+	for _, e := range stale {
+		go h.stopPlaybackSessionRemote(context.WithoutCancel(ctx), e)
+	}
+}
+
+func (h *SurveillanceHandler) untrackPlaybackSession(streamName string) (playbackSessionEntry, bool) {
+	sn := strings.TrimSpace(streamName)
+	h.pbMu.Lock()
+	defer h.pbMu.Unlock()
+	e, ok := h.pbSessions[sn]
+	if ok {
+		delete(h.pbSessions, sn)
+	}
+	return e, ok
+}
+
+func (h *SurveillanceHandler) stopPlaybackSessionRemote(ctx context.Context, e playbackSessionEntry) {
+	if h.store == nil || e.StreamName == "" {
+		return
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	_, provider, err := h.buildProviderByID(stopCtx, e.TenantID, e.ProviderID)
+	if err != nil {
+		return
+	}
+	if ctrl, ok := provider.(domain.SurveillancePlaybackControlProvider); ok {
+		if err := ctrl.StopPlayback(stopCtx, e.StreamName); err != nil {
+			log.Printf("[WARN] stop playback stream failed (providerId=%d stream=%s): %v", e.ProviderID, e.StreamName, err)
+		}
+	}
+}
+
+func (h *SurveillanceHandler) runPlaybackSessionReaper(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cutoff := time.Now().Add(-30 * time.Minute)
+			var expired []playbackSessionEntry
+			h.pbMu.Lock()
+			for k, e := range h.pbSessions {
+				if e.LastAccess.Before(cutoff) {
+					expired = append(expired, e)
+					delete(h.pbSessions, k)
+				}
+			}
+			h.pbMu.Unlock()
+			for _, e := range expired {
+				h.stopPlaybackSessionRemote(ctx, e)
+			}
+		}
+	}
 }
 
 func (h *SurveillanceHandler) bootstrapSyncEmptyRealProviders(ctx context.Context) {
@@ -218,6 +313,7 @@ func (h *SurveillanceHandler) RegisterRoutes(r *gin.Engine) {
 
 		surv.POST("/stream/preview", h.GetPreviewStream)
 		surv.POST("/stream/playback", h.GetPlaybackStream)
+		surv.POST("/stream/playback/stop", h.StopPlaybackStream)
 		surv.POST("/ptz/control", h.ControlPTZ)
 		surv.POST("/camera/snapshot", h.CaptureSnapshot)
 
@@ -408,7 +504,7 @@ func (h *SurveillanceHandler) SaveProvider(c *gin.Context) {
 	if code == "" {
 		code = "mock"
 	}
-	if code != "mock" && code != "isc" && code != "mediamtx" {
+	if code != "mock" && code != "isc" && code != "mediamtx" && code != "video_gateway" {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "不支持的平台类型: " + code, "data": nil})
 		return
 	}
@@ -1333,26 +1429,99 @@ func (h *SurveillanceHandler) SyncCameras(c *gin.Context) {
 		ProviderID int64 `json:"providerId"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	syncCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
-	defer cancel()
+	operator := getOperatorName(c)
 
-	res, errCode, err := h.syncProviderResources(syncCtx, tenantID, req.ProviderID, getOperatorName(c))
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": errCode, "msg": err.Error(), "data": nil})
+	if req.ProviderID > 0 {
+		syncCtx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
+		defer cancel()
+		res, errCode, err := h.syncProviderResources(syncCtx, tenantID, req.ProviderID, operator)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{"code": errCode, "msg": err.Error(), "data": nil})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"code": 0,
+			"msg":  "success",
+			"data": gin.H{
+				"syncedCount":   res.SyncedCount,
+				"regionsSynced": res.RegionsSynced,
+				"nvrsSynced":    res.NVRsSynced,
+				"providerId":    res.ProviderID,
+				"providerCode":  res.ProviderCode,
+				"checkedCount":  res.CheckedCount,
+				"onlineCount":   res.OnlineCount,
+				"offlineCount":  res.OfflineCount,
+			},
+		})
 		return
+	}
+
+	// providerId == 0: sync all enabled non-mock providers with per-provider error isolation.
+	syncCtx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
+	defer cancel()
+	rows, err := h.store.ReadDB.QueryContext(syncCtx, `
+		SELECT id FROM surveillance_provider_config
+		WHERE tenant_id = ? AND deleted = 0 AND status = 0 AND LOWER(provider_code) != 'mock'
+		ORDER BY is_default DESC, id ASC`, tenantID)
+	var pids []int64
+	if err == nil {
+		for rows.Next() {
+			var pid int64
+			if rows.Scan(&pid) == nil && pid > 0 {
+				pids = append(pids, pid)
+			}
+		}
+		_ = rows.Close()
+	}
+	if len(pids) == 0 {
+		pids = []int64{h.resolveDefaultProviderID(syncCtx, tenantID)}
+	}
+	var totalSynced, totalRegions, totalNVRs, totalChecked, totalOnline, totalOffline int
+	var lastErr error
+	var lastCode int
+	var firstPID int64
+	var firstCode string
+	var warnings []string
+	for _, pid := range pids {
+		res, errCode, sErr := h.syncProviderResources(syncCtx, tenantID, pid, operator)
+		if sErr != nil {
+			lastErr = sErr
+			lastCode = errCode
+			warnings = append(warnings, fmt.Sprintf("providerId=%d: %v", pid, sErr))
+			log.Printf("[WARN] SyncCameras failed for providerId=%d: %v", pid, sErr)
+			continue
+		}
+		if firstPID == 0 {
+			firstPID = res.ProviderID
+			firstCode = res.ProviderCode
+		}
+		totalSynced += res.SyncedCount
+		totalRegions += res.RegionsSynced
+		totalNVRs += res.NVRsSynced
+		totalChecked += res.CheckedCount
+		totalOnline += res.OnlineCount
+		totalOffline += res.OfflineCount
+	}
+	if firstPID == 0 && lastErr != nil {
+		c.JSON(http.StatusOK, gin.H{"code": lastCode, "msg": lastErr.Error(), "data": nil})
+		return
+	}
+	msg := "success"
+	if len(warnings) > 0 {
+		msg = "部分平台同步失败: " + strings.Join(warnings, "; ")
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
-		"msg":  "success",
+		"msg":  msg,
 		"data": gin.H{
-			"syncedCount":   res.SyncedCount,
-			"regionsSynced": res.RegionsSynced,
-			"nvrsSynced":    res.NVRsSynced,
-			"providerId":    res.ProviderID,
-			"providerCode":  res.ProviderCode,
-			"checkedCount":  res.CheckedCount,
-			"onlineCount":   res.OnlineCount,
-			"offlineCount":  res.OfflineCount,
+			"syncedCount":   totalSynced,
+			"regionsSynced": totalRegions,
+			"nvrsSynced":    totalNVRs,
+			"providerId":    firstPID,
+			"providerCode":  firstCode,
+			"checkedCount":  totalChecked,
+			"onlineCount":   totalOnline,
+			"offlineCount":  totalOffline,
 		},
 	})
 }
@@ -1408,13 +1577,14 @@ func (h *SurveillanceHandler) refreshCameraOnlineForTenant(ctx context.Context, 
 	statusSnapshot := make(map[string]int)
 
 	for pid, codes := range grouped {
-		_, provider, buildErr := h.buildProviderByID(ctx, tenantID, pid)
-		if buildErr != nil {
+		cfg, provider, buildErr := h.buildProviderByID(ctx, tenantID, pid)
+		if buildErr != nil || cfg.Status != 0 {
 			continue
 		}
 		resMap, statusErr := provider.GetOnlineStatus(ctx, codes)
 		if statusErr != nil {
-			return checked, online, offline, statusErr
+			log.Printf("[WARN] surveillance camera online refresh failed (providerId=%d code=%s): %v", pid, cfg.ProviderCode, statusErr)
+			continue
 		}
 		for _, code := range codes {
 			st := 0
@@ -1527,7 +1697,7 @@ func (h *SurveillanceHandler) GetPreviewStream(c *gin.Context) {
 	if camName != "" {
 		streamRes.CameraName = camName
 	}
-	if override != "" && provider.Code() != "isc" {
+	if override != "" && provider.Code() != "isc" && provider.Code() != "video_gateway" {
 		streamRes.URL = override
 	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": streamRes})
@@ -1589,7 +1759,49 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 	if camName != "" {
 		streamRes.CameraName = camName
 	}
+	if strings.TrimSpace(streamRes.StreamName) != "" {
+		h.trackPlaybackSession(c.Request.Context(), tenantID, pid, code, streamRes.StreamName)
+	}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": streamRes})
+}
+
+func (h *SurveillanceHandler) StopPlaybackStream(c *gin.Context) {
+	tenantID := getTenantID(c)
+	var req struct {
+		ProviderID      int64  `json:"providerId"`
+		CameraIndexCode string `json:"cameraIndexCode"`
+		StreamName      string `json:"streamName"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": false})
+		return
+	}
+	sn := strings.TrimSpace(req.StreamName)
+	if sn == "" {
+		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+		return
+	}
+	entry, found := h.untrackPlaybackSession(sn)
+	pid := req.ProviderID
+	if !found && pid <= 0 && strings.TrimSpace(req.CameraIndexCode) != "" {
+		pid, _, _ = h.lookupCameraMeta(c.Request.Context(), tenantID, req.ProviderID, req.CameraIndexCode)
+	}
+	if found {
+		pid = entry.ProviderID
+	}
+	_, provider, err := h.buildProviderByID(c.Request.Context(), tenantID, pid)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
+		return
+	}
+	if ctrl, ok := provider.(domain.SurveillancePlaybackControlProvider); ok {
+		stopCtx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+		defer cancel()
+		if err := ctrl.StopPlayback(stopCtx, sn); err != nil {
+			log.Printf("[WARN] StopPlaybackStream failed (providerId=%d stream=%s): %v", pid, sn, err)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"code": 0, "msg": "success", "data": true})
 }
 
 func (h *SurveillanceHandler) ControlPTZ(c *gin.Context) {
@@ -3171,7 +3383,8 @@ func (h *SurveillanceHandler) buildProviderByID(ctx context.Context, tenantID, i
 		return domain.ProviderConfig{}, nil, errors.New("未找到可用的视频平台配置")
 	}
 	plainSecret := hikvision.DecryptSecretHex(cfg.AppSecretEnc)
-	provider, err := survAdapter.NewProvider(cfg, plainSecret)
+	plainWebhookSecret := hikvision.DecryptSecretHex(cfg.WebhookSecretEnc)
+	provider, err := survAdapter.NewProviderWithSecrets(cfg, plainSecret, plainWebhookSecret)
 	if err != nil {
 		return cfg, nil, err
 	}

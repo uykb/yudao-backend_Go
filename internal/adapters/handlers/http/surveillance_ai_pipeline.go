@@ -853,6 +853,12 @@ func (h *SurveillanceHandler) SnapshotSelfTest(c *gin.Context) {
 		return
 	}
 	camCode := strings.TrimSpace(req.CameraIndexCode)
+	if camCode == "" && req.ProviderID > 0 && h.store != nil {
+		_ = h.store.ReadDB.QueryRowContext(c.Request.Context(), `
+			SELECT camera_index_code FROM surveillance_camera
+			WHERE tenant_id = ? AND provider_id = ? AND deleted = 0 AND enabled = 1
+			ORDER BY sort ASC, id ASC LIMIT 1`, tenantID, req.ProviderID).Scan(&camCode)
+	}
 	if camCode == "" {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "请选择测试摄像头", "data": nil})
 		return
