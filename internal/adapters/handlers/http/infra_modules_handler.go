@@ -225,12 +225,11 @@ func ErrorLogMiddleware(store *db.Store) gin.HandlerFunc {
 		status := c.Writer.Status()
 		isWebhookOrCallback := strings.Contains(path, "webhook") || strings.Contains(path, "hik-push")
 		isKnownAPIPath := strings.HasPrefix(path, "/admin-api/") || strings.HasPrefix(path, "/attendance/") || isWebhookOrCallback
-		isAnonymousTenantReject := c.GetBool("tenant_header_rejected") && strings.TrimSpace(c.GetHeader("Authorization")) == ""
 		isCORSPreflightReject := c.GetBool("cors_preflight_rejected") || (c.Request.Method == http.MethodOptions && status == http.StatusForbidden)
 		hasActionableErr := len(c.Errors) > 0 && (status >= 500 || !isClientDisconnectErr(c.Errors.String()))
 		shouldRecord := status >= 500 ||
 			(status == http.StatusForbidden && isKnownAPIPath && !isCORSPreflightReject) ||
-			(status == http.StatusBadRequest && isKnownAPIPath && !isAnonymousTenantReject && (c.Request.Method != http.MethodGet || isWebhookOrCallback)) ||
+			(status == http.StatusBadRequest && isKnownAPIPath && (c.Request.Method != http.MethodGet || isWebhookOrCallback)) ||
 			hasActionableErr
 		if !shouldRecord {
 			return

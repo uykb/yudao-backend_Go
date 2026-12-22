@@ -58,29 +58,7 @@ func (h *SystemHandler) RegisterRoutes(r *gin.Engine) {
 			captcha.POST("/check", h.CaptchaCheck)
 		}
 
-		// 3. 租户管理
-		tenant := sys.Group("/tenant")
-		{
-			tenant.GET("/get-id-by-name", func(c *gin.Context) {
-				c.JSON(http.StatusOK, gin.H{"code": 0, "data": 1, "msg": "success"})
-			})
-			tenant.GET("/get-by-website", func(c *gin.Context) {
-				c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"id": 1, "name": "耀威包装"}, "msg": "success"})
-			})
-			tenant.GET("/simple-list", func(c *gin.Context) {
-				c.JSON(http.StatusOK, gin.H{"code": 0, "data": []gin.H{{"id": 1, "name": "耀威包装"}}, "msg": "success"})
-			})
-			tenant.GET("/page", func(c *gin.Context) {
-				c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"list": []gin.H{{"id": 1, "name": "耀威包装", "status": 0, "createTime": "2024-01-01 00:00:00"}}, "total": 1}, "msg": "success"})
-			})
-			tenant.GET("/get", func(c *gin.Context) {
-				c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"id": 1, "name": "耀威包装", "status": 0}, "msg": "success"})
-			})
-		}
-		sys.GET("/tenant-package/page", h.emptyPage)
-		sys.GET("/tenant-package/simple-list", h.emptyList)
-
-		// 4. 用户管理
+		// 3. 用户管理
 		user := sys.Group("/user")
 		{
 			user.GET("/page", h.UserPage)

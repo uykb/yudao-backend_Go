@@ -37,11 +37,6 @@ func (h *AttendanceUIHandler) HikPushReceive(c *gin.Context) {
 	}
 	rawBody := string(rawBytes)
 	tenantID := int64(1)
-	if th := c.GetHeader("tenant-id"); th != "" {
-		if parsed, err := strconv.ParseInt(th, 10, 64); err == nil && parsed > 0 {
-			tenantID = parsed
-		}
-	}
 	verToken := c.GetHeader("Verification-Token")
 	receivedAt := time.Now()
 

@@ -102,11 +102,16 @@ func TestFullMiddlewareChain_FiltersScannersAndCORS(t *testing.T) {
 	r.ServeHTTP(wOpt, evilOpt)
 	require.Equal(t, http.StatusForbidden, wOpt.Code)
 
-	// 3. Anonymous POST /admin-api/... missing tenant-id -> 400 and 0 error logs
+	// 3. Anonymous POST /admin-api/... without tenant-id -> HTTP 200 code 401 and 0 error logs
 	anonReq := httptest.NewRequest(http.MethodPost, "/admin-api/attendance/proxy-apply/create", nil)
 	wAnon := httptest.NewRecorder()
 	r.ServeHTTP(wAnon, anonReq)
-	require.Equal(t, http.StatusBadRequest, wAnon.Code)
+	require.Equal(t, http.StatusOK, wAnon.Code)
+	var anonResp struct {
+		Code int `json:"code"`
+	}
+	require.NoError(t, json.Unmarshal(wAnon.Body.Bytes(), &anonResp))
+	require.Equal(t, 401, anonResp.Code)
 
 	var cnt int
 	require.NoError(t, env.store.ReadDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM infra_api_error_log WHERE deleted=0`).Scan(&cnt))

@@ -139,13 +139,14 @@ func TestAuthAndCORSMiddleware(t *testing.T) {
 		VALUES (1, 'a1001', '张三', '鳌头厂区', 0, 0)`)
 	require.NoError(t, err)
 
-	// 1. Unauthenticated private route returns code 401
-	wUnauth := httptest.NewRecorder()
-	env.router.ServeHTTP(wUnauth, authReq(http.MethodGet, "/admin-api/attendance/employee/page", nil, "", "1"))
+	// 1. Unauthenticated private route WITHOUT tenant-id header returns HTTP 200, code 401 (not 400)
+	wUnauthNoTenant := httptest.NewRecorder()
+	env.router.ServeHTTP(wUnauthNoTenant, httptest.NewRequest(http.MethodGet, "/admin-api/attendance/employee/page", nil))
+	require.Equal(t, http.StatusOK, wUnauthNoTenant.Code)
 	var unauthResp struct {
 		Code int `json:"code"`
 	}
-	require.NoError(t, json.Unmarshal(wUnauth.Body.Bytes(), &unauthResp))
+	require.NoError(t, json.Unmarshal(wUnauthNoTenant.Body.Bytes(), &unauthResp))
 	require.Equal(t, 401, unauthResp.Code)
 
 	// 2. Public /health and GET /hik-push work without token
@@ -157,7 +158,23 @@ func TestAuthAndCORSMiddleware(t *testing.T) {
 	env.router.ServeHTTP(wHik, httptest.NewRequest(http.MethodGet, "/hik-push?echostr=ok", nil))
 	require.Equal(t, http.StatusOK, wHik.Code)
 
-	// 3. Valid Bearer token overrides spoofed tenant-id: 999 with session tenant_id: 1
+	// 3. Authenticated request WITHOUT tenant-id header succeeds and returns tenant 1 data
+	authNoTenantReq := httptest.NewRequest(http.MethodGet, "/admin-api/attendance/employee/page", nil)
+	authNoTenantReq.Header.Set("Authorization", "Bearer "+env.token)
+	wAuthNoTenant := httptest.NewRecorder()
+	env.router.ServeHTTP(wAuthNoTenant, authNoTenantReq)
+	require.Equal(t, http.StatusOK, wAuthNoTenant.Code)
+	var noTenantPageResp struct {
+		Code int `json:"code"`
+		Data struct {
+			Total int64 `json:"total"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wAuthNoTenant.Body.Bytes(), &noTenantPageResp))
+	require.Equal(t, 0, noTenantPageResp.Code)
+	require.Equal(t, int64(1), noTenantPageResp.Data.Total)
+
+	// 4. Valid Bearer token overrides spoofed tenant-id: 999 with tenant_id: 1
 	wSpoof := httptest.NewRecorder()
 	env.router.ServeHTTP(wSpoof, authReq(http.MethodGet, "/admin-api/attendance/employee/page", nil, env.token, "999"))
 	require.Equal(t, http.StatusOK, wSpoof.Code)
@@ -171,7 +188,12 @@ func TestAuthAndCORSMiddleware(t *testing.T) {
 	require.Equal(t, 0, pageResp.Code)
 	require.Equal(t, int64(1), pageResp.Data.Total)
 
-	// 4. CORS allowlist blocks evil Origin and allows crm.gzyaowei.cn
+	// 5. Removed SaaS tenant endpoint returns 404
+	wTenantRemoved := httptest.NewRecorder()
+	env.router.ServeHTTP(wTenantRemoved, authReq(http.MethodGet, "/admin-api/system/tenant/simple-list", nil, env.token, "1"))
+	require.Equal(t, http.StatusNotFound, wTenantRemoved.Code)
+
+	// 6. CORS allowlist blocks evil Origin and allows crm.gzyaowei.cn
 	evilOpt := httptest.NewRequest(http.MethodOptions, "/admin-api/attendance/employee/page", nil)
 	evilOpt.Header.Set("Origin", "https://evil.example")
 	wEvil := httptest.NewRecorder()

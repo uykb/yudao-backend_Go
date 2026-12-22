@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -65,7 +64,7 @@ func CORSMiddleware() gin.HandlerFunc {
 			if reqHeaders != "" {
 				c.Header("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				c.Header("Access-Control-Allow-Headers", "Origin, Content-Type, Accept, Authorization, tenant-id, visit-tenant-id, X-Requested-With, Cache-Control, Pragma, Expires")
+				c.Header("Access-Control-Allow-Headers", "Origin, Content-Type, Accept, Authorization, X-Requested-With, Cache-Control, Pragma, Expires")
 			}
 			c.Header("Access-Control-Max-Age", "86400")
 		}
@@ -108,51 +107,16 @@ func isAuthPublicPath(path string) bool {
 	if path == "/admin-api/system/auth/login" ||
 		path == "/admin-api/system/auth/refresh-token" ||
 		path == "/admin-api/system/auth/logout" ||
-		strings.HasPrefix(path, "/admin-api/system/captcha/") ||
-		path == "/admin-api/system/tenant/get-id-by-name" ||
-		path == "/admin-api/system/tenant/get-by-website" {
+		strings.HasPrefix(path, "/admin-api/system/captcha/") {
 		return true
 	}
 	return false
 }
 
-// TenantMiddleware 强制要求内部业务 API 请求附带 tenant-id 请求头
+// TenantMiddleware 单企业模式：统一将请求上下文绑定为内部 tenant_id = 1
 func TenantMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		path := c.Request.URL.Path
-		if isPublicPath(path) ||
-			!strings.HasPrefix(path, "/admin-api/") ||
-			strings.HasPrefix(path, "/admin-api/system/tenant/") ||
-			strings.HasPrefix(path, "/admin-api/system/captcha/") ||
-			strings.HasPrefix(path, "/admin-api/system/auth/") {
-			c.Set("tenant_id", int64(1))
-			c.Next()
-			return
-		}
-
-		tenantIDStr := c.GetHeader("tenant-id")
-		if tenantIDStr == "" {
-			c.Set("tenant_header_rejected", true)
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"code": 400,
-				"msg":  "全链路规范拦截：未携带有效租户标识请求头 (tenant-id)",
-				"data": nil,
-			})
-			return
-		}
-
-		tid, err := strconv.ParseInt(tenantIDStr, 10, 64)
-		if err != nil || tid <= 0 {
-			c.Set("tenant_header_rejected", true)
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"code": 400,
-				"msg":  "非法租户标识格式",
-				"data": nil,
-			})
-			return
-		}
-
-		c.Set("tenant_id", tid)
+		c.Set("tenant_id", int64(1))
 		c.Next()
 	}
 }
@@ -188,6 +152,8 @@ func AuthMiddleware(cache *db.HotCache, sysRepo *repositories.SQLiteSystemRepo) 
 			return
 		}
 
+		session.TenantID = 1
+
 		if sysRepo != nil {
 			user, err := sysRepo.GetUserByID(c.Request.Context(), session.TenantID, session.UserID)
 			if err != nil || user == nil || user.Status != 0 {
@@ -196,12 +162,9 @@ func AuthMiddleware(cache *db.HotCache, sysRepo *repositories.SQLiteSystemRepo) 
 			}
 		}
 
-		if session.TenantID <= 0 {
-			session.TenantID = 1
-		}
 		c.Set("user_id", session.UserID)
 		c.Set("username", session.Username)
-		c.Set("tenant_id", session.TenantID)
+		c.Set("tenant_id", int64(1))
 		c.Next()
 	}
 }
