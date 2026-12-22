@@ -191,9 +191,11 @@ func SignEdgeWebhookPayload(secret, tsStr, nonce string, rawBody []byte) string 
 }
 
 var allowedGo2RTCMediaPaths = map[string]struct{}{
-	"/api/ws":         {},
-	"/api/stream.mp4": {},
-	"/api/stream.flv": {},
+	"/api/ws":               {},
+	"/api/ws-flv":           {},
+	"/api/v1/stream/ws-flv": {},
+	"/api/stream.mp4":       {},
+	"/api/stream.flv":       {},
 }
 
 // SignGo2RTCMediaToken signs "<src>|<exp>" using HMAC-SHA256 for short-lived go2rtc proxy access.
@@ -284,6 +286,9 @@ func RewriteGo2RTCMediaURL(rawURL, publicBase, signSecret string, ttl time.Durat
 			}
 		}
 		u.Host = pu.Host
+		if u.Path == "/api/v1/stream/ws-flv" {
+			u.Path = "/api/ws-flv"
+		}
 		u.Path = strings.TrimRight(pu.Path, "/") + u.Path
 		u.RawPath = ""
 	}

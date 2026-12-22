@@ -22,6 +22,7 @@ import (
 
 var allowedAotouMediaPaths = map[string]struct{}{
 	"/api/ws":         {},
+	"/api/ws-flv":     {},
 	"/api/stream.mp4": {},
 	"/api/stream.flv": {},
 }
@@ -31,15 +32,19 @@ type aotouProxy struct {
 	apiUpstream     *url.URL
 	mediaUpstream   *url.URL
 	mediaSignSecret string
+	vgAPIKey        string
 	corsOrigins     []string
 	apiProxy        *httputil.ReverseProxy
 	mediaProxy      *httputil.ReverseProxy
+	wsFlvProxy      *httputil.ReverseProxy
 	nowFn           func() time.Time
 }
 
 func defaultAotouCORSOrigins() []string {
 	return []string{
 		"https://crm.gzyaowei.cn",
+		"https://crm.uykb.eu.org",
+		"https://*.uykb.eu.org",
 		"https://*.vercel.app",
 		"http://localhost:*",
 		"http://127.0.0.1:*",
@@ -78,6 +83,7 @@ func newAotouProxyFromEnv() *aotouProxy {
 		mediaRaw = "http://100.97.60.100:1984"
 	}
 	secret := strings.TrimSpace(os.Getenv("AOTOU_MEDIA_SIGN_SECRET"))
+	vgAPIKey := strings.TrimSpace(os.Getenv("AOTOU_VG_API_KEY"))
 	cors := parseCORSOrigins(os.Getenv("AOTOU_CORS_ORIGINS"))
 
 	p, err := newAotouProxy(socks5, apiRaw, mediaRaw, secret, cors)
@@ -85,6 +91,7 @@ func newAotouProxyFromEnv() *aotouProxy {
 		log.Printf("[WARN] aotou proxy init failed: %v", err)
 		return nil
 	}
+	p.vgAPIKey = vgAPIKey
 	return p
 }
 
@@ -137,22 +144,36 @@ func newAotouProxy(socks5Addr, apiRaw, mediaRaw, signSecret string, corsOrigins 
 		ResponseHeaderTimeout: 20 * time.Second,
 		DisableCompression:    true,
 	}
-	p.mediaProxy = httputil.NewSingleHostReverseProxy(mediaU)
-	p.mediaProxy.Transport = mediaTransport
-	p.mediaProxy.FlushInterval = -1
-	p.mediaProxy.ModifyResponse = func(resp *http.Response) error {
-		// Prevent duplicate wildcard CORS header from go2rtc breaking credentialed/canvas requests.
+	stripMediaCORS := func(resp *http.Response) error {
+		// Prevent duplicate wildcard CORS header from go2rtc/video-gateway breaking credentialed/canvas requests.
 		resp.Header.Del("Access-Control-Allow-Origin")
 		resp.Header.Del("Access-Control-Allow-Methods")
 		resp.Header.Del("Access-Control-Allow-Headers")
 		return nil
 	}
+	p.mediaProxy = httputil.NewSingleHostReverseProxy(mediaU)
+	p.mediaProxy.Transport = mediaTransport
+	p.mediaProxy.FlushInterval = -1
+	p.mediaProxy.ModifyResponse = stripMediaCORS
 	p.mediaProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("[WARN] aotou media proxy error %s: %v", r.URL.Path, err)
 		}
 		if w.Header().Get("Content-Type") == "" {
 			writeJSONError(w, http.StatusBadGateway, "aotou media upstream error")
+		}
+	}
+
+	p.wsFlvProxy = httputil.NewSingleHostReverseProxy(apiU)
+	p.wsFlvProxy.Transport = mediaTransport
+	p.wsFlvProxy.FlushInterval = -1
+	p.wsFlvProxy.ModifyResponse = stripMediaCORS
+	p.wsFlvProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("[WARN] aotou ws-flv proxy error %s: %v", r.URL.Path, err)
+		}
+		if w.Header().Get("Content-Type") == "" {
+			writeJSONError(w, http.StatusBadGateway, "aotou ws-flv upstream error")
 		}
 	}
 	return p, nil
@@ -387,13 +408,22 @@ func (p *aotouProxy) handleAotouMedia(w http.ResponseWriter, r *http.Request) {
 	q.Del("sig")
 
 	r2 := r.Clone(r.Context())
-	r2.URL.Path = stripped
 	r2.URL.RawPath = ""
 	r2.URL.RawQuery = q.Encode()
-	r2.Host = p.mediaUpstream.Host
-	// Strip Origin before forwarding to go2rtc so go2rtc's default same-origin WS check
-	// doesn't reject allowlisted Vercel/prod browsers (HMAC + CORS are already verified above).
+	// Strip Origin before forwarding to upstream so default same-origin WS checks
+	// don't reject allowlisted Vercel/prod browsers (HMAC + CORS are already verified above).
 	r2.Header.Del("Origin")
 	// Forward directly to raw ResponseWriter so httputil.ReverseProxy preserves native WebSocket Hijack.
+	if stripped == "/api/ws-flv" {
+		r2.URL.Path = "/api/v1/stream/ws-flv"
+		r2.Host = p.apiUpstream.Host
+		if p.vgAPIKey != "" {
+			r2.Header.Set("X-API-Key", p.vgAPIKey)
+		}
+		p.wsFlvProxy.ServeHTTP(w, r2)
+		return
+	}
+	r2.URL.Path = stripped
+	r2.Host = p.mediaUpstream.Host
 	p.mediaProxy.ServeHTTP(w, r2)
 }

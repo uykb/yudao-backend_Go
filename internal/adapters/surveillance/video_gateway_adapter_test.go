@@ -125,3 +125,91 @@ func TestVideoGatewayAdapterCoreFlow(t *testing.T) {
 		t.Fatalf("CaptureSnapshotBytes failed: err=%v len=%d ct=%q", err, len(jpeg), ct)
 	}
 }
+
+func TestVideoGatewayAdapterWSFlvAndPreferences(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/play/1":
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"channel_id":1,"channel_name":"大门口","stream_name":"factory_b_nvr1_ch01_sub","ws":"ws://100.97.60.100:1984/api/ws?src=factory_b_nvr1_ch01_sub","ws_flv":"ws://100.97.60.100:8080/api/v1/stream/ws-flv?src=factory_b_nvr1_ch01_sub","mp4":"http://100.97.60.100:1984/api/stream.mp4?src=factory_b_nvr1_ch01_sub"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/recordings/search":
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"count":1,"items":[{"track_id":"101","start_time":"2026-12-21T01:00:00Z","end_time":"2026-12-21T02:00:00Z"}]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/playback":
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"channel_id":1,"channel_name":"大门口","stream_name":"pb_ch1_flv","ws":"ws://100.97.60.100:1984/api/ws?src=pb_ch1_flv","ws_flv":"ws://100.97.60.100:8080/api/v1/stream/ws-flv?src=pb_ch1_flv","mp4":"http://100.97.60.100:1984/api/stream.mp4?src=pb_ch1_flv"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1700000000, 0)
+	ctx := context.Background()
+
+	// 1. Default preference picks jessibuca + normalizes /api/v1/stream/ws-flv -> /at-media/api/ws-flv
+	adapter, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret-key", "hmac-sec", "AOTOU", `{}`)
+	if err != nil {
+		t.Fatalf("NewVideoGatewayAdapter failed: %v", err)
+	}
+	adapter.nowFn = func() time.Time { return now }
+
+	prev, err := adapter.GetPreviewStream(ctx, "vg-1", 1, "wss")
+	if err != nil {
+		t.Fatalf("GetPreviewStream failed: %v", err)
+	}
+	if prev.PlayerMode != "jessibuca" || prev.Protocol != "wss" {
+		t.Fatalf("expected jessibuca/wss default, got %+v", prev)
+	}
+	if !strings.HasPrefix(prev.URL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws-flv?") || !strings.Contains(prev.URL, "src=factory_b_nvr1_ch01_sub") || !strings.Contains(prev.URL, "sig=") {
+		t.Fatalf("unexpected rewritten ws_flv url: %s", prev.URL)
+	}
+	if !strings.HasPrefix(prev.FallbackURL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws?") {
+		t.Fatalf("expected ws fallback url, got %s", prev.FallbackURL)
+	}
+
+	pb, err := adapter.GetPlaybackStream(ctx, "vg-1", now, now.Add(time.Hour), "wss")
+	if err != nil {
+		t.Fatalf("GetPlaybackStream failed: %v", err)
+	}
+	if pb.PlayerMode != "jessibuca" || !strings.HasPrefix(pb.URL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws-flv?") || !strings.HasPrefix(pb.FallbackURL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws?") {
+		t.Fatalf("unexpected playback jessibuca result: %+v", pb)
+	}
+
+	// 2. Explicit go2rtc-mse override
+	mseAdapter, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret-key", "hmac-sec", "AOTOU", `{"preferredPlayerMode":"go2rtc-mse"}`)
+	if err != nil {
+		t.Fatalf("NewVideoGatewayAdapter mse failed: %v", err)
+	}
+	mseAdapter.nowFn = func() time.Time { return now }
+	prevMSE, err := mseAdapter.GetPreviewStream(ctx, "vg-1", 1, "wss")
+	if err != nil {
+		t.Fatalf("GetPreviewStream mse failed: %v", err)
+	}
+	if prevMSE.PlayerMode != "go2rtc-mse" || !strings.HasPrefix(prevMSE.URL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws?") || !strings.HasPrefix(prevMSE.FallbackURL, "https://isc.gzyaowei.cn:18443/at-media/api/stream.mp4?") {
+		t.Fatalf("unexpected mse override result: %+v", prevMSE)
+	}
+
+	// 3. Explicit mp4 override
+	mp4Adapter, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret-key", "hmac-sec", "AOTOU", `{"preferredPlayerMode":"mp4"}`)
+	if err != nil {
+		t.Fatalf("NewVideoGatewayAdapter mp4 failed: %v", err)
+	}
+	mp4Adapter.nowFn = func() time.Time { return now }
+	prevMP4, err := mp4Adapter.GetPreviewStream(ctx, "vg-1", 1, "wss")
+	if err != nil {
+		t.Fatalf("GetPreviewStream mp4 failed: %v", err)
+	}
+	if prevMP4.PlayerMode != "mp4" || prevMP4.Protocol != "mp4" || !strings.HasPrefix(prevMP4.URL, "https://isc.gzyaowei.cn:18443/at-media/api/stream.mp4?") {
+		t.Fatalf("unexpected mp4 override result: %+v", prevMP4)
+	}
+	if !strings.HasPrefix(prevMP4.FallbackURL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws?") {
+		t.Fatalf("expected mp4 fallback to ws url, got %s", prevMP4.FallbackURL)
+	}
+
+	// 4. Direct RewriteGo2RTCMediaURL normalization check for /api/v1/stream/ws-flv
+	gotURL, err := RewriteGo2RTCMediaURL("ws://100.97.60.100:8080/api/v1/stream/ws-flv?src=camX", "https://isc.gzyaowei.cn:18443/at-media", "hmac-sec", 5*time.Minute, now)
+	if err != nil {
+		t.Fatalf("RewriteGo2RTCMediaURL failed: %v", err)
+	}
+	if !strings.HasPrefix(gotURL, "wss://isc.gzyaowei.cn:18443/at-media/api/ws-flv?") || !strings.Contains(gotURL, "src=camX") || !strings.Contains(gotURL, "exp=") || !strings.Contains(gotURL, "sig=") {
+		t.Fatalf("unexpected RewriteGo2RTCMediaURL output: %s", gotURL)
+	}
+}

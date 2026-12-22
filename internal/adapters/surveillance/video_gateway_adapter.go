@@ -200,6 +200,7 @@ type vgPlayResult struct {
 	WebRTC      string `json:"webrtc"`
 	MSE         string `json:"mse"`
 	WS          string `json:"ws"`
+	WSFlv       string `json:"ws_flv"`
 	MP4         string `json:"mp4"`
 }
 
@@ -411,11 +412,12 @@ func (a *VideoGatewayAdapter) GetOnlineStatus(ctx context.Context, cameraIndexCo
 	return out, nil
 }
 
-func (a *VideoGatewayAdapter) buildStreamResult(camCode, camName, streamName string, streamType int, rawWS, rawMP4, routeMode string, ttl time.Duration, seekMode string) (*domain.StreamURLResult, error) {
+func (a *VideoGatewayAdapter) buildStreamResult(camCode, camName, streamName string, streamType int, rawWS, rawMP4, rawWSFlv, routeMode string, ttl time.Duration, seekMode string) (*domain.StreamURLResult, error) {
 	base := a.selectMediaBase(routeMode)
 	now := a.nowFn()
 	wsURL := ""
 	mp4URL := ""
+	wsFlvURL := ""
 	var err error
 	if strings.TrimSpace(rawWS) != "" {
 		wsURL, err = RewriteGo2RTCMediaURL(rawWS, base, a.mediaSignSecret, ttl, now)
@@ -429,16 +431,47 @@ func (a *VideoGatewayAdapter) buildStreamResult(camCode, camName, streamName str
 			return nil, fmt.Errorf("rewrite go2rtc mp4 url: %w", err)
 		}
 	}
+	if strings.TrimSpace(rawWSFlv) != "" {
+		wsFlvURL, err = RewriteGo2RTCMediaURL(rawWSFlv, base, a.mediaSignSecret, ttl, now)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite go2rtc ws_flv url: %w", err)
+		}
+	}
+	pref := strings.ToLower(strings.TrimSpace(a.extra.PreferredPlayer))
 	playerMode := "go2rtc-mse"
 	protocol := "wss"
 	primaryURL := wsURL
 	fallbackURL := mp4URL
-	if strings.EqualFold(a.extra.PreferredPlayer, "mp4") && mp4URL != "" {
+	switch {
+	case pref == "mp4" && mp4URL != "":
 		playerMode = "mp4"
 		protocol = "mp4"
 		primaryURL = mp4URL
-		fallbackURL = wsURL
-	} else if primaryURL == "" && mp4URL != "" {
+		if wsURL != "" {
+			fallbackURL = wsURL
+		} else {
+			fallbackURL = wsFlvURL
+		}
+	case pref == "go2rtc-mse" && wsURL != "":
+		playerMode = "go2rtc-mse"
+		protocol = "wss"
+		primaryURL = wsURL
+		fallbackURL = mp4URL
+	case (pref == "" || pref == "jessibuca") && wsFlvURL != "":
+		playerMode = "jessibuca"
+		protocol = "wss"
+		primaryURL = wsFlvURL
+		if wsURL != "" {
+			fallbackURL = wsURL
+		} else {
+			fallbackURL = mp4URL
+		}
+	case wsURL != "":
+		playerMode = "go2rtc-mse"
+		protocol = "wss"
+		primaryURL = wsURL
+		fallbackURL = mp4URL
+	case mp4URL != "":
 		playerMode = "mp4"
 		protocol = "mp4"
 		primaryURL = mp4URL
@@ -487,7 +520,7 @@ func (a *VideoGatewayAdapter) GetPreviewStreamWithOptions(ctx context.Context, c
 	if err := a.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/play/%d?stream=%s", id, stream), nil, &play); err != nil {
 		return nil, err
 	}
-	return a.buildStreamResult(cameraIndexCode, play.ChannelName, play.StreamName, st, play.WS, play.MP4, opts.RouteMode, vgPreviewTTL, "")
+	return a.buildStreamResult(cameraIndexCode, play.ChannelName, play.StreamName, st, play.WS, play.MP4, play.WSFlv, opts.RouteMode, vgPreviewTTL, "")
 }
 
 func (a *VideoGatewayAdapter) GetPlaybackStream(ctx context.Context, cameraIndexCode string, beginTime, endTime time.Time, protocol string) (*domain.StreamURLResult, error) {
@@ -559,6 +592,7 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 		StartTime   string `json:"start_time"`
 		EndTime     string `json:"end_time"`
 		WS          string `json:"ws"`
+		WSFlv       string `json:"ws_flv"`
 		MP4         string `json:"mp4"`
 	}
 	pbReq := map[string]string{
@@ -568,7 +602,7 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 	if err := a.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/channels/%d/playback", id), pbReq, &pb); err != nil {
 		return nil, err
 	}
-	res, err := a.buildStreamResult(cameraIndexCode, pb.ChannelName, pb.StreamName, 1, pb.WS, pb.MP4, opts.RouteMode, vgPlaybackTTL, "refetch")
+	res, err := a.buildStreamResult(cameraIndexCode, pb.ChannelName, pb.StreamName, 1, pb.WS, pb.MP4, pb.WSFlv, opts.RouteMode, vgPlaybackTTL, "refetch")
 	if err != nil {
 		return nil, err
 	}
