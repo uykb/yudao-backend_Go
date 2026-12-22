@@ -4,9 +4,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -189,5 +191,112 @@ func TestAotouWSFlvProxyAndCORS(t *testing.T) {
 	}
 	if got := rw.Header().Get("Access-Control-Allow-Origin"); got != "https://crm.uykb.eu.org" {
 		t.Fatalf("expected upstream wildcard CORS stripped and echoed origin preserved, got %q", got)
+	}
+}
+
+func TestAotouMaxStreamsGuard(t *testing.T) {
+	// Env parsing and clamping
+	t.Setenv("AOTOU_MAX_STREAMS", "")
+	if got := newAotouProxyFromEnv(); got == nil || got.maxStreamCount() != 16 {
+		t.Fatalf("expected default maxStreams=16, got %v", got)
+	}
+	t.Setenv("AOTOU_MAX_STREAMS", "0")
+	if got := newAotouProxyFromEnv(); got == nil || got.maxStreamCount() != 1 {
+		t.Fatalf("expected clamped min maxStreams=1, got %v", got.maxStreamCount())
+	}
+	t.Setenv("AOTOU_MAX_STREAMS", "999")
+	if got := newAotouProxyFromEnv(); got == nil || got.maxStreamCount() != 64 {
+		t.Fatalf("expected clamped max maxStreams=64, got %v", got.maxStreamCount())
+	}
+	t.Setenv("AOTOU_MAX_STREAMS", "2")
+	if got := newAotouProxyFromEnv(); got == nil || got.maxStreamCount() != 2 {
+		t.Fatalf("expected maxStreams=2, got %v", got.maxStreamCount())
+	}
+
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	secret := "limit-test-secret"
+	now := time.Unix(1700000000, 0)
+	p, err := newAotouProxy("", upstream.URL, upstream.URL, secret, defaultAotouCORSOrigins())
+	if err != nil {
+		t.Fatalf("newAotouProxy failed: %v", err)
+	}
+	p.nowFn = func() time.Time { return now }
+	p.maxStreams = 2
+
+	srv := newSnapServer(config{token: "tok", allowedHost: "192.168.7.250:554", timeoutSec: 5, maxQueue: 1, defaultQuality: 3})
+	srv.aotou = p
+	h := srv.routes()
+
+	exp := now.Add(5 * time.Minute).Unix()
+	sig := signTestToken(secret, "cam1", exp)
+	streamPath := "/at-media/api/stream.mp4?src=cam1&exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rw := httptest.NewRecorder()
+			h.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, streamPath, nil))
+			codes[idx] = rw.Code
+		}(i)
+	}
+
+	// Wait until both streams are active in upstream
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for active streams")
+		}
+	}
+
+	// Health endpoint reflects live stream telemetry
+	rwHealth := httptest.NewRecorder()
+	h.ServeHTTP(rwHealth, httptest.NewRequest(http.MethodGet, "/_snap/health", nil))
+	var health map[string]any
+	if err := json.Unmarshal(rwHealth.Body.Bytes(), &health); err != nil {
+		t.Fatalf("invalid health json: %v", err)
+	}
+	if health["aotouActiveStreams"] != float64(2) || health["aotouMaxStreams"] != float64(2) {
+		t.Fatalf("expected active=2 max=2 in health, got %s", rwHealth.Body.String())
+	}
+
+	// 3rd concurrent stream is rejected with 429
+	rw3 := httptest.NewRecorder()
+	h.ServeHTTP(rw3, httptest.NewRequest(http.MethodGet, streamPath, nil))
+	if rw3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when stream limit reached, got %d body=%s", rw3.Code, rw3.Body.String())
+	}
+	if got := p.activeStreamCount(); got != 2 {
+		t.Fatalf("expected activeStreamCount to remain 2 after 429, got %d", got)
+	}
+
+	close(release)
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("stream %d expected 200, got %d", i, code)
+		}
+	}
+	if got := p.activeStreamCount(); got != 0 {
+		t.Fatalf("expected activeStreamCount back to 0, got %d", got)
+	}
+
+	// After release, new stream succeeds again
+	rw4 := httptest.NewRecorder()
+	h.ServeHTTP(rw4, httptest.NewRequest(http.MethodGet, streamPath, nil))
+	if rw4.Code != http.StatusOK {
+		t.Fatalf("expected 200 after streams released, got %d", rw4.Code)
 	}
 }

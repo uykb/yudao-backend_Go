@@ -3,8 +3,10 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -795,4 +797,195 @@ func TestSurveillanceHybridAI_MigrationSeedVLMConfigWebhookPatrolAndPrune(t *tes
 	require.True(t, os.IsNotExist(errUnrev))
 	_, errRev := os.Stat(revPath)
 	require.NoError(t, errRev)
+}
+
+func makeValidTestJPEG(size int) []byte {
+	if size < 16 {
+		size = 16
+	}
+	buf := bytes.Repeat([]byte{0x42}, size)
+	buf[0] = 0xFF
+	buf[1] = 0xD8
+	buf[2] = 0xFF
+	buf[3] = 0xE0
+	buf[len(buf)-2] = 0xFF
+	buf[len(buf)-1] = 0xD9
+	return buf
+}
+
+type iscVLMPipelineFixture struct {
+	env          *survTestEnv
+	ctx          context.Context
+	webhookToken string
+	camCode      string
+	ruleID       int64
+	vlmCalls     *atomic.Int32
+	snapCalls    *atomic.Int32
+	picCalls     *atomic.Int32
+	lastVLMBody  *atomic.Value
+}
+
+func setupISCVLMPipelineFixture(t *testing.T, dailyLimit int) *iscVLMPipelineFixture {
+	t.Helper()
+	env := setupSurveillanceTestEnv(t)
+	ctx := context.Background()
+	camCode := "11c6437069c842fe8ab6f3eba89fce5f"
+	webhookToken := "isc-opt-token-2026"
+	validJPEG := makeValidTestJPEG(8192)
+
+	var vlmCalls, snapCalls, picCalls atomic.Int32
+	var lastVLMBody atomic.Value
+	lastVLMBody.Store("")
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/pic") {
+			picCalls.Add(1)
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(validJPEG)
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" {
+			vlmCalls.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			lastVLMBody.Store(string(body))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"gemini-2.5-flash-lite","choices":[{"message":{"content":"{\"violation\":false,\"confidence\":0.95,\"reason\":\"画面正常无异常\"}"}}],"usage":{"prompt_tokens":900,"completion_tokens":18}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/artemis/api/video/v1/manualCapture":
+			snapCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"picUrl":"/pic?snap=1"}}`))
+		case "/artemis/api/eventService/v1/eventSubscriptionByEventTypes":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":null}`))
+		case "/artemis/api/eventService/v1/eventSubscriptionView":
+			_, _ = w.Write([]byte(`{"code":"0","msg":"success","data":{"detail":[]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(mockSrv.Close)
+
+	skEnc, err := hikvision.EncryptSecretHex("sk")
+	require.NoError(t, err)
+	pid, err := env.store.WriteQueryRowInt64(ctx, `
+		INSERT INTO surveillance_provider_config (tenant_id, provider_code, provider_name, factory_code, api_base_url, public_wss_url, app_key, app_secret_enc, is_default, status, deleted)
+		VALUES (1, 'isc', 'Test iSC Opt', 'ALL', ?, 'wss://isc.gzyaowei.cn:18443', 'ak', ?, 1, 0, 0) RETURNING id`, mockSrv.URL, skEnc)
+	require.NoError(t, err)
+	_, err = env.store.ExecWrite(ctx, `
+		INSERT INTO surveillance_camera (provider_id, factory_code, region_code, region_name, camera_index_code, camera_name, enabled, tenant_id, deleted)
+		VALUES (?, 'XINHE', 'R1', '12-1F(车间)', ?, '12栋卸货平台', 1, 1, 0)`, pid, camCode)
+	require.NoError(t, err)
+
+	var primaryID int64
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT id FROM surveillance_vlm_config WHERE role = 'PRIMARY' LIMIT 1`).Scan(&primaryID))
+	saveBody := fmt.Sprintf(`{"id":%d,"providerCode":"gemini","providerName":"Gemini Test","role":"PRIMARY","apiBaseUrl":"%s/v1","modelName":"gemini-2.5-flash-lite","apiKey":"secret-opt-key","mediaResolution":"medium","disableThinking":true,"timeoutSec":10,"maxConcurrency":2,"maxSnapshotKb":1536,"dailyCallLimit":%d,"enabled":true}`, primaryID, mockSrv.URL, dailyLimit)
+	reqSave := authReq(http.MethodPost, "/admin-api/surveillance/ai/vlm-config/save", bytes.NewBufferString(saveBody), env.token, "1")
+	reqSave.Header.Set("Content-Type", "application/json")
+	wSave := httptest.NewRecorder()
+	env.router.ServeHTTP(wSave, reqSave)
+	require.Equal(t, http.StatusOK, wSave.Code)
+	require.Contains(t, wSave.Body.String(), `"code":0`)
+
+	subBody := fmt.Sprintf(`{"providerId":%d,"eventDest":"http://192.168.8.111:18080/isc-event","subType":0,"eventTypes":[131585,131588,131591],"webhookToken":"%s"}`, pid, webhookToken)
+	reqSub := authReq(http.MethodPost, "/admin-api/surveillance/isc/subscription/sync", bytes.NewBufferString(subBody), env.token, "1")
+	reqSub.Header.Set("Content-Type", "application/json")
+	wSub := httptest.NewRecorder()
+	env.router.ServeHTTP(wSub, reqSub)
+	require.Equal(t, http.StatusOK, wSub.Code)
+	require.Contains(t, wSub.Body.String(), `"code":0`)
+
+	var ruleID int64
+	require.NoError(t, env.store.ReadDB.QueryRow(`SELECT id FROM surveillance_ai_rule WHERE rule_code = 'PILOT_DOCK_SAFETY' LIMIT 1`).Scan(&ruleID))
+
+	return &iscVLMPipelineFixture{
+		env:          env,
+		ctx:          ctx,
+		webhookToken: webhookToken,
+		camCode:      camCode,
+		ruleID:       ruleID,
+		vlmCalls:     &vlmCalls,
+		snapCalls:    &snapCalls,
+		picCalls:     &picCalls,
+		lastVLMBody:  &lastVLMBody,
+	}
+}
+
+func TestSurveillanceISCPipeline_NegativeCooldownSkipsSecondVLMCall(t *testing.T) {
+	fx := setupISCVLMPipelineFixture(t, 100)
+
+	postEvent := func(eventID string) {
+		payload := fmt.Sprintf(`{"method":"OnEventNotify","params":{"sendTime":"2026-12-22T10:00:00+08:00","events":[{"eventId":"%s","srcIndex":"%s","srcName":"12栋卸货平台","eventType":131588,"data":{"picUri":"/pic?ev=%s"}}]}}`, eventID, fx.camCode, eventID)
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/webhook/surveillance/isc-event?token="+fx.webhookToken, bytes.NewBufferString(payload))
+		req.Header.Set("Content-Type", "application/json")
+		fx.env.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), `"enqueued":1`)
+	}
+
+	// First event triggers snapshot + VLM (returns normal -> sets negative cooldown).
+	postEvent("ev-neg-1")
+	require.Eventually(t, func() bool {
+		return fx.env.handler.isInVLMNegativeCooldown(1, fx.ruleID, fx.camCode)
+	}, 3*time.Second, 30*time.Millisecond)
+	require.Equal(t, int32(1), fx.vlmCalls.Load())
+	require.Equal(t, int32(1), fx.picCalls.Load())
+
+	// Second event for same rule+camera within negative cooldown must be skipped without snapshot or VLM call.
+	postEvent("ev-neg-2")
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int32(1), fx.vlmCalls.Load())
+	require.Equal(t, int32(1), fx.picCalls.Load())
+	require.Equal(t, int32(0), fx.snapCalls.Load())
+}
+
+func TestSurveillanceISCPipeline_ExhaustedVLMBudgetSkipsSnapshotCapture(t *testing.T) {
+	fx := setupISCVLMPipelineFixture(t, 1)
+	// Mark PRIMARY daily budget as exhausted (1/1) in HotCache memory.
+	_, ok := fx.env.handler.tryConsumeVLMBudget(1, "PRIMARY", 1)
+	require.True(t, ok)
+
+	// Event with no inline snapshot and no picUri -> would call manualCapture if not short-circuited.
+	payload := fmt.Sprintf(`{"method":"OnEventNotify","params":{"sendTime":"2026-12-22T10:05:00+08:00","events":[{"eventId":"ev-budget-1","srcIndex":"%s","srcName":"12栋卸货平台","eventType":131588,"data":{}}]}}`, fx.camCode)
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodPost, "/webhook/surveillance/isc-event?token="+fx.webhookToken, bytes.NewBufferString(payload))
+	req.Header.Set("Content-Type", "application/json")
+	fx.env.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"enqueued":1`)
+
+	require.Eventually(t, func() bool {
+		_, warned := fx.env.cache.GetMemory("surv:vlm:budget_warn:1")
+		return warned
+	}, 3*time.Second, 30*time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+
+	require.Equal(t, int32(0), fx.snapCalls.Load())
+	require.Equal(t, int32(0), fx.picCalls.Load())
+	require.Equal(t, int32(0), fx.vlmCalls.Load())
+}
+
+func TestSurveillanceISCPipeline_InlineSnapshotSkipsRTSPCapture(t *testing.T) {
+	fx := setupISCVLMPipelineFixture(t, 100)
+	inlineJPEG := makeValidTestJPEG(8192)
+	inlineB64 := base64.StdEncoding.EncodeToString(inlineJPEG)
+
+	payload := fmt.Sprintf(`{"method":"OnEventNotify","params":{"sendTime":"2026-12-22T10:10:00+08:00","events":[{"eventId":"ev-inline-1","srcIndex":"%s","srcName":"12栋卸货平台","eventType":131588,"data":{"snapshotBase64":"%s","snapshotContentType":"image/jpeg"}}]}}`, fx.camCode, inlineB64)
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodPost, "/webhook/surveillance/isc-event?token="+fx.webhookToken, bytes.NewBufferString(payload))
+	req.Header.Set("Content-Type", "application/json")
+	fx.env.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"enqueued":1`)
+
+	require.Eventually(t, func() bool {
+		return fx.vlmCalls.Load() >= 1
+	}, 3*time.Second, 30*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+
+	require.Equal(t, int32(0), fx.snapCalls.Load())
+	require.Equal(t, int32(0), fx.picCalls.Load())
+	require.Contains(t, fx.lastVLMBody.Load().(string), inlineB64)
 }

@@ -143,7 +143,17 @@ func (s *snapServer) routes() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_ = json.NewEncoder(w).Encode(struct {
+			OK                 bool  `json:"ok"`
+			SnapInFlight       int32 `json:"snapInFlight"`
+			AotouActiveStreams int32 `json:"aotouActiveStreams"`
+			AotouMaxStreams    int32 `json:"aotouMaxStreams"`
+		}{
+			OK:                 true,
+			SnapInFlight:       s.inFlight.Load(),
+			AotouActiveStreams: s.aotou.activeStreamCount(),
+			AotouMaxStreams:    s.aotou.maxStreamCount(),
+		})
 	})
 	mux.HandleFunc("/_snap", s.handleSnap)
 	mux.HandleFunc("/isapi-event", s.handleISAPIEvent)

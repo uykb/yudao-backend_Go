@@ -17,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,8 @@ type aotouProxy struct {
 	mediaProxy      *httputil.ReverseProxy
 	wsFlvProxy      *httputil.ReverseProxy
 	nowFn           func() time.Time
+	maxStreams      int32
+	activeStreams   atomic.Int32
 }
 
 func defaultAotouCORSOrigins() []string {
@@ -92,6 +95,7 @@ func newAotouProxyFromEnv() *aotouProxy {
 		return nil
 	}
 	p.vgAPIKey = vgAPIKey
+	p.maxStreams = int32(envInt("AOTOU_MAX_STREAMS", 16, 1, 64))
 	return p
 }
 
@@ -111,6 +115,7 @@ func newAotouProxy(socks5Addr, apiRaw, mediaRaw, signSecret string, corsOrigins 
 		mediaSignSecret: strings.TrimSpace(signSecret),
 		corsOrigins:     corsOrigins,
 		nowFn:           time.Now,
+		maxStreams:      16,
 	}
 
 	dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -369,6 +374,20 @@ func (p *aotouProxy) handleAotouAPI(w http.ResponseWriter, r *http.Request) {
 	p.apiProxy.ServeHTTP(w, r2)
 }
 
+func (p *aotouProxy) activeStreamCount() int32 {
+	if p == nil {
+		return 0
+	}
+	return p.activeStreams.Load()
+}
+
+func (p *aotouProxy) maxStreamCount() int32 {
+	if p == nil {
+		return 0
+	}
+	return p.maxStreams
+}
+
 func (p *aotouProxy) handleAotouMedia(w http.ResponseWriter, r *http.Request) {
 	if p == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "aotou media proxy unavailable")
@@ -403,6 +422,14 @@ func (p *aotouProxy) handleAotouMedia(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
+
+	cur := p.activeStreams.Add(1)
+	if p.maxStreams > 0 && cur > p.maxStreams {
+		p.activeStreams.Add(-1)
+		writeJSONError(w, http.StatusTooManyRequests, "aotou media stream limit reached")
+		return
+	}
+	defer p.activeStreams.Add(-1)
 
 	q.Del("exp")
 	q.Del("sig")

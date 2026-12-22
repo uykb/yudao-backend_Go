@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -22,8 +23,9 @@ import (
 )
 
 const (
-	maxISAPIBodyBytes = 2 << 20 // 2 MiB (compatible with multipart alarms containing images; images are discarded in RAM)
-	maxISAPIPartBytes = 64 << 10
+	maxISAPIBodyBytes  = 2 << 20   // 2 MiB (compatible with multipart alarms containing images; oversized images are discarded in RAM)
+	maxISAPIPartBytes  = 64 << 10
+	maxInlineJPEGBytes = 512 << 10 // 512 KiB max inline alarm snapshot forwarded as base64
 )
 
 type cameraMapping struct {
@@ -47,6 +49,7 @@ type isapiRelay struct {
 	forwardToken string
 	cameraMap    map[string]cameraMapping
 	debounce     time.Duration
+	vmdDebounce  time.Duration
 	client       *http.Client
 
 	mu       sync.Mutex
@@ -58,12 +61,19 @@ func newISAPIRelayFromEnv() *isapiRelay {
 	forwardToken := strings.TrimSpace(os.Getenv("ISAPI_FORWARD_TOKEN"))
 	camMap := parseCameraMap(os.Getenv("ISAPI_CAMERA_MAP"))
 	debounceSec := envInt("ISAPI_DEBOUNCE_SEC", 20, 5, 120)
-	return newISAPIRelay(forwardURL, forwardToken, camMap, time.Duration(debounceSec)*time.Second)
+	vmdDebounceSec := envInt("ISAPI_VMD_DEBOUNCE_SEC", 60, 15, 300)
+	rl := newISAPIRelay(forwardURL, forwardToken, camMap, time.Duration(debounceSec)*time.Second)
+	rl.vmdDebounce = time.Duration(vmdDebounceSec) * time.Second
+	return rl
 }
 
 func newISAPIRelay(forwardURL, forwardToken string, camMap map[string]cameraMapping, debounce time.Duration) *isapiRelay {
 	if debounce <= 0 {
 		debounce = 20 * time.Second
+	}
+	vmdDebounce := debounce
+	if vmdDebounce < 60*time.Second {
+		vmdDebounce = 60 * time.Second
 	}
 	if camMap == nil {
 		camMap = map[string]cameraMapping{}
@@ -73,6 +83,7 @@ func newISAPIRelay(forwardURL, forwardToken string, camMap map[string]cameraMapp
 		forwardToken: strings.TrimSpace(forwardToken),
 		cameraMap:    camMap,
 		debounce:     debounce,
+		vmdDebounce:  vmdDebounce,
 		client: &http.Client{
 			Timeout: 8 * time.Second,
 		},
@@ -126,6 +137,11 @@ func mapISAPIEventType(raw string) (int, bool) {
 }
 
 func extractAlertXML(contentType string, body []byte) ([]byte, bool) {
+	xmlBytes, _, ok := extractAlertXMLAndImage(contentType, body)
+	return xmlBytes, ok
+}
+
+func extractAlertXMLAndImage(contentType string, body []byte) (xmlBytes []byte, jpegBytes []byte, ok bool) {
 	if mediaType, params, err := mime.ParseMediaType(contentType); err == nil && strings.HasPrefix(strings.ToLower(mediaType), "multipart/") {
 		boundary := params["boundary"]
 		if boundary != "" {
@@ -135,22 +151,40 @@ func extractAlertXML(contentType string, body []byte) ([]byte, bool) {
 				if pErr != nil {
 					break
 				}
-				pt := strings.ToLower(part.Header.Get("Content-Type"))
-				// Only buffer text/xml/empty parts; discard image/binary parts directly.
-				if pt != "" && !strings.Contains(pt, "xml") && !strings.Contains(pt, "text") {
+				pt := strings.ToLower(strings.TrimSpace(part.Header.Get("Content-Type")))
+				if pt == "" || strings.Contains(pt, "xml") || strings.Contains(pt, "text") {
+					if xmlBytes == nil {
+						data, _ := io.ReadAll(io.LimitReader(part, maxISAPIPartBytes))
+						if xmlSlice, found := sliceEventNotificationAlert(data); found {
+							xmlBytes = xmlSlice
+						}
+					} else {
+						_, _ = io.Copy(io.Discard, part)
+					}
+					_ = part.Close()
+				} else if jpegBytes == nil && (strings.Contains(pt, "image/jpeg") || strings.Contains(pt, "image/jpg")) {
+					data, _ := io.ReadAll(io.LimitReader(part, maxInlineJPEGBytes+1))
+					if len(data) >= minJPEGBytes && len(data) <= maxInlineJPEGBytes && data[0] == 0xFF && data[1] == 0xD8 {
+						jpegBytes = data
+					} else {
+						_, _ = io.Copy(io.Discard, part)
+					}
+					_ = part.Close()
+				} else {
 					_, _ = io.Copy(io.Discard, part)
 					_ = part.Close()
-					continue
 				}
-				data, _ := io.ReadAll(io.LimitReader(part, maxISAPIPartBytes))
-				_ = part.Close()
-				if xmlSlice, ok := sliceEventNotificationAlert(data); ok {
-					return xmlSlice, true
+				if xmlBytes != nil && jpegBytes != nil {
+					break
 				}
+			}
+			if xmlBytes != nil {
+				return xmlBytes, jpegBytes, true
 			}
 		}
 	}
-	return sliceEventNotificationAlert(body)
+	xmlSlice, found := sliceEventNotificationAlert(body)
+	return xmlSlice, nil, found
 }
 
 func sliceEventNotificationAlert(data []byte) ([]byte, bool) {
@@ -167,13 +201,18 @@ func sliceEventNotificationAlert(data []byte) ([]byte, bool) {
 }
 
 func parseISAPIAlert(contentType string, body []byte) (*isapiEventAlert, bool) {
-	xmlBytes, ok := extractAlertXML(contentType, body)
+	alert, _, ok := parseISAPIAlertWithImage(contentType, body)
+	return alert, ok
+}
+
+func parseISAPIAlertWithImage(contentType string, body []byte) (*isapiEventAlert, []byte, bool) {
+	xmlBytes, jpegBytes, ok := extractAlertXMLAndImage(contentType, body)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	var alert isapiEventAlert
 	if err := xml.Unmarshal(xmlBytes, &alert); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	alert.IPAddress = strings.TrimSpace(alert.IPAddress)
 	alert.ChannelID = strings.TrimSpace(alert.ChannelID)
@@ -183,7 +222,7 @@ func parseISAPIAlert(contentType string, body []byte) (*isapiEventAlert, bool) {
 	alert.EventType = strings.TrimSpace(alert.EventType)
 	alert.EventState = strings.TrimSpace(alert.EventState)
 	alert.EventDescription = strings.TrimSpace(alert.EventDescription)
-	return &alert, true
+	return &alert, jpegBytes, true
 }
 
 func resolveRemoteIP(r *http.Request, alertIP string) string {
@@ -223,14 +262,28 @@ func (rl *isapiRelay) lookupCamera(ip, dynCh, ch string) (cameraMapping, string,
 }
 
 func (rl *isapiRelay) allowSend(key string, now time.Time) bool {
+	return rl.allowSendWithTTL(key, rl.debounce, now)
+}
+
+func (rl *isapiRelay) allowSendWithTTL(key string, ttl time.Duration, now time.Time) bool {
+	if ttl <= 0 {
+		ttl = rl.debounce
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if prev, ok := rl.lastSent[key]; ok && now.Sub(prev) < rl.debounce {
+	if prev, ok := rl.lastSent[key]; ok && now.Sub(prev) < ttl {
 		return false
 	}
 	rl.lastSent[key] = now
 	if len(rl.lastSent) > 256 {
-		cutoff := now.Add(-rl.debounce * 2)
+		maxTTL := rl.debounce
+		if rl.vmdDebounce > maxTTL {
+			maxTTL = rl.vmdDebounce
+		}
+		if ttl > maxTTL {
+			maxTTL = ttl
+		}
+		cutoff := now.Add(-maxTTL * 2)
 		for k, ts := range rl.lastSent {
 			if ts.Before(cutoff) {
 				delete(rl.lastSent, k)
@@ -268,7 +321,7 @@ func (s *snapServer) handleISAPIEvent(w http.ResponseWriter, r *http.Request) {
 		writeISAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
 		return
 	}
-	alert, ok := parseISAPIAlert(r.Header.Get("Content-Type"), body)
+	alert, jpegBytes, ok := parseISAPIAlertWithImage(r.Header.Get("Content-Type"), body)
 	if !ok {
 		writeISAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
 		return
@@ -288,8 +341,12 @@ func (s *snapServer) handleISAPIEvent(w http.ResponseWriter, r *http.Request) {
 		writeISAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true})
 		return
 	}
+	ttl := s.relay.debounce
+	if iscType == 131331 && s.relay.vmdDebounce > 0 {
+		ttl = s.relay.vmdDebounce
+	}
 	debounceKey := cam.Code + ":" + strconv.Itoa(iscType)
-	if !s.relay.allowSend(debounceKey, time.Now()) {
+	if !s.relay.allowSendWithTTL(debounceKey, ttl, time.Now()) {
 		writeISAPIJSON(w, http.StatusOK, map[string]any{"ok": true, "debounced": true})
 		return
 	}
@@ -303,6 +360,16 @@ func (s *snapServer) handleISAPIEvent(w http.ResponseWriter, r *http.Request) {
 	if srcName == "" {
 		srcName = alert.ChannelName
 	}
+	eventData := map[string]any{
+		"source":       "hik-isapi",
+		"remoteIp":     remoteIP,
+		"channel":      chUsed,
+		"rawEventType": alert.EventType,
+	}
+	if len(jpegBytes) > 0 {
+		eventData["snapshotBase64"] = base64.StdEncoding.EncodeToString(jpegBytes)
+		eventData["snapshotContentType"] = "image/jpeg"
+	}
 	payload := map[string]any{
 		"method": "OnEventNotify",
 		"params": map[string]any{
@@ -314,12 +381,7 @@ func (s *snapServer) handleISAPIEvent(w http.ResponseWriter, r *http.Request) {
 					"srcName":    srcName,
 					"eventType":  iscType,
 					"happenTime": happenTime,
-					"data": map[string]any{
-						"source":       "hik-isapi",
-						"remoteIp":     remoteIP,
-						"channel":      chUsed,
-						"rawEventType": alert.EventType,
-					},
+					"data":       eventData,
 				},
 			},
 		},

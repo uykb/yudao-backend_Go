@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,23 +27,30 @@ import (
 )
 
 const (
-	defaultPublicBaseURL  = "https://crm.gzyaowei.cn"
-	defaultISCRelayDest   = "http://192.168.8.111:18080/isc-event"
-	survVLMBudgetCacheTTL = 36 * time.Hour
-	survISCStatsCacheTTL  = 36 * time.Hour
-	survPatrolLastTTL     = 7 * 24 * time.Hour
+	defaultPublicBaseURL         = "https://crm.gzyaowei.cn"
+	defaultISCRelayDest          = "http://192.168.8.111:18080/isc-event"
+	survISCEventInlineMaxBody    = 1 << 20 // 1 MiB (allows optional base64-encoded JPEG <= 512 KiB raw)
+	survVLMNegCooldownDefaultSec = 90
+	survVLMNegCooldownMaxSec     = 120
+	survInlineSnapMinBytes       = 4096
+	survInlineSnapMaxBytes       = 512 << 10
+	survVLMBudgetCacheTTL        = 36 * time.Hour
+	survISCStatsCacheTTL         = 36 * time.Hour
+	survPatrolLastTTL            = 7 * 24 * time.Hour
 )
 
 type iscEventTask struct {
-	TenantID   int64
-	ProviderID int64
-	EventID    string
-	SrcIndex   string
-	SrcName    string
-	EventType  int
-	HappenTime string
-	PicURI     string
-	RawJSON    string
+	TenantID          int64
+	ProviderID        int64
+	EventID           string
+	SrcIndex          string
+	SrcName           string
+	EventType         int
+	HappenTime        string
+	PicURI            string
+	InlineSnapshot    []byte
+	InlineContentType string
+	RawJSON           string
 }
 
 type iscRuntimeCounters struct {
@@ -220,6 +228,36 @@ func (h *SurveillanceHandler) getVLMTodayCalls(tenantID int64, role string) int 
 	}
 	n, _ := strconv.Atoi(strings.TrimSpace(raw))
 	return n
+}
+
+func (h *SurveillanceHandler) hasRemainingVLMBudget(tenantID int64, role string, limit int) bool {
+	return limit <= 0 || h.getVLMTodayCalls(tenantID, role) < limit
+}
+
+func (h *SurveillanceHandler) vlmNegCooldownKey(tenantID, ruleID int64, camCode string) string {
+	return fmt.Sprintf("surv:vlm:neg_cool:%d:%d:%s", tenantID, ruleID, camCode)
+}
+
+func (h *SurveillanceHandler) isInVLMNegativeCooldown(tenantID, ruleID int64, camCode string) bool {
+	if h.cache == nil {
+		return false
+	}
+	_, exists := h.cache.GetMemory(h.vlmNegCooldownKey(tenantID, ruleID, camCode))
+	return exists
+}
+
+func (h *SurveillanceHandler) claimVLMNegativeCooldown(tenantID, ruleID int64, camCode string, ruleCooldownSec int) {
+	if h.cache == nil {
+		return
+	}
+	sec := survVLMNegCooldownDefaultSec
+	if ruleCooldownSec > 0 && ruleCooldownSec < survVLMNegCooldownDefaultSec {
+		sec = ruleCooldownSec
+	}
+	if sec > survVLMNegCooldownMaxSec {
+		sec = survVLMNegCooldownMaxSec
+	}
+	h.cache.SetMemory(h.vlmNegCooldownKey(tenantID, ruleID, camCode), "1", time.Duration(sec)*time.Second)
 }
 
 func (h *SurveillanceHandler) tryConsumeVLMBudget(tenantID int64, role string, limit int) (int, bool) {
@@ -1252,8 +1290,8 @@ func (h *SurveillanceHandler) WebhookISCEvent(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "msg": "invalid isc webhook token"})
 		return
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, survISCEventMaxBody+1))
-	if err != nil || len(rawBody) > survISCEventMaxBody {
+	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, survISCEventInlineMaxBody+1))
+	if err != nil || len(rawBody) > survISCEventInlineMaxBody {
 		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "msg": "invalid event payload size"})
 		return
 	}
@@ -1281,24 +1319,41 @@ func (h *SurveillanceHandler) WebhookISCEvent(c *gin.Context) {
 	enqueued := 0
 	for _, ev := range env.Params.Events {
 		picURI := ""
+		var inlineSnap []byte
+		inlineCT := ""
 		if len(ev.Data) > 0 {
 			var d struct {
-				PicURI string `json:"picUri"`
-				PicURL string `json:"picUrl"`
+				PicURI              string `json:"picUri"`
+				PicURL              string `json:"picUrl"`
+				SnapshotBase64      string `json:"snapshotBase64"`
+				SnapshotContentType string `json:"snapshotContentType"`
 			}
 			_ = json.Unmarshal(ev.Data, &d)
 			picURI = firstNonEmptyStr(d.PicURI, d.PicURL)
+			if rawB64 := strings.TrimSpace(d.SnapshotBase64); rawB64 != "" {
+				if decoded, decErr := base64.StdEncoding.DecodeString(rawB64); decErr == nil &&
+					len(decoded) >= survInlineSnapMinBytes && len(decoded) <= survInlineSnapMaxBytes &&
+					decoded[0] == 0xFF && decoded[1] == 0xD8 {
+					inlineSnap = decoded
+					inlineCT = strings.TrimSpace(d.SnapshotContentType)
+					if inlineCT == "" {
+						inlineCT = "image/jpeg"
+					}
+				}
+			}
 		}
 		task := iscEventTask{
-			TenantID:   tenantID,
-			ProviderID: providerID,
-			EventID:    strings.TrimSpace(ev.EventID),
-			SrcIndex:   strings.TrimSpace(ev.SrcIndex),
-			SrcName:    strings.TrimSpace(ev.SrcName),
-			EventType:  ev.EventType,
-			HappenTime: strings.TrimSpace(ev.HappenTime),
-			PicURI:     strings.TrimSpace(picURI),
-			RawJSON:    string(ev.Data),
+			TenantID:          tenantID,
+			ProviderID:        providerID,
+			EventID:           strings.TrimSpace(ev.EventID),
+			SrcIndex:          strings.TrimSpace(ev.SrcIndex),
+			SrcName:           strings.TrimSpace(ev.SrcName),
+			EventType:         ev.EventType,
+			HappenTime:        strings.TrimSpace(ev.HappenTime),
+			PicURI:            strings.TrimSpace(picURI),
+			InlineSnapshot:    inlineSnap,
+			InlineContentType: inlineCT,
+			RawJSON:           string(ev.Data),
 		}
 		select {
 		case h.iscEventCh <- task:
@@ -1369,11 +1424,30 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 		if h.isInCooldown(task.TenantID, r.ID, task.SrcIndex) {
 			continue
 		}
+		if r.TriggerMode != "ISC_EVENT" && r.VLMVerifyEnabled && h.isInVLMNegativeCooldown(task.TenantID, r.ID, task.SrcIndex) {
+			continue
+		}
 		matched = append(matched, r)
 	}
 	if len(matched) == 0 {
 		log.Printf("[INFO] Surveillance iSC event ignored (no active rule/cooldown): eventType=%d srcIndex=%s srcName=%s",
 			task.EventType, task.SrcIndex, task.SrcName)
+		return
+	}
+
+	primaryCfg, primaryKey, vlmCfgErr := h.loadActiveVLMConfig(ctx, task.TenantID, "PRIMARY")
+	allNeedVLM := vlmCfgErr == nil
+	for _, r := range matched {
+		if r.TriggerMode == "ISC_EVENT" || !r.VLMVerifyEnabled {
+			allNeedVLM = false
+			break
+		}
+	}
+	if allNeedVLM && !h.hasRemainingVLMBudget(task.TenantID, "PRIMARY", primaryCfg.DailyCallLimit) {
+		if h.cache == nil || h.cache.SetNXMemory(fmt.Sprintf("surv:vlm:budget_warn:%d", task.TenantID), "1", 10*time.Minute) {
+			log.Printf("[WARN] Surveillance VLM daily budget exhausted (tenant=%d limit=%d), skipping snapshot capture for cam=%s",
+				task.TenantID, primaryCfg.DailyCallLimit, task.SrcIndex)
+		}
 		return
 	}
 
@@ -1389,9 +1463,15 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 		task.TenantID, task.SrcIndex).Scan(&camMeta.FactoryCode, &camMeta.RegionCode)
 
 	// Fetch snapshot once across all matched rules for this event.
+	// Priority: 1) inline JPEG from edge relay -> 2) event PicURI download -> 3) live captureCameraBytes (RTSP /_snap).
 	var imgBytes []byte
 	contentType := "image/jpeg"
-	if _, provider, pErr := h.buildProviderByID(ctx, task.TenantID, pid); pErr == nil {
+	if len(task.InlineSnapshot) >= survInlineSnapMinBytes {
+		imgBytes = task.InlineSnapshot
+		if strings.TrimSpace(task.InlineContentType) != "" {
+			contentType = strings.TrimSpace(task.InlineContentType)
+		}
+	} else if _, provider, pErr := h.buildProviderByID(ctx, task.TenantID, pid); pErr == nil {
 		if task.PicURI != "" {
 			if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
 				if b, ct, dErr := ext.DownloadSnapshotBytes(ctx, task.PicURI); dErr == nil {
@@ -1406,7 +1486,6 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 		}
 	}
 
-	primaryCfg, primaryKey, vlmCfgErr := h.loadActiveVLMConfig(ctx, task.TenantID, "PRIMARY")
 	for _, r := range matched {
 		if r.TriggerMode != "ISC_EVENT" && r.VLMVerifyEnabled && vlmCfgErr == nil && len(imgBytes) == 0 {
 			log.Printf("[WARN] Surveillance iSC event snapshot empty, falling back to direct alert: rule=%s cam=%s eventType=%d",
@@ -1432,6 +1511,7 @@ func (h *SurveillanceHandler) processISCEventTask(parentCtx context.Context, tas
 			finalV = t2
 		}
 		if !finalV.Violation || finalV.Confidence < r.ConfidenceThreshold {
+			h.claimVLMNegativeCooldown(task.TenantID, r.ID, task.SrcIndex, r.CooldownSeconds)
 			log.Printf("[INFO] Surveillance iSC event VLM filtered normal: rule=%s cam=%s eventType=%d violation=%v conf=%.2f reason=%s",
 				r.RuleCode, task.SrcIndex, task.EventType, finalV.Violation, finalV.Confidence, finalV.Reason)
 			h.bumpISCRuntimeCounters(task.TenantID, task.ProviderID, 0, 1, 0, "")
