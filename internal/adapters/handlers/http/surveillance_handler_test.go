@@ -989,3 +989,79 @@ func TestSurveillanceISCPipeline_InlineSnapshotSkipsRTSPCapture(t *testing.T) {
 	require.Equal(t, int32(0), fx.picCalls.Load())
 	require.Contains(t, fx.lastVLMBody.Load().(string), inlineB64)
 }
+
+func TestSurveillancePlaybackSkipSearchAndAIAlertTracking(t *testing.T) {
+	env := setupSurveillanceTestEnv(t)
+	ctx := context.Background()
+
+	var searchCalls, playbackCalls atomic.Int32
+	var lastStreamIdx atomic.Int32
+	vgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/recordings/search":
+			searchCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"count":1,"items":[{"track_id":"101","start_time":"2026-12-21T01:00:00Z","end_time":"2026-12-21T02:00:00Z"}]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/playback":
+			playbackCalls.Add(1)
+			idx := lastStreamIdx.Add(1)
+			sn := fmt.Sprintf("pb_vg1_%d", idx)
+			_, _ = fmt.Fprintf(w, `{"code":200,"msg":"success","data":{"channel_id":1,"channel_name":"鳌头大门口","stream_name":"%s","ws":"ws://100.97.60.100:1984/api/ws?src=%s","ws_flv":"ws://100.97.60.100:8080/api/v1/stream/ws-flv?src=%s","mp4":"http://100.97.60.100:1984/api/stream.mp4?src=%s"}}`, sn, sn, sn, sn)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/playback/"):
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"stopped":true}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer vgSrv.Close()
+
+	skEnc, err := hikvision.EncryptSecretHex("vg-secret")
+	require.NoError(t, err)
+	pid, err := env.store.WriteQueryRowInt64(ctx, `
+		INSERT INTO surveillance_provider_config (tenant_id, provider_code, provider_name, factory_code, api_base_url, public_wss_url, app_key, app_secret_enc, extra_config_json, is_default, status, deleted)
+		VALUES (1, 'video_gateway', '鳌头VG测试', 'AOTOU', ?, 'https://isc.gzyaowei.cn:18443/at-media', '', ?, '{"preferredPlayerMode":"jessibuca"}', 0, 0, 0) RETURNING id`, vgSrv.URL, skEnc)
+	require.NoError(t, err)
+	_, err = env.store.ExecWrite(ctx, `
+		INSERT INTO surveillance_camera (provider_id, factory_code, region_code, region_name, camera_index_code, camera_name, enabled, tenant_id, deleted)
+		VALUES (?, 'AOTOU', 'AOTOU_NVR_1', '鳌头NVR1', 'vg-1', '鳌头大门口', 1, 1, 0)`, pid)
+	require.NoError(t, err)
+
+	// 1. POST /stream/playback with skipSegmentSearch: true skips recordings/search and tracks session
+	pbBody := fmt.Sprintf(`{"providerId":%d,"cameraIndexCode":"vg-1","beginTime":"2026-12-21 09:00:00","endTime":"2026-12-21 10:00:00","skipSegmentSearch":true}`, pid)
+	pbReq := authReq(http.MethodPost, "/admin-api/surveillance/stream/playback", bytes.NewBufferString(pbBody), env.token, "1")
+	pbReq.Header.Set("Content-Type", "application/json")
+	wPB := httptest.NewRecorder()
+	env.router.ServeHTTP(wPB, pbReq)
+	require.Equal(t, http.StatusOK, wPB.Code)
+	require.Contains(t, wPB.Body.String(), `"streamName":"pb_vg1_1"`)
+	require.Equal(t, int32(0), searchCalls.Load())
+	require.Equal(t, int32(1), playbackCalls.Load())
+
+	env.handler.pbMu.Lock()
+	entry, tracked := env.handler.pbSessions["pb_vg1_1"]
+	env.handler.pbMu.Unlock()
+	require.True(t, tracked)
+	require.Equal(t, pid, entry.ProviderID)
+	require.Equal(t, "vg-1", entry.CameraIndexCode)
+
+	// 2. GET /ai/alert/playback tracks the alert playback session (replacing previous stream for same cam)
+	alertID, err := env.store.WriteQueryRowInt64(ctx, `
+		INSERT INTO surveillance_ai_alert (tenant_id, source_type, factory_code, camera_index_code, camera_name, rule_type, rule_name, alert_level, alert_time, deleted)
+		VALUES (1, 'CLOUD_VLM_PATROL', 'AOTOU', 'vg-1', '鳌头大门口', 'SMOKING', '禁烟', 'HIGH', '2026-12-21 09:30:00', 0) RETURNING id`)
+	require.NoError(t, err)
+
+	wAlertPB := httptest.NewRecorder()
+	env.router.ServeHTTP(wAlertPB, authReq(http.MethodGet, fmt.Sprintf("/admin-api/surveillance/ai/alert/playback?id=%d", alertID), nil, env.token, "1"))
+	require.Equal(t, http.StatusOK, wAlertPB.Code)
+	require.Contains(t, wAlertPB.Body.String(), `"streamName":"pb_vg1_2"`)
+
+	env.handler.pbMu.Lock()
+	alertEntry, alertTracked := env.handler.pbSessions["pb_vg1_2"]
+	_, oldStillTracked := env.handler.pbSessions["pb_vg1_1"]
+	env.handler.pbMu.Unlock()
+	require.True(t, alertTracked, "expected GetAIAlertPlayback to track pb_vg1_2")
+	require.False(t, oldStillTracked, "expected previous stream pb_vg1_1 for same camera to be evicted")
+	require.Equal(t, int64(1), alertEntry.TenantID)
+	require.Equal(t, pid, alertEntry.ProviderID)
+	require.Equal(t, "vg-1", alertEntry.CameraIndexCode)
+	require.Equal(t, "pb_vg1_2", alertEntry.StreamName)
+}

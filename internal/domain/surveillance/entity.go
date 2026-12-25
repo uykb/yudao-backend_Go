@@ -124,10 +124,11 @@ type PreviewOptions struct {
 
 // PlaybackOptions carries optional parameters for historical playback stream requests.
 type PlaybackOptions struct {
-	Protocol       string `json:"protocol"`
-	RecordLocation *int   `json:"recordLocation"`
-	LockType       *int   `json:"lockType"`
-	RouteMode      string `json:"routeMode"`
+	Protocol          string `json:"protocol"`
+	RecordLocation    *int   `json:"recordLocation"`
+	LockType          *int   `json:"lockType"`
+	RouteMode         string `json:"routeMode"`
+	SkipSegmentSearch bool   `json:"skipSegmentSearch"`
 }
 
 // StreamURLResult describes a preview or playback stream descriptor consumed by VideoPlayerTile.
@@ -150,6 +151,7 @@ type StreamURLResult struct {
 	EndUTC          string            `json:"endUtc,omitempty"`
 	RecordLocation  int               `json:"recordLocation"`
 	RouteMode       string            `json:"routeMode,omitempty"`
+	EmptyReason     string            `json:"emptyReason,omitempty"`
 	Segments        []PlaybackSegment `json:"segments,omitempty"`
 }
 

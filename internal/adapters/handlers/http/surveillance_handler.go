@@ -1706,14 +1706,15 @@ func (h *SurveillanceHandler) GetPreviewStream(c *gin.Context) {
 func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 	tenantID := getTenantID(c)
 	var req struct {
-		ProviderID      int64  `json:"providerId"`
-		CameraIndexCode string `json:"cameraIndexCode"`
-		BeginTime       string `json:"beginTime"`
-		EndTime         string `json:"endTime"`
-		Protocol        string `json:"protocol"`
-		RecordLocation  *int   `json:"recordLocation"`
-		LockType        *int   `json:"lockType"`
-		RouteMode       string `json:"routeMode"`
+		ProviderID        int64  `json:"providerId"`
+		CameraIndexCode   string `json:"cameraIndexCode"`
+		BeginTime         string `json:"beginTime"`
+		EndTime           string `json:"endTime"`
+		Protocol          string `json:"protocol"`
+		RecordLocation    *int   `json:"recordLocation"`
+		LockType          *int   `json:"lockType"`
+		RouteMode         string `json:"routeMode"`
+		SkipSegmentSearch bool   `json:"skipSegmentSearch"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
@@ -1735,22 +1736,43 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 		return
 	}
 
-	pid, camName, _ := h.lookupCameraMeta(c.Request.Context(), tenantID, req.ProviderID, code)
-	_, provider, err := h.buildProviderByID(c.Request.Context(), tenantID, pid)
+	pbCtx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
+	defer cancel()
+
+	pid, camName, _ := h.lookupCameraMeta(pbCtx, tenantID, req.ProviderID, code)
+	_, provider, err := h.buildProviderByID(pbCtx, tenantID, pid)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": err.Error(), "data": nil})
 		return
 	}
 	var streamRes *domain.StreamURLResult
 	if ext, ok := provider.(domain.SurveillanceExtendedProvider); ok {
-		streamRes, err = ext.GetPlaybackStreamWithOptions(c.Request.Context(), code, begin, end, domain.PlaybackOptions{
-			Protocol:       req.Protocol,
-			RecordLocation: req.RecordLocation,
-			LockType:       req.LockType,
-			RouteMode:      req.RouteMode,
+		streamRes, err = ext.GetPlaybackStreamWithOptions(pbCtx, code, begin, end, domain.PlaybackOptions{
+			Protocol:          req.Protocol,
+			RecordLocation:    req.RecordLocation,
+			LockType:          req.LockType,
+			RouteMode:         req.RouteMode,
+			SkipSegmentSearch: req.SkipSegmentSearch,
 		})
 	} else {
-		streamRes, err = provider.GetPlaybackStream(c.Request.Context(), code, begin, end, req.Protocol)
+		streamRes, err = provider.GetPlaybackStream(pbCtx, code, begin, end, req.Protocol)
+	}
+	if c.Request.Context().Err() != nil {
+		if streamRes != nil && strings.TrimSpace(streamRes.StreamName) != "" {
+			sn := strings.TrimSpace(streamRes.StreamName)
+			go func(p domain.SurveillanceProvider, streamName string) {
+				ctrl, ok := p.(domain.SurveillancePlaybackControlProvider)
+				if !ok {
+					return
+				}
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stopCancel()
+				if stopErr := ctrl.StopPlayback(stopCtx, streamName); stopErr != nil {
+					log.Printf("[WARN] orphan playback stop failed (providerId=%d stream=%s): %v", pid, streamName, stopErr)
+				}
+			}(provider, sn)
+		}
+		return
 	}
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 500, "msg": err.Error(), "data": nil})
@@ -2433,9 +2455,12 @@ func (h *SurveillanceHandler) GetAIAlertPlayback(c *gin.Context) {
 	var stream *domain.StreamURLResult
 	pid, _, _ := h.lookupCameraMeta(c.Request.Context(), tenantID, 0, alert.CameraIndexCode)
 	if _, provider, pErr := h.buildProviderByID(c.Request.Context(), tenantID, pid); pErr == nil {
-		if s, sErr := provider.GetPlaybackStream(c.Request.Context(), alert.CameraIndexCode, begin, end, "wss"); sErr == nil {
+		if s, sErr := provider.GetPlaybackStream(c.Request.Context(), alert.CameraIndexCode, begin, end, "wss"); sErr == nil && s != nil {
 			s.CameraName = alert.CameraName
 			stream = s
+			if strings.TrimSpace(stream.StreamName) != "" {
+				h.trackPlaybackSession(c.Request.Context(), tenantID, pid, alert.CameraIndexCode, stream.StreamName)
+			}
 		}
 	}
 

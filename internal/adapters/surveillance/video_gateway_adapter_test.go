@@ -213,3 +213,117 @@ func TestVideoGatewayAdapterWSFlvAndPreferences(t *testing.T) {
 		t.Fatalf("unexpected RewriteGo2RTCMediaURL output: %s", gotURL)
 	}
 }
+
+func TestVideoGatewayAdapterPlaybackSkipSearchMaxResultsAndEmptyReason(t *testing.T) {
+	if sharedVGHTTPClient.Timeout != 20*time.Second {
+		t.Fatalf("expected sharedVGHTTPClient.Timeout=20s, got %v", sharedVGHTTPClient.Timeout)
+	}
+	tr, ok := sharedVGHTTPClient.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("expected ResponseHeaderTimeout=15s, got %+v", sharedVGHTTPClient.Transport)
+	}
+
+	var searchCalls, playbackCalls int
+	var lastMaxResults float64
+	emptySearch := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/recordings/search":
+			searchCalls++
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if v, ok := req["max_results"].(float64); ok {
+				lastMaxResults = v
+			}
+			if emptySearch {
+				_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"count":0,"items":[]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"count":1,"items":[{"track_id":"101","start_time":"2026-12-21T01:00:00Z","end_time":"2026-12-21T02:00:00Z"}]}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/playback":
+			playbackCalls++
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"channel_id":1,"channel_name":"大门口","stream_name":"pb_ch1_fast","ws":"ws://100.97.60.100:1984/api/ws?src=pb_ch1_fast","ws_flv":"ws://100.97.60.100:8080/api/v1/stream/ws-flv?src=pb_ch1_fast","mp4":"http://100.97.60.100:1984/api/stream.mp4?src=pb_ch1_fast"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1700000000, 0)
+	ctx := context.Background()
+
+	// 1. max_results == 200 when search runs
+	adapter, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret-key", "hmac-sec", "AOTOU", `{"preferredPlayerMode":"jessibuca"}`)
+	if err != nil {
+		t.Fatalf("NewVideoGatewayAdapter failed: %v", err)
+	}
+	adapter.nowFn = func() time.Time { return now }
+
+	pb, err := adapter.GetPlaybackStreamWithOptions(ctx, "vg-1", now, now.Add(time.Hour), domain.PlaybackOptions{Protocol: "wss"})
+	if err != nil {
+		t.Fatalf("GetPlaybackStreamWithOptions failed: %v", err)
+	}
+	if searchCalls != 1 || playbackCalls != 1 {
+		t.Fatalf("expected 1 search and 1 playback call, got search=%d playback=%d", searchCalls, playbackCalls)
+	}
+	if lastMaxResults != 200 {
+		t.Fatalf("expected max_results=200, got %v", lastMaxResults)
+	}
+	if pb.EmptyReason != "" {
+		t.Fatalf("expected empty EmptyReason when recordings exist, got %q", pb.EmptyReason)
+	}
+
+	// 2. SkipSegmentSearch: true skips recordings/search and calls playback directly
+	searchCalls, playbackCalls = 0, 0
+	pbFast, err := adapter.GetPlaybackStreamWithOptions(ctx, "vg-1", now, now.Add(time.Hour), domain.PlaybackOptions{
+		Protocol:          "wss",
+		SkipSegmentSearch: true,
+	})
+	if err != nil {
+		t.Fatalf("GetPlaybackStreamWithOptions skip search failed: %v", err)
+	}
+	if searchCalls != 0 || playbackCalls != 1 {
+		t.Fatalf("expected 0 search and 1 playback call on SkipSegmentSearch=true, got search=%d playback=%d", searchCalls, playbackCalls)
+	}
+	if pbFast.StreamName != "pb_ch1_fast" || pbFast.PlayerMode != "jessibuca" {
+		t.Fatalf("unexpected fast playback result: %+v", pbFast)
+	}
+
+	// 3. No recordings -> EmptyReason == "NO_RECORDING" and PlayerMode reflects adapter config
+	emptySearch = true
+	cases := []struct {
+		name      string
+		extraJSON string
+		wantMode  string
+		wantProto string
+	}{
+		{name: "jessibuca configured", extraJSON: `{"preferredPlayerMode":"jessibuca"}`, wantMode: "jessibuca", wantProto: "wss"},
+		{name: "default empty config", extraJSON: `{}`, wantMode: "jessibuca", wantProto: "wss"},
+		{name: "mp4 configured", extraJSON: `{"preferredPlayerMode":"mp4"}`, wantMode: "mp4", wantProto: "mp4"},
+		{name: "go2rtc-mse configured", extraJSON: `{"preferredPlayerMode":"go2rtc-mse"}`, wantMode: "go2rtc-mse", wantProto: "wss"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			searchCalls, playbackCalls = 0, 0
+			a, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret-key", "hmac-sec", "AOTOU", tc.extraJSON)
+			if err != nil {
+				t.Fatalf("NewVideoGatewayAdapter failed: %v", err)
+			}
+			a.nowFn = func() time.Time { return now }
+			res, err := a.GetPlaybackStreamWithOptions(ctx, "vg-1", now, now.Add(time.Hour), domain.PlaybackOptions{Protocol: "wss"})
+			if err != nil {
+				t.Fatalf("GetPlaybackStreamWithOptions empty failed: %v", err)
+			}
+			if searchCalls != 1 || playbackCalls != 0 {
+				t.Fatalf("expected 1 search and 0 playback calls, got search=%d playback=%d", searchCalls, playbackCalls)
+			}
+			if res.EmptyReason != "NO_RECORDING" {
+				t.Fatalf("expected EmptyReason=NO_RECORDING, got %q", res.EmptyReason)
+			}
+			if res.PlayerMode != tc.wantMode || res.Protocol != tc.wantProto {
+				t.Fatalf("expected mode/proto=%s/%s, got %s/%s", tc.wantMode, tc.wantProto, res.PlayerMode, res.Protocol)
+			}
+		})
+	}
+}

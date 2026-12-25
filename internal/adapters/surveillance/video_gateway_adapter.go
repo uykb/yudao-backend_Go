@@ -26,12 +26,12 @@ const (
 
 // sharedVGHTTPClient reuses connections across per-camera provider instances to avoid FD leaks.
 var sharedVGHTTPClient = &http.Client{
-	Timeout: 25 * time.Second,
+	Timeout: 20 * time.Second,
 	Transport: &http.Transport{
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
-		ResponseHeaderTimeout: 20 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
 	},
 }
 
@@ -523,6 +523,19 @@ func (a *VideoGatewayAdapter) GetPreviewStreamWithOptions(ctx context.Context, c
 	return a.buildStreamResult(cameraIndexCode, play.ChannelName, play.StreamName, st, play.WS, play.MP4, play.WSFlv, opts.RouteMode, vgPreviewTTL, "")
 }
 
+func (a *VideoGatewayAdapter) preferredPlayerMode() string {
+	switch strings.ToLower(strings.TrimSpace(a.extra.PreferredPlayer)) {
+	case "mp4":
+		return "mp4"
+	case "go2rtc-mse":
+		return "go2rtc-mse"
+	case "jessibuca", "":
+		return "jessibuca"
+	default:
+		return "go2rtc-mse"
+	}
+}
+
 func (a *VideoGatewayAdapter) GetPlaybackStream(ctx context.Context, cameraIndexCode string, beginTime, endTime time.Time, protocol string) (*domain.StreamURLResult, error) {
 	return a.GetPlaybackStreamWithOptions(ctx, cameraIndexCode, beginTime, endTime, domain.PlaybackOptions{Protocol: protocol})
 }
@@ -534,55 +547,64 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 	}
 	bUTC := beginTime.UTC().Format(time.RFC3339)
 	eUTC := endTime.UTC().Format(time.RFC3339)
-
-	var searchRes struct {
-		Count int `json:"count"`
-		Items []struct {
-			TrackID   string `json:"track_id"`
-			StartTime string `json:"start_time"`
-			EndTime   string `json:"end_time"`
-		} `json:"items"`
-	}
-	searchReq := map[string]any{
-		"start_time":  bUTC,
-		"end_time":    eUTC,
-		"max_results": 40,
-	}
-	if err := a.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/channels/%d/recordings/search", id), searchReq, &searchRes); err != nil {
-		return nil, err
-	}
 	loc := db.ShanghaiLoc()
-	segments := make([]domain.PlaybackSegment, 0, len(searchRes.Items))
-	for _, it := range searchRes.Items {
-		btLocal := it.StartTime
-		etLocal := it.EndTime
-		if t, perr := time.Parse(time.RFC3339, it.StartTime); perr == nil {
-			btLocal = t.In(loc).Format("2006-01-02 15:04:05")
+
+	var segments []domain.PlaybackSegment
+	if !opts.SkipSegmentSearch {
+		var searchRes struct {
+			Count int `json:"count"`
+			Items []struct {
+				TrackID   string `json:"track_id"`
+				StartTime string `json:"start_time"`
+				EndTime   string `json:"end_time"`
+			} `json:"items"`
 		}
-		if t, perr := time.Parse(time.RFC3339, it.EndTime); perr == nil {
-			etLocal = t.In(loc).Format("2006-01-02 15:04:05")
+		searchReq := map[string]any{
+			"start_time":  bUTC,
+			"end_time":    eUTC,
+			"max_results": 200,
 		}
-		segments = append(segments, domain.PlaybackSegment{
-			BeginTime: btLocal,
-			EndTime:   etLocal,
-			BeginUTC:  it.StartTime,
-			EndUTC:    it.EndTime,
-		})
-	}
-	if len(segments) == 0 {
-		return &domain.StreamURLResult{
-			CameraIndexCode: cameraIndexCode,
-			ProviderCode:    a.Code(),
-			PlayerMode:      "go2rtc-mse",
-			Protocol:        "wss",
-			SeekMode:        "refetch",
-			BeginTime:       beginTime.In(loc).Format("2006-01-02 15:04:05"),
-			EndTime:         endTime.In(loc).Format("2006-01-02 15:04:05"),
-			BeginUTC:        bUTC,
-			EndUTC:          eUTC,
-			RecordLocation:  1,
-			Segments:        segments,
-		}, nil
+		if err := a.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/channels/%d/recordings/search", id), searchReq, &searchRes); err != nil {
+			return nil, err
+		}
+		segments = make([]domain.PlaybackSegment, 0, len(searchRes.Items))
+		for _, it := range searchRes.Items {
+			btLocal := it.StartTime
+			etLocal := it.EndTime
+			if t, perr := time.Parse(time.RFC3339, it.StartTime); perr == nil {
+				btLocal = t.In(loc).Format("2006-01-02 15:04:05")
+			}
+			if t, perr := time.Parse(time.RFC3339, it.EndTime); perr == nil {
+				etLocal = t.In(loc).Format("2006-01-02 15:04:05")
+			}
+			segments = append(segments, domain.PlaybackSegment{
+				BeginTime: btLocal,
+				EndTime:   etLocal,
+				BeginUTC:  it.StartTime,
+				EndUTC:    it.EndTime,
+			})
+		}
+		if len(segments) == 0 {
+			pm := a.preferredPlayerMode()
+			proto := "wss"
+			if pm == "mp4" {
+				proto = "mp4"
+			}
+			return &domain.StreamURLResult{
+				CameraIndexCode: cameraIndexCode,
+				ProviderCode:    a.Code(),
+				PlayerMode:      pm,
+				Protocol:        proto,
+				SeekMode:        "refetch",
+				BeginTime:       beginTime.In(loc).Format("2006-01-02 15:04:05"),
+				EndTime:         endTime.In(loc).Format("2006-01-02 15:04:05"),
+				BeginUTC:        bUTC,
+				EndUTC:          eUTC,
+				RecordLocation:  1,
+				EmptyReason:     "NO_RECORDING",
+				Segments:        segments,
+			}, nil
+		}
 	}
 
 	var pb struct {
