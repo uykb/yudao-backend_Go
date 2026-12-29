@@ -73,8 +73,6 @@ yw-attendance-engine/
 │   └── systemd/
 │       ├── yw-attendance.service              # 主服务 systemd 单元（CAP_NET_BIND_SERVICE 绑定 :80/:443）
 │       └── litestream.service                 # Litestream 伴生增量同步 systemd 单元
-├── scripts/
-│   └── migrate_pg_to_sqlite.py                # 历史 PostgreSQL -> SQLite 迁移工具（跳过 crm_*、软删 CRM 菜单）
 ├── internal/
 │   ├── domain/
 │   │   ├── attendance/                        # 纯内存考勤领域：工号前缀(a/x)、班次规则、Calculator 状态机、Recalculate 服务
@@ -86,7 +84,6 @@ yw-attendance-engine/
 │       ├── repositories/                      # SQLite 仓储实现（is_manual_modified = 1 保护 + 仓储单测）
 │       └── feishu/client.go                   # 飞书开放平台与群机器人卡片客户端
 ├── .env.example                               # 环境变量模板（SQLite + R2 备份配置）
-├── CONTEXT.md                                 # 项目上下文工程基线文档
 ├── go.mod / go.sum                            # Go 1.26 纯 Go 依赖（核心驱动 modernc.org/sqlite）
 └── README.md                                  # 本文档
 ```
