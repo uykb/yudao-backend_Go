@@ -414,4 +414,20 @@ func TestVideoGatewayAdapterWallClockZDecoupledSearchAndSnap(t *testing.T) {
 	if gotPBReq["start_time"] != "2026-12-29T02:49:00Z" {
 		t.Fatalf("expected true UTC playback start, got %+v", gotPBReq)
 	}
+	if _, hasSpeed := gotPBReq["speed"]; hasSpeed {
+		t.Fatalf("expected speed omitted at 1x, got %+v", gotPBReq)
+	}
+
+	// 3. Explicit speed=4 forwards speed to /playback
+	_, err = a.GetPlaybackStreamWithOptions(context.Background(), "vg-1", reqStart, dayEnd, domain.PlaybackOptions{
+		Protocol:          "wss",
+		SkipSegmentSearch: true,
+		Speed:             4,
+	})
+	if err != nil {
+		t.Fatalf("GetPlaybackStreamWithOptions speed=4 failed: %v", err)
+	}
+	if sp, ok := gotPBReq["speed"].(float64); !ok || sp != 4 {
+		t.Fatalf("expected speed=4 forwarded, got %+v", gotPBReq)
+	}
 }

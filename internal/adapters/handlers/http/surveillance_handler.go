@@ -1715,8 +1715,9 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 		LockType          *int   `json:"lockType"`
 		RouteMode         string `json:"routeMode"`
 		SkipSegmentSearch bool   `json:"skipSegmentSearch"`
-		SearchBeginTime   string `json:"searchBeginTime"`
-		SearchEndTime     string `json:"searchEndTime"`
+		SearchBeginTime   string  `json:"searchBeginTime"`
+		SearchEndTime     string  `json:"searchEndTime"`
+		Speed             float64 `json:"speed"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
@@ -1773,6 +1774,7 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 			SkipSegmentSearch: req.SkipSegmentSearch,
 			SearchBeginTime:   searchBeginPtr,
 			SearchEndTime:     searchEndPtr,
+			Speed:             req.Speed,
 		})
 	} else {
 		streamRes, err = provider.GetPlaybackStream(pbCtx, code, begin, end, req.Protocol)

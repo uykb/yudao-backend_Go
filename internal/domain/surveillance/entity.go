@@ -133,6 +133,7 @@ type PlaybackOptions struct {
 	SkipSegmentSearch bool       `json:"skipSegmentSearch"`
 	SearchBeginTime   *time.Time `json:"searchBeginTime,omitempty"`
 	SearchEndTime     *time.Time `json:"searchEndTime,omitempty"`
+	Speed             float64    `json:"speed,omitempty"`
 }
 
 // StreamURLResult describes a preview or playback stream descriptor consumed by VideoPlayerTile.

@@ -711,9 +711,12 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 		WSFlv       string `json:"ws_flv"`
 		MP4         string `json:"mp4"`
 	}
-	pbReq := map[string]string{
+	pbReq := map[string]any{
 		"start_time": bWire,
 		"end_time":   eWire,
+	}
+	if opts.Speed > 0 && opts.Speed != 1 {
+		pbReq["speed"] = opts.Speed
 	}
 	if err := a.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/channels/%d/playback", id), pbReq, &pb); err != nil {
 		return nil, err
