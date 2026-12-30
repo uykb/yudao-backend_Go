@@ -73,9 +73,15 @@ func parseCORSOrigins(raw string) []string {
 }
 
 func newAotouProxyFromEnv() *aotouProxy {
-	socks5 := strings.TrimSpace(os.Getenv("AOTOU_SOCKS5_ADDR"))
-	if socks5 == "" {
+	rawSocks5 := strings.TrimSpace(os.Getenv("AOTOU_SOCKS5_ADDR"))
+	var socks5 string
+	switch strings.ToLower(rawSocks5) {
+	case "":
 		socks5 = "127.0.0.1:1055"
+	case "direct", "none", "off":
+		socks5 = ""
+	default:
+		socks5 = rawSocks5
 	}
 	apiRaw := strings.TrimSpace(os.Getenv("AOTOU_API_UPSTREAM"))
 	if apiRaw == "" {

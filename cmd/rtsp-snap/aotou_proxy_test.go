@@ -300,3 +300,35 @@ func TestAotouMaxStreamsGuard(t *testing.T) {
 		t.Fatalf("expected 200 after streams released, got %d", rw4.Code)
 	}
 }
+
+func TestAotouDirectModeSkipsSOCKS5(t *testing.T) {
+	called := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("direct-ok"))
+	}))
+	defer upstream.Close()
+
+	for _, val := range []string{"direct", "DIRECT", "none", "off"} {
+		t.Run(val, func(t *testing.T) {
+			called = false
+			t.Setenv("AOTOU_SOCKS5_ADDR", val)
+			t.Setenv("AOTOU_API_UPSTREAM", upstream.URL)
+			t.Setenv("AOTOU_MEDIA_UPSTREAM", upstream.URL)
+			t.Setenv("AOTOU_MEDIA_SIGN_SECRET", "direct-secret")
+			p := newAotouProxyFromEnv()
+			if p == nil {
+				t.Fatal("expected non-nil proxy")
+			}
+			if p.socks5Addr != "" {
+				t.Fatalf("expected empty socks5Addr for %q, got %q", val, p.socks5Addr)
+			}
+			rw := httptest.NewRecorder()
+			p.apiProxy.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			if rw.Code != http.StatusOK || !called || rw.Body.String() != "direct-ok" {
+				t.Fatalf("direct proxy failed: code=%d called=%v body=%q", rw.Code, called, rw.Body.String())
+			}
+		})
+	}
+}

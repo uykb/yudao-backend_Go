@@ -1715,6 +1715,8 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 		LockType          *int   `json:"lockType"`
 		RouteMode         string `json:"routeMode"`
 		SkipSegmentSearch bool   `json:"skipSegmentSearch"`
+		SearchBeginTime   string `json:"searchBeginTime"`
+		SearchEndTime     string `json:"searchEndTime"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "参数格式错误: " + err.Error(), "data": nil})
@@ -1736,6 +1738,22 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 		return
 	}
 
+	var searchBeginPtr, searchEndPtr *time.Time
+	if strings.TrimSpace(req.SearchBeginTime) != "" || strings.TrimSpace(req.SearchEndTime) != "" {
+		sb, sErr := parseSurvTime(req.SearchBeginTime)
+		if sErr != nil {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "searchBeginTime 格式非法", "data": nil})
+			return
+		}
+		se, sErr := parseSurvTime(req.SearchEndTime)
+		if sErr != nil || !se.After(sb) {
+			c.JSON(http.StatusOK, gin.H{"code": 400, "msg": "searchEndTime 必须晚于 searchBeginTime", "data": nil})
+			return
+		}
+		searchBeginPtr = &sb
+		searchEndPtr = &se
+	}
+
 	pbCtx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
 	defer cancel()
 
@@ -1753,6 +1771,8 @@ func (h *SurveillanceHandler) GetPlaybackStream(c *gin.Context) {
 			LockType:          req.LockType,
 			RouteMode:         req.RouteMode,
 			SkipSegmentSearch: req.SkipSegmentSearch,
+			SearchBeginTime:   searchBeginPtr,
+			SearchEndTime:     searchEndPtr,
 		})
 	} else {
 		streamRes, err = provider.GetPlaybackStream(pbCtx, code, begin, end, req.Protocol)

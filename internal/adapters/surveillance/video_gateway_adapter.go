@@ -36,10 +36,46 @@ var sharedVGHTTPClient = &http.Client{
 }
 
 type videoGatewayExtraConfig struct {
-	LanMediaURL        string            `json:"lanMediaUrl"`
-	PreferredPlayer    string            `json:"preferredPlayerMode"`
-	NVRAliases         map[string]string `json:"nvrAliases"`
-	SyncIncludeSub     *bool             `json:"syncIncludeSubStream"`
+	LanMediaURL     string            `json:"lanMediaUrl"`
+	PreferredPlayer string            `json:"preferredPlayerMode"`
+	NVRAliases      map[string]string `json:"nvrAliases"`
+	SyncIncludeSub  *bool             `json:"syncIncludeSubStream"`
+	WallClockZ      *bool             `json:"wallClockZ"`
+}
+
+func (a *VideoGatewayAdapter) useWallClockZ() bool {
+	return a.extra.WallClockZ == nil || *a.extra.WallClockZ
+}
+
+// formatVGTime formats timestamps for Hikvision DS-8864N-R8(C) NVR APIs.
+// When wallClockZ is enabled (default), China local wall-clock time is formatted with a literal 'Z'
+// suffix instead of true UTC to match the NVR firmware's clock convention.
+func formatVGTime(t time.Time, loc *time.Location, wallClockZ bool) string {
+	if wallClockZ {
+		return t.In(loc).Format("2006-01-02T15:04:05Z")
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func parseVGTime(raw string, loc *time.Location, wallClockZ bool) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if wallClockZ {
+		trimmed := strings.TrimSuffix(strings.TrimSuffix(s, "Z"), "z")
+		for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05"} {
+			if t, err := time.ParseInLocation(layout, trimmed, loc); err == nil {
+				return t, nil
+			}
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.In(loc), nil
+		}
+		return time.Time{}, fmt.Errorf("invalid wall-clock time: %q", raw)
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.In(loc), nil
 }
 
 // VideoGatewayAdapter connects yw-attendance-engine to an external video-gateway + go2rtc instance
@@ -545,11 +581,25 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	bUTC := beginTime.UTC().Format(time.RFC3339)
-	eUTC := endTime.UTC().Format(time.RFC3339)
 	loc := db.ShanghaiLoc()
+	wc := a.useWallClockZ()
+
+	searchBegin := beginTime
+	searchEnd := endTime
+	if opts.SearchBeginTime != nil && opts.SearchEndTime != nil && opts.SearchEndTime.After(*opts.SearchBeginTime) {
+		searchBegin = *opts.SearchBeginTime
+		searchEnd = *opts.SearchEndTime
+	}
+	playBegin := beginTime
+	playEnd := endTime
 
 	var segments []domain.PlaybackSegment
+	type parsedSeg struct {
+		start time.Time
+		end   time.Time
+	}
+	var parsedSegs []parsedSeg
+
 	if !opts.SkipSegmentSearch {
 		var searchRes struct {
 			Count int `json:"count"`
@@ -560,22 +610,28 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 			} `json:"items"`
 		}
 		searchReq := map[string]any{
-			"start_time":  bUTC,
-			"end_time":    eUTC,
-			"max_results": 200,
+			"start_time":  formatVGTime(searchBegin, loc, wc),
+			"end_time":    formatVGTime(searchEnd, loc, wc),
+			"max_results": 2000,
 		}
 		if err := a.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/channels/%d/recordings/search", id), searchReq, &searchRes); err != nil {
 			return nil, err
 		}
 		segments = make([]domain.PlaybackSegment, 0, len(searchRes.Items))
+		parsedSegs = make([]parsedSeg, 0, len(searchRes.Items))
 		for _, it := range searchRes.Items {
 			btLocal := it.StartTime
 			etLocal := it.EndTime
-			if t, perr := time.Parse(time.RFC3339, it.StartTime); perr == nil {
-				btLocal = t.In(loc).Format("2006-01-02 15:04:05")
+			st, stErr := parseVGTime(it.StartTime, loc, wc)
+			if stErr == nil {
+				btLocal = st.Format("2006-01-02 15:04:05")
 			}
-			if t, perr := time.Parse(time.RFC3339, it.EndTime); perr == nil {
-				etLocal = t.In(loc).Format("2006-01-02 15:04:05")
+			et, etErr := parseVGTime(it.EndTime, loc, wc)
+			if etErr == nil {
+				etLocal = et.Format("2006-01-02 15:04:05")
+			}
+			if stErr == nil && etErr == nil && et.After(st) {
+				parsedSegs = append(parsedSegs, parsedSeg{start: st, end: et})
 			}
 			segments = append(segments, domain.PlaybackSegment{
 				BeginTime: btLocal,
@@ -596,16 +652,54 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 				PlayerMode:      pm,
 				Protocol:        proto,
 				SeekMode:        "refetch",
-				BeginTime:       beginTime.In(loc).Format("2006-01-02 15:04:05"),
-				EndTime:         endTime.In(loc).Format("2006-01-02 15:04:05"),
-				BeginUTC:        bUTC,
-				EndUTC:          eUTC,
+				BeginTime:       playBegin.In(loc).Format("2006-01-02 15:04:05"),
+				EndTime:         playEnd.In(loc).Format("2006-01-02 15:04:05"),
+				BeginUTC:        formatVGTime(playBegin, loc, wc),
+				EndUTC:          formatVGTime(playEnd, loc, wc),
 				RecordLocation:  1,
 				EmptyReason:     "NO_RECORDING",
 				Segments:        segments,
 			}, nil
 		}
+
+		// If the requested play window falls into a gap or past the last recorded segment,
+		// snap to the nearest earlier segment (60s before its end, clamped to [start, end)).
+		if len(parsedSegs) > 0 {
+			overlaps := false
+			for _, ps := range parsedSegs {
+				if ps.start.Before(playEnd) && ps.end.After(playBegin) {
+					overlaps = true
+					break
+				}
+			}
+			if !overlaps {
+				target := parsedSegs[len(parsedSegs)-1]
+				hasCandidate := false
+				for _, ps := range parsedSegs {
+					if ps.start.Before(playEnd) {
+						if !hasCandidate || ps.end.After(target.end) {
+							target = ps
+							hasCandidate = true
+						}
+					}
+				}
+				snapped := target.end.Add(-60 * time.Second)
+				if snapped.Before(target.start) {
+					snapped = target.start
+				}
+				if !snapped.Before(target.end) {
+					snapped = target.start
+				}
+				playBegin = snapped
+				if !playEnd.After(playBegin) {
+					playEnd = target.end
+				}
+			}
+		}
 	}
+
+	bWire := formatVGTime(playBegin, loc, wc)
+	eWire := formatVGTime(playEnd, loc, wc)
 
 	var pb struct {
 		ChannelID   int    `json:"channel_id"`
@@ -618,8 +712,8 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 		MP4         string `json:"mp4"`
 	}
 	pbReq := map[string]string{
-		"start_time": bUTC,
-		"end_time":   eUTC,
+		"start_time": bWire,
+		"end_time":   eWire,
 	}
 	if err := a.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/v1/channels/%d/playback", id), pbReq, &pb); err != nil {
 		return nil, err
@@ -628,10 +722,10 @@ func (a *VideoGatewayAdapter) GetPlaybackStreamWithOptions(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	res.BeginTime = beginTime.In(loc).Format("2006-01-02 15:04:05")
-	res.EndTime = endTime.In(loc).Format("2006-01-02 15:04:05")
-	res.BeginUTC = bUTC
-	res.EndUTC = eUTC
+	res.BeginTime = playBegin.In(loc).Format("2006-01-02 15:04:05")
+	res.EndTime = playEnd.In(loc).Format("2006-01-02 15:04:05")
+	res.BeginUTC = bWire
+	res.EndUTC = eWire
 	res.RecordLocation = 1
 	res.Segments = segments
 	return res, nil

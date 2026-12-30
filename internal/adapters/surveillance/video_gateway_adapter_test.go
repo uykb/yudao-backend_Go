@@ -267,8 +267,8 @@ func TestVideoGatewayAdapterPlaybackSkipSearchMaxResultsAndEmptyReason(t *testin
 	if searchCalls != 1 || playbackCalls != 1 {
 		t.Fatalf("expected 1 search and 1 playback call, got search=%d playback=%d", searchCalls, playbackCalls)
 	}
-	if lastMaxResults != 200 {
-		t.Fatalf("expected max_results=200, got %v", lastMaxResults)
+	if lastMaxResults != 2000 {
+		t.Fatalf("expected max_results=2000, got %v", lastMaxResults)
 	}
 	if pb.EmptyReason != "" {
 		t.Fatalf("expected empty EmptyReason when recordings exist, got %q", pb.EmptyReason)
@@ -325,5 +325,93 @@ func TestVideoGatewayAdapterPlaybackSkipSearchMaxResultsAndEmptyReason(t *testin
 				t.Fatalf("expected mode/proto=%s/%s, got %s/%s", tc.wantMode, tc.wantProto, res.PlayerMode, res.Protocol)
 			}
 		})
+	}
+}
+
+func TestVideoGatewayAdapterWallClockZDecoupledSearchAndSnap(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	var gotSearchReq, gotPBReq map[string]any
+	var returnSegs []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/recordings/search":
+			_ = json.NewDecoder(r.Body).Decode(&gotSearchReq)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"msg":  "success",
+				"data": map[string]any{"count": len(returnSegs), "items": returnSegs},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channels/1/playback":
+			_ = json.NewDecoder(r.Body).Decode(&gotPBReq)
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"channel_id":1,"channel_name":"模房","stream_name":"pb_wc","ws":"ws://10.77.0.2:1984/api/ws?src=pb_wc","ws_flv":"ws://10.77.0.2:8080/api/v1/stream/ws-flv?src=pb_wc","mp4":"http://10.77.0.2:1984/api/stream.mp4?src=pb_wc"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Default wallClockZ=true + decoupled search window + gap snapping
+	a, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret", "hmac", "AOTOU", `{}`)
+	if err != nil {
+		t.Fatalf("NewVideoGatewayAdapter failed: %v", err)
+	}
+	dayStart := time.Date(2026, 12, 29, 0, 0, 0, 0, loc)
+	dayEnd := time.Date(2026, 12, 29, 11, 4, 0, 0, loc)
+	reqStart := time.Date(2026, 12, 29, 10, 49, 0, 0, loc)
+	returnSegs = []map[string]any{
+		{"track_id": "101", "start_time": "2026-12-29T08:00:00Z", "end_time": "2026-12-29T09:30:00Z"},
+		{"track_id": "101", "start_time": "2026-12-29T09:30:00Z", "end_time": "2026-12-29T10:27:16Z"},
+	}
+
+	res, err := a.GetPlaybackStreamWithOptions(context.Background(), "vg-1", reqStart, dayEnd, domain.PlaybackOptions{
+		Protocol:        "wss",
+		SearchBeginTime: &dayStart,
+		SearchEndTime:   &dayEnd,
+	})
+	if err != nil {
+		t.Fatalf("GetPlaybackStreamWithOptions failed: %v", err)
+	}
+	if gotSearchReq["start_time"] != "2026-12-29T00:00:00Z" || gotSearchReq["end_time"] != "2026-12-29T11:04:00Z" {
+		t.Fatalf("expected wall-clock Z full-day search, got %+v", gotSearchReq)
+	}
+	if gotSearchReq["max_results"].(float64) != 2000 {
+		t.Fatalf("expected max_results=2000, got %v", gotSearchReq["max_results"])
+	}
+	if len(res.Segments) != 2 || res.Segments[1].EndTime != "2026-12-29 10:27:16" {
+		t.Fatalf("expected wall-clock Z segment parsed without +8h shift, got %+v", res.Segments)
+	}
+	// reqStart (10:49) is past last segment end (10:27:16) -> snaps to 10:26:16 (60s before end)
+	if gotPBReq["start_time"] != "2026-12-29T10:26:16Z" || gotPBReq["end_time"] != "2026-12-29T11:04:00Z" {
+		t.Fatalf("expected snapped wall-clock Z playback start, got %+v", gotPBReq)
+	}
+	if res.BeginTime != "2026-12-29 10:26:16" || res.EmptyReason != "" {
+		t.Fatalf("expected BeginTime snapped to 10:26:16 with non-empty stream, got %+v", res)
+	}
+
+	// 2. Explicit wallClockZ=false falls back to true UTC conversion
+	aUTC, err := NewVideoGatewayAdapter(srv.URL, "https://isc.gzyaowei.cn:18443/at-media", "secret", "hmac", "AOTOU", `{"wallClockZ":false}`)
+	if err != nil {
+		t.Fatalf("NewVideoGatewayAdapter utc failed: %v", err)
+	}
+	returnSegs = []map[string]any{
+		{"track_id": "101", "start_time": "2026-12-29T01:00:00Z", "end_time": "2026-12-29T04:00:00Z"},
+	}
+	resUTC, err := aUTC.GetPlaybackStreamWithOptions(context.Background(), "vg-1", reqStart, dayEnd, domain.PlaybackOptions{
+		Protocol:        "wss",
+		SearchBeginTime: &dayStart,
+		SearchEndTime:   &dayEnd,
+	})
+	if err != nil {
+		t.Fatalf("GetPlaybackStreamWithOptions utc failed: %v", err)
+	}
+	if gotSearchReq["start_time"] != "2026-12-28T16:00:00Z" || gotSearchReq["end_time"] != "2026-12-29T03:04:00Z" {
+		t.Fatalf("expected true UTC search when wallClockZ=false, got %+v", gotSearchReq)
+	}
+	if resUTC.Segments[0].BeginTime != "2026-12-29 09:00:00" || resUTC.Segments[0].EndTime != "2026-12-29 12:00:00" {
+		t.Fatalf("expected UTC->Shanghai +8h parse when wallClockZ=false, got %+v", resUTC.Segments)
+	}
+	if gotPBReq["start_time"] != "2026-12-29T02:49:00Z" {
+		t.Fatalf("expected true UTC playback start, got %+v", gotPBReq)
 	}
 }

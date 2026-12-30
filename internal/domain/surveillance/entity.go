@@ -1,5 +1,7 @@
 package surveillance
 
+import "time"
+
 // ProviderConfig represents a surveillance video platform configuration (Mock / Hikvision iSC / MediaMTX).
 type ProviderConfig struct {
 	ID                  int64  `json:"id"`
@@ -124,11 +126,13 @@ type PreviewOptions struct {
 
 // PlaybackOptions carries optional parameters for historical playback stream requests.
 type PlaybackOptions struct {
-	Protocol          string `json:"protocol"`
-	RecordLocation    *int   `json:"recordLocation"`
-	LockType          *int   `json:"lockType"`
-	RouteMode         string `json:"routeMode"`
-	SkipSegmentSearch bool   `json:"skipSegmentSearch"`
+	Protocol          string     `json:"protocol"`
+	RecordLocation    *int       `json:"recordLocation"`
+	LockType          *int       `json:"lockType"`
+	RouteMode         string     `json:"routeMode"`
+	SkipSegmentSearch bool       `json:"skipSegmentSearch"`
+	SearchBeginTime   *time.Time `json:"searchBeginTime,omitempty"`
+	SearchEndTime     *time.Time `json:"searchEndTime,omitempty"`
 }
 
 // StreamURLResult describes a preview or playback stream descriptor consumed by VideoPlayerTile.
